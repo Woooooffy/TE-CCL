@@ -113,6 +113,10 @@ def check_connection_fifo(root):
 
     A transfer is identified by its buffer coordinates, which sender and receiver both
     record on their respective ops. Returns a list of error strings (empty if all good).
+
+    A switch-copy (multicast) send is ONE threadblock listing every receiver (send="2,3"); each
+    receiver holds its own recv for it, so the threadblock's sends count on the (peer, channel)
+    connection to EVERY listed peer.
     """
     sends = collections.defaultdict(list)
     recvs = collections.defaultdict(list)
@@ -120,13 +124,15 @@ def check_connection_fifo(root):
         gpu = int(gpu_elem.get('id'))
         for tb_elem in gpu_elem.findall('tb'):
             chan = int(tb_elem.get('chan'))
-            send_peer, recv_peer = int(tb_elem.get('send')), int(tb_elem.get('recv'))
+            send_peers = [int(p) for p in tb_elem.get('send').split(',')]
+            recv_peer = int(tb_elem.get('recv'))
             for step_elem in tb_elem.findall('step'):
                 kind = step_elem.get('type')
                 key = tuple(step_elem.get(a) for a in
                             ('srcbuf', 'srcoff', 'dstbuf', 'dstoff', 'cnt'))
                 if kind == 's':
-                    sends[(gpu, send_peer, chan)].append(key)
+                    for send_peer in send_peers:
+                        sends[(gpu, send_peer, chan)].append(key)
                 elif kind in ('r', 'rrc'):
                     recvs[(gpu, recv_peer, chan)].append(key)
 
