@@ -283,7 +283,7 @@ def cell_switch_copy(ctx: LevelContext, problem: "Subproblem") -> bool:
     """Whether a bottom cell's internal switch may multicast: the level copies
     (level_switch_copy) AND the switch is programmable. A copy is a forwarding decision -- the
     switch must be told to replicate -- so a self-routing NVSwitch cannot make one, which is the
-    same rule the MILP applies to network switches (AllGatherFormulation.copy_switches). Dropping
+    same rule the MILP applies to network switches (MILPFormulation.copy_switches). Dropping
     a requested copy is said once, so a per-level `switch_copy` list asking for NVSwitch multicast
     on a topology that declares its NVSwitches self-routing does not silently do something else."""
     if not level_switch_copy(ctx, problem.depth):

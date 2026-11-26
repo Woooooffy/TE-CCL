@@ -9,7 +9,7 @@ from typing import Dict, Tuple, Union
 from gurobipy import GRB
 from teccl.input_data import *
 from teccl.sends import schedule_json
-from teccl.solvers.allgather import AllGatherFormulation
+from teccl.solvers.milp_formulation import MILPFormulation
 from teccl.solvers.allgather_astar import AStarFormulation
 from teccl.solvers.lp_formulation import LPFormulation
 from teccl.solvers.base_formulation import BaseFormulation
@@ -180,9 +180,9 @@ class TECCLSolver(object):
                 # is INTEGRALITY: a chunk is an indivisible unit that takes ONE path, so
                 # num_chunks=1 is the single-path (ring-like, no multipath) baseline the
                 # fractional LP optimum is measured against.
-                return AllGatherFormulation(
+                return MILPFormulation(
                     self._scale_alltoall_num_chunks(user_input, topology), topology)
-            return AllGatherFormulation(user_input, topology)
+            return MILPFormulation(user_input, topology)
 
         # LP formulation: collective-agnostic, demand-matrix driven.
         assert formulation == Formulation.LP

@@ -145,7 +145,7 @@ def parse_flows(schedule, collective_name='allgather', port_qualify=None, gpu_ra
     - flow_completion_epochs maps (step_idx, global_chunk_id, src, dst) -> the
       raw epoch by which dst actually holds the chunk. For a flow relayed through
       switches, "in epoch N" in a 7-Flows line is only the *start* epoch (see
-      chunk_flow_path_to_string() in teccl/solvers/allgather.py), so a relayed
+      chunk_flow_path_to_string() in teccl/solvers/milp_formulation.py), so a relayed
       flow's true completion can be several epochs later; it is read from the
       "8-Chunk paths" section's "met by epoch E" rather than assumed to be one
       epoch per hop, which only holds at zero link latency. Used to place a recv

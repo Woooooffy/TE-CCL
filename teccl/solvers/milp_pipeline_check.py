@@ -1,6 +1,6 @@
 """Physical check of chunk-level MILP schedules on cut-through switch fabrics.
 
-The MILP (AllGatherFormulation) times a cut-through traversal with pace classes. This module checks
+The MILP (MILPFormulation) times a cut-through traversal with pace classes. This module checks
 a solved schedule against a model of the hardware that shares NO code with the formulation's
 timing rules -- it reads only the traced paths, the epoch length and the raw link capacities and
 latencies:
@@ -308,7 +308,7 @@ def solve(name):
     from teccl.input_data import (Collective, EpochType, Formulation, InstanceParams,
                                   ObjectiveType, SolutionMethod, TopologyParams, UserInputParams)
     from teccl.scheduler import solve_on_topology
-    import teccl.solvers.allgather as code
+    import teccl.solvers.milp_formulation as code
 
     sc = SCENARIOS[name]
     topo = _topology(sc, name)

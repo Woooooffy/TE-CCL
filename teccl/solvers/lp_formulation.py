@@ -376,7 +376,7 @@ class LPFormulation(BaseFormulation):
         equalize flow at full per-source / per-neighbor / per-epoch granularity. Enforcing
         it on consecutive pairs (a, b) of a group makes the whole group equal.
 
-        This is the LP analog of allgather.py::add_symmetry_constraints, but strictly
+        This is the LP analog of milp_formulation.py::add_symmetry_constraints, but strictly
         stronger: summing these per-neighbor equalities over neighbors and sources recovers
         that method's aggregate Sigma flow_i == Sigma flow_j, so it preserves exactly what
         the original constraint enforced and adds the resolution that actually pins the

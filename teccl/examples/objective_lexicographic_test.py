@@ -3,7 +3,7 @@ Behavioral tests for ObjectiveType.LEXICOGRAPHIC, run against BOTH formulations.
 differ by formulation:
 
   LP    latency > host_relay > switch_chain    (LPFormulation.hierarchical_objective_tiers)
-  MILP  makespan > host_relay > latency_chain  (AllGatherFormulation.hierarchical_objective_tiers),
+  MILP  makespan > host_relay > latency_chain  (MILPFormulation.hierarchical_objective_tiers),
         where latency_chain = latency + switch_chain at weight 1.
 
 On the MILP only makespan outranks the relay penalty; latency and switch hops are traded in
@@ -27,7 +27,7 @@ objective_probes) that offers two routes, and asserts WHICH route the objective 
       the two paths are equally fast the relay must be dropped. Both directions are checked --
       that is what makes it a test of the hierarchy rather than of any single term.
 
-Every test runs on the MILP (AllGatherFormulation) and on the LP (LPFormulation, which is what
+Every test runs on the MILP (MILPFormulation) and on the LP (LPFormulation, which is what
 the hierarchical solver uses). The LP is the harder case: its flow is continuous and
 per-source aggregated, so it can SPLIT a chunk across both routes at identical cost -- exactly
 the degeneracy a tie-breaking tier has to resolve. Assertions are therefore written with a
@@ -44,7 +44,7 @@ from itertools import product
 
 from teccl.input_data import (Collective, Formulation, InstanceParams, ObjectiveType,
                               SolutionMethod, TopologyParams, UserInputParams)
-from teccl.solvers.allgather import AllGatherFormulation
+from teccl.solvers.milp_formulation import MILPFormulation
 from teccl.solvers.lp_formulation import LPFormulation
 from teccl.topologies.objective_probes import (DirectVsSwitch, FastSwitchVsRelay,
                                                OneVsTwoSwitch, SlowSwitchVsRelay)
@@ -82,7 +82,7 @@ def solve(topology, objective_type, formulation=Formulation.MILP,
         switch_copy=(formulation != Formulation.LP),
     )
     user_input.gurobi.output_flag = 0
-    solver_cls = LPFormulation if formulation == Formulation.LP else AllGatherFormulation
+    solver_cls = LPFormulation if formulation == Formulation.LP else MILPFormulation
     solver = solver_cls(user_input, topology)
     solver.encode_problem()
     return solver
@@ -172,7 +172,7 @@ def metrics(solver):
 
     report = objective_report(solver)
     return {
-        "formulation": Formulation.MILP if isinstance(solver, AllGatherFormulation) else Formulation.LP,
+        "formulation": Formulation.MILP if isinstance(solver, MILPFormulation) else Formulation.LP,
         "epochs": solver.find_demand_satisfied_k() + 1,
         "switch_hops": switch_hops,
         "host_relay": relay if relay > TOL else 0.0,

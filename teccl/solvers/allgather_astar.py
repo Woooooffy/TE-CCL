@@ -11,10 +11,10 @@ import numpy as np
 from gurobipy import GRB
 from teccl.gurobi_env import get_gurobi_env
 from teccl.input_data import *
-from teccl.solvers.allgather import AllGatherFormulation
+from teccl.solvers.milp_formulation import MILPFormulation
 from teccl.topologies.topology import Topology
 
-class AStarFormulation(AllGatherFormulation):
+class AStarFormulation(MILPFormulation):
     def __init__(self, user_input: UserInputParams, topology: Topology, num_rounds=0):
         super().__init__(user_input, topology)
         self.model = gp.Model('AllGather_AStar', env=get_gurobi_env())
@@ -60,17 +60,17 @@ class AStarFormulation(AllGatherFormulation):
 
         varType = GRB.INTEGER
 
-        # Opt out of the demand-source restriction that AllGatherFormulation applies:
+        # Opt out of the demand-source restriction that MILPFormulation applies:
         # the A* formulation's own constraints (source_constraints, the buffer
         # look-ahead, astar_objective_clique) and its multi-round demand bookkeeping
         # assume flow/buffer exist for every node, and it creates them for all nodes
         # below. Setting self.sources = self.nodes makes the shared inherited
         # constraints (node/capacity/destination_constraints, which iterate
         # self.sources) behave exactly as before for A*, so this formulation is
-        # unchanged. (AllGatherFormulation restricts self.sources to demand GPUs.)
+        # unchanged. (MILPFormulation restricts self.sources to demand GPUs.)
         self.sources = self.nodes
 
-        # Sparse container (see AllGatherFormulation.initialize_variables): the dense
+        # Sparse container (see MILPFormulation.initialize_variables): the dense
         # num_nodes^3 x num_chunks x num_epochs list is almost all zeros -- only real
         # links carry a variable. A 5-level nested defaultdict makes a missing
         # (s, i, j, c, k) read as 0.0 (the old np.zeros default), so every LinExpr.add()

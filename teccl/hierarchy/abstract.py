@@ -275,7 +275,7 @@ def abstract(topology: Topology) -> Tuple[CoarseTopology, HierarchyMapping]:
     # Forwarding bridges, per (cell, out-neighbour): the in-neighbours whose landing GPU also owns
     # the out-link. A cell forwarding over a bridged pair re-sends from the GPU the bytes landed
     # on; any other pair needs an intra-cell relay first, which the MILP charges an extra epoch
-    # for (AllGatherFormulation.forward_dwell_constraints). Only cells get entries -- a
+    # for (MILPFormulation.forward_dwell_constraints). Only cells get entries -- a
     # passthrough switch forwards by construction and has no internal fabric.
     forward_bridges: Dict[Tuple[int, int], frozenset] = {}
     for (cell, out_nb), senders in egress_owner.items():

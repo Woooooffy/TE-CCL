@@ -1,5 +1,5 @@
 """
-A hierarchy level solved by the chunk-level MILP (AllGatherFormulation): its coarse demand, how its
+A hierarchy level solved by the chunk-level MILP (MILPFormulation): its coarse demand, how its
 solution is read back, and the integral identity resolution that lowers it.
 
 The MILP is the LP's peer at a level, not a separate pipeline: its output is the same
@@ -12,7 +12,7 @@ IdentityResolution, built with the same helpers. What differs, and lives here:
 
   * READ-BACK. The MILP copies at a cell (a node may send what it holds to several neighbours)
     and, with switch copy, at a switch. Each column's solution is therefore a forest of SENDS
-    (teccl/sends.py), which the extraction outputs directly (`AllGatherFormulation.sends`,
+    (teccl/sends.py), which the extraction outputs directly (`MILPFormulation.sends`,
     `level_sends`): one Send per transmission out of a cell, a switch copy being one send with
     several branches. Co-located forwarding is `send >= ready` and a relayed one
     `send >= ready + 1`, exactly as for the LP.
@@ -176,7 +176,7 @@ Columns = Dict[Tuple[int, int], List[Send]]      # (cell, column) -> its sends, 
 
 
 def level_sends(milp, demand: PreservingDemand) -> Columns:
-    """Read a solved MILP level back as its sends (AllGatherFormulation.sends), grouped by column.
+    """Read a solved MILP level back as its sends (MILPFormulation.sends), grouped by column.
 
     A column's sends form a forest rooted at its cell: each is one transmission out of a cell,
     fanning out through coarse switches, and every cell receives the column at most once (the

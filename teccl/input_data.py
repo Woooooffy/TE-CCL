@@ -56,7 +56,7 @@ class ObjectiveType(Enum):
             tie-breaker and never trades completion time for fewer hops.
         6 - LEXICOGRAPHIC - A hierarchical (lexicographic) objective solved with Gurobi's
             multi-objective support, in strictly decreasing priority. The tiers differ by
-            formulation (LPFormulation / AllGatherFormulation.hierarchical_objective_tiers):
+            formulation (LPFormulation / MILPFormulation.hierarchical_objective_tiers):
               LP    latency > host relay > switch chain
               MILP  makespan > host relay > latency + switch chain (weight 1)
             where
@@ -70,7 +70,7 @@ class ObjectiveType(Enum):
                              a direct link over a one-switch path, and a one-switch path over a
                              leaf->spine->leaf detour.
             On the MILP, latency and switch hops share the last tier so a hop can be traded
-            against landing time; see AllGatherFormulation.hierarchical_objective_tiers.
+            against landing time; see MILPFormulation.hierarchical_objective_tiers.
             Unlike option 5 -- which folds the switch-hop term into ONE objective with a hand
             tuned GAMMA and so depends on that constant being small enough -- the tiers here
             are enforced by the solver: a lower tier can never degrade a higher one by more
@@ -93,8 +93,8 @@ class Collective(Enum):
 class Formulation(Enum):
     """
         Which solver formulation to use for the collective.
-            1 - MILP - The chunk-level integer program (AllGatherFormulation, despite the name --
-                       it is demand-tensor driven and never branches on the collective). Supports
+            1 - MILP - The chunk-level integer program (MILPFormulation; it is demand-tensor
+                       driven and never branches on the collective). Supports
                        switch/GPU copy. Implemented for ALLGATHER and ALLTOALL. A chunk here is
                        INDIVISIBLE and so takes ONE path end to end, which is what makes
                        num_chunks=1 the single-path (no per-pair multipath, ring-like) baseline
@@ -243,7 +243,7 @@ class InstanceParams:
     # Even where it is on, only PROGRAMMABLE switches copy (Topology.programmable_switch_indices,
     # the set ncclize writes a forwarding program for): a copy is a forwarding decision, so a
     # self-routing switch -- a PCIe root complex, or an NVSwitch a topology declares self-routing --
-    # forwards one copy per copy received (AllGatherFormulation.copy_switches,
+    # forwards one copy per copy received (MILPFormulation.copy_switches,
     # hierarchy.solve.cell_switch_copy).
     switch_copy: Union[bool, List[bool]] = (True, False)
     # Opt-in post-solve pass (LP only): average the finished solution over the topology's
@@ -291,7 +291,7 @@ class InstanceParams:
     # flows are pruned after the solve (dfs_remove_unnecessary_flows). But no objective tier above
     # switch_chain charges for them, so that tier inherits an incumbent full of them. Exact for
     # every objective that does not reward dead flow: deleting a dead flow from a solution leaves
-    # a solution with the same deliveries. See AllGatherFormulation._switch_egress_constr.
+    # a solution with the same deliveries. See MILPFormulation._switch_egress_constr.
     # Complete (no dead flow left) for cut-through switches that copy, where the acyclicity rows
     # exist. NOT covered: a same-epoch circulation among cut-through switches that cannot copy
     # (it conserves flow, and those switches get no acyclicity rows), and store-and-forward

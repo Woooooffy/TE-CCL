@@ -131,7 +131,7 @@ Helpers in the same module. They are derived views; nothing else stores them.
 types (`_CoarsePiece`, `_CoarseRoute`, `_Slot`, `_Assignment`) are untouched; only their output
 becomes single-branch `Send`s.
 
-## 4. Extraction in `allgather.py`
+## 4. Extraction in `milp_formulation.py`
 
 This builds on the pace-class trace, which already returns `(flow, class)` pairs
 (`get_viable_predecessors`, `_dfs_trace_to_source`). It keeps the backtracking DFS, the
@@ -301,7 +301,7 @@ Each phase leaves every existing test passing.
 
 0. **Land pace classes** (`milp-bottleneck-pipeline`) into `hierarchical-milp`, with the objective
    decision in §11 settled, since it changes hierarchy makespans.
-1. **`sends.py` + `allgather.py` stream-forest extraction (§4).**
+1. **`sends.py` + `milp_formulation.py` stream-forest extraction (§4).**
    `per_demand_paths` / `per_demand_classes` and the strings are derived from the forest. The flat
    output must match phase 0's on every no-copy, single-copy case. It may differ only where the old
    independent traces disagreed.
@@ -352,7 +352,7 @@ Each phase leaves every existing test passing.
 3. **NVSwitch multicast at the cell layer. DECIDED (2026-10-12):** per-level `switch_copy`, default
    off below the root (it needs NVLS-class hardware).
 4. **AllToAll.** There is no separate `alltoall.py` on this line; both collectives use
-   `AllGatherFormulation`. Alltoall chunks have one destination, so `max_copies = 1` and every send
+   `MILPFormulation`. Alltoall chunks have one destination, so `max_copies = 1` and every send
    has one branch.
 
 ## 11. Impact of pace classes on the hierarchy (assessed 2026-10-13)
@@ -392,7 +392,7 @@ a constraint on this design.
 ## 12. As implemented (2026-10-13)
 
 **Where it lives.** `teccl/sends.py` (`Branch`, `Send`, `first_link`, `links`, `link_windows`,
-`rate`, `receivers`, `switch_out`, `delivery_index`). Extraction: `AllGatherFormulation.
+`rate`, `receivers`, `switch_out`, `delivery_index`). Extraction: `MILPFormulation.
 _dfs_trace_to_source` / `_commit` / `_sends_of_forest` -> `self.sends`. MILP level:
 `milp_routing.level_sends` / `_solve_integral_assignment` / `_place_column` / `lower_integral`,
 sharing `reconstruct.finish_resolution` with the LP's `build_child_problems`. Stitch:
@@ -413,7 +413,7 @@ sharing `reconstruct.finish_resolution` with the LP's `build_child_problems`. St
   properties for point-to-point flows and raise on a multicast. That is what keeps the ring row
   and the crossbar internals unchanged.
 - **`InstanceParams.switch_copy`** is `bool | list` with default `(True, False)`: copy at the root,
-  not below. `resolve_switch_copy(instance, depth)` resolves it. `AllGatherFormulation.switch_copy`
+  not below. `resolve_switch_copy(instance, depth)` resolves it. `MILPFormulation.switch_copy`
   holds the level's resolved value, and `_solve_base` passes `level_switch_copy` to the closed-form
   rows. The hierarchical sample inputs that said `"switch_copy": true` now say `[true, false]`, so
   their output is unchanged.

@@ -63,7 +63,7 @@ One record per `Send`, in the schedule's own epoch units:
 
 Who writes it:
 - `flat_schedule.serialize`: from `records`, which already hold every send with its fan-out.
-- `AllGatherFormulation.dfs_remove_unnecessary_flows`: from `self.sends`, with
+- `MILPFormulation.dfs_remove_unnecessary_flows`: from `self.sends`, with
   `rate = chunk_size / (span * epoch_duration)`. Today the flat MILP XML paces every op at
   `chunk_size / epoch_duration`, which under pace classes is wrong for every class > 0 (a class-1
   send is emitted twice as fast as solved). Per-send rates fix that as a side effect.
@@ -245,7 +245,7 @@ values. Flow 0 is the §1 copy, with its real ports; flow 1 is an illustrative u
 - Non-programmable (self-routing) switches are still skipped, with the existing chain-past check.
   It is extended with one new rule: a tree may not BRANCH at a skipped switch, because nothing
   would tell that switch to replicate. Fail at generation. *(2026-11-06: the solver now enforces this at the
-  source -- `AllGatherFormulation.copy_switches` lets only programmable switches copy, and
+  source -- `MILPFormulation.copy_switches` lets only programmable switches copy, and
   `hierarchy.solve.cell_switch_copy` does the same for a cell's NVSwitch -- so this check is a
   backstop. The flat mini_2gpu_1nic schedule that tripped it multicast through a PCIe root complex.)* Inter-cell trees branch only at network
   switches today, and intra-cell (NVSwitch) multicasts are unpaced, so they get no flow id and no
@@ -333,7 +333,7 @@ file instead of misreading it.
   - `_assert_one_route_per_threadblock` and `_assert_multicast_pairing`.
 - `teccl_ncclize.build_switch_routes` (format 2 with `flows`, the bijection check, the
   no-branching-at-a-skipped-switch rule) and `check_switch_routes`, run by the CLI.
-- Producers: `flat_schedule.serialize` and `AllGatherFormulation` write `"10-Sends"`.
+- Producers: `flat_schedule.serialize` and `MILPFormulation` write `"10-Sends"`.
 
 **Details settled during implementation.**
 - **A record's `chunk` label is its DEMAND's label.** An alltoall label encodes the demand's

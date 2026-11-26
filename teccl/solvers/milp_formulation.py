@@ -16,14 +16,13 @@ from teccl.solvers.base_formulation import BaseFormulation
 from teccl.topologies.topology import Topology
 
 
-class AllGatherFormulation(BaseFormulation):
+class MILPFormulation(BaseFormulation):
     def __init__(self, user_input: UserInputParams, topology: Topology) -> None:
         super().__init__(user_input, topology)
         # The chunk-level integer program is demand-tensor driven and never branches on the
         # collective: it just satisfies self.demand, which teccl.solvers.demand builds per
-        # collective. The class keeps its AllGather name for the callers that import it, but the
-        # solver/log/model labels follow the collective actually being solved so an alltoall run
-        # does not overwrite an allgather log.
+        # collective. The solver/log/model labels follow the collective actually being solved,
+        # so an alltoall run does not overwrite an allgather log.
         self.collective_name = user_input.instance.collective.name.lower()
         # Whether this level's switches copy (InstanceParams.switch_copy may be per level).
         self.switch_copy = resolve_switch_copy(user_input.instance, user_input.instance.level_depth)

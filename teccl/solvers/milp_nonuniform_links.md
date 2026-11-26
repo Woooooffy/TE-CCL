@@ -34,7 +34,7 @@ answers one question:
 
 ## 1. How the MILP models time
 
-`AllGatherFormulation` (`teccl/solvers/allgather.py`) is the only MILP. Both allgather and alltoall
+`MILPFormulation` (`teccl/solvers/milp_formulation.py`) is the only MILP. Both allgather and alltoall
 dispatch to it (`teccl/scheduler.py:163-184`). Older notes refer to an `alltoall.py`; that file does
 not exist on this branch.
 
@@ -49,24 +49,24 @@ not exist on this branch.
 `buffer[s][i][c][k]` is binary: the non-switch node i holds the chunk at the START of epoch k.
 Switches have no buffer.
 
-**Rate: the capacity window** (`allgather.py:381-399`). For each link and epoch k,
+**Rate: the capacity window** (`milp_formulation.py:381-399`). For each link and epoch k,
 `Σ_{l=0..beta} Σ_{s,c} flow[...][k-l] <= (beta+1) * epoch_capacity`. Each link is charged
 **independently**, with its own window. (`if k - beta < 0: continue` is correct; see the
 2026-09-24 note.)
 
 **Latency: when a hop's chunk becomes usable downstream.** There are two places:
-- Into a non-switch buffer (`_arrival_flow`, `allgather.py:159-199`):
+- Into a non-switch buffer (`_arrival_flow`, `milp_formulation.py:159-199`):
   - from a GPU, or from a switch when `switch_pipeline=False`: the flow at
     `k - alpha - 1 - beta` lands in `buffer[k]`;
   - from a switch with `switch_pipeline=True` (SWITCH_GPU): the flow at `k - alpha` lands in
     `buffer[k]`. There is **no `+1` and no `beta`** ("switch second link is ignored to remove
     double accounting").
-- A switch's send rule (`node_constraint_helper`, `allgather.py:261-283`): a switch may send in
+- A switch's send rule (`node_constraint_helper`, `milp_formulation.py:261-283`): a switch may send in
   epoch k what arrived on
   - a SWITCH_SWITCH in-link with pipelining: flow at `k - alpha` (**no `+1`, no `beta`**);
   - any other in-link (GPU_SWITCH, or unpipelined): flow at `k - alpha - 1 - beta`.
 
-`hop_timing` (`allgather.py:143-157`) and `get_viable_predecessors` (`:790-826`) re-derive the same
+`hop_timing` (`milp_formulation.py:143-157`) and `get_viable_predecessors` (`:790-826`) re-derive the same
 offsets for extraction. So does `use_one_less_epoch` and the variable pruning in
 `initialize_variables` (`:63-80`, `extra_epochs`). Any fix has to change all of them together.
 
@@ -111,7 +111,7 @@ epoch, **and** the links on that path differ.
 
   How it was diagnosed: the fabric legs launch at epoch 1, while
   `total_demand_sat[k=0] == buffer[k=1]` credits delivery at the end of epoch 0.
-- Comments at `allgather.py:176-196` and `:268-273` describe it.
+- Comments at `milp_formulation.py:176-196` and `:268-273` describe it.
 
 ### I2. Each link holds the chunk independently, which assumes the switch can buffer the speed mismatch (SUSPECTED, not measured)
 
@@ -242,7 +242,7 @@ Constraints any fix must respect:
 - the LP must stay untouched;
 - every place that re-derives the offsets must change together: `_arrival_flow`, the switch send
   rule, `hop_timing`, `get_viable_predecessors`, `initialize_variables` pruning,
-  `use_one_less_epoch`, the objective's windows (`allgather.py:555-558`), and the A\* variant.
+  `use_one_less_epoch`, the objective's windows (`milp_formulation.py:555-558`), and the A\* variant.
 
 ## 7. Pointers
 

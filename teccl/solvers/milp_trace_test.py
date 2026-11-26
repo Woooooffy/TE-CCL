@@ -1,4 +1,4 @@
-"""Solution -> path tracing for the chunk-level MILP (AllGatherFormulation.dfs_remove_unnecessary_flows),
+"""Solution -> path tracing for the chunk-level MILP (MILPFormulation.dfs_remove_unnecessary_flows),
 with and without switch copy.
 
 The paths are checked by `validate_paths`, an INDEPENDENT re-derivation of what a realizable path
@@ -175,11 +175,11 @@ def _ui(switch_copy, objective=ObjectiveType.PAPER, num_epochs=-1):
 
 
 def _replay(topology, switch_copy, flows, demand_met, buffers, copies=None):
-    """A model-less AllGatherFormulation whose 'solution' is the given flows (each carrying one
+    """A model-less MILPFormulation whose 'solution' is the given flows (each carrying one
     copy unless `copies` says otherwise)."""
-    from teccl.solvers.allgather import AllGatherFormulation
+    from teccl.solvers.milp_formulation import MILPFormulation
 
-    f = AllGatherFormulation(_ui(switch_copy), topology)
+    f = MILPFormulation(_ui(switch_copy), topology)
     if copies:
         f.flow_copies = lambda *h: copies.get(h, 1)
     f.get_flows_buffer_demand = lambda: (list(flows), dict(demand_met), dict(buffers),
