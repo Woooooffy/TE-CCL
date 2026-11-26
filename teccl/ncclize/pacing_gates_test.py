@@ -27,7 +27,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from teccl_ncclize import _finish_before_start_gates as gates  # noqa: E402
-from teccl_ncclize import unpinned_sends  # noqa: E402
+from teccl_ncclize import split_data_held, unpinned_sends  # noqa: E402
 
 
 def check(name, paced, expect):
@@ -201,6 +201,17 @@ def unpinned_report_tests():
     ucheck("report: collapsed per (gpu, epoch)",
            {(0, 0, 5, None): (0, 1), (3, 0, 5, None): (3, 4), (3, 0, 6, None): (3, 4)},
            [(0, 3)])
+
+    # Two clockless sends, due at 3 on gpu0 and at 2 on gpu9. gpu0's data lands over an unpaced
+    # hop exactly at 3, so its data dependency holds it there; gpu9's data has been there since
+    # 0, so nothing holds it. Only the second fires early.
+    data_ready = {(3, 0, 5, None): {3}, (2, 9, 5, None): {0}, (0, 0, 5, None): {0}}
+    early, held = split_data_held(stalled, gates(stalled), data_ready)
+    assert early == [(9, 2)] and held == [(0, 3)], (early, held)
+    # A key two records share is held only if every record's data lands at the start.
+    early, held = split_data_held(stalled, gates(stalled), {**data_ready, (3, 0, 5, None): {1, 3}})
+    assert early == [(0, 3), (9, 2)] and held == [], (early, held)
+    print("  [OK] report: a clockless send whose data lands at its start is held, not early")
 
 
 def remote_derivation_tests():

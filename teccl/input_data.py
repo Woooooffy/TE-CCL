@@ -255,6 +255,14 @@ class InstanceParams:
     # No effect unless the topology has a symmetry that also preserves the demand matrix; see
     # teccl/solvers/symmetrize.py for the correctness argument and the limits.
     symmetry_average: bool = False
+    # Re-time the finished schedule so every send starts as early as its data and the links allow,
+    # with routes, spans and fan-outs unchanged (teccl/retime.py); no send starts later, so the
+    # makespan and every landing can only improve. Applied to the FINAL schedule only: the flat
+    # MILP's records between extraction and output, and the hierarchical stitch's records (never a
+    # level of the hierarchy, whose timing the stitch re-lays). Skipped with a warning where there
+    # are no records to shift (a flat LP solve, A*), and by the pass itself where its guarantee does
+    # not hold (propagation delay, or a store-and-forward switch on a path).
+    left_shift: bool = False
     switch_pipeline: bool = True # If True, switches are a cut-through (pipelined) fabric: a chunk relayed through switches only pays propagation delay per hop, not a full store-and-forward serialization epoch. If False, every switch hop is store-and-forward. Which hops are made cut-through depends on the formulation: allgather pipelines the switch->switch and switch->gpu (egress) hops; alltoall pipelines the gpu->switch (ingress) and switch->switch hops. (The complementary leg is already handled by each formulation's structure: the first gpu->switch hop for allgather, the final switch->gpu hop for alltoall.)
     debug: bool = False # If True, prints debug information
     debug_output_file: str = "" # If debug is True, prints debug information to this file

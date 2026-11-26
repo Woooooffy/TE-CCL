@@ -694,7 +694,8 @@ def solve_hierarchical(topology: Topology, user_input, collective, num_chunks: i
                        prefix: str = "hierarchical", fine_demand=None,
                        solve_flat_hook=None, debug: bool = False,
                        report=None, level_chunk: Optional[int] = None,
-                       write_outputs: bool = False) -> Tuple[Dict, LevelSolution]:
+                       write_outputs: bool = False,
+                       left_shift: bool = False) -> Tuple[Dict, LevelSolution]:
     """Solve `topology` hierarchically and return `(flat schedule dict, LevelSolution)`.
 
     The returned schedule is an ORDINARY flat schedule on the fine topology -- ncclize consumes it
@@ -708,6 +709,9 @@ def solve_hierarchical(topology: Topology, user_input, collective, num_chunks: i
     solve_flat_hook: how to reach a real formulation. Defaults to `gurobi_level_solver`; pass a stub
                      to keep a run Gurobi-free.
     report:          optional callback(res, flows, fine, coarse_epoch) for the drivers' narration.
+    left_shift:      re-time the stitched schedule before it is serialized (teccl/retime.py; see
+                     flat_schedule.build_flat_schedule). Applies to the final schedule only -- the
+                     levels' own timing is what the stitch lays out.
     """
     assert topology.cells, (
         "topology declares no cells, so there is no hierarchy to solve. Override "
@@ -744,7 +748,7 @@ def solve_hierarchical(topology: Topology, user_input, collective, num_chunks: i
     info, _records = build_flat_schedule(
         res, solution.flows, topology, fine_demand, coarse_epoch,
         getattr(collective, "name", str(collective)).lower(),
-        grid=(solution.delta, solution.rounds_per_epoch))
+        grid=(solution.delta, solution.rounds_per_epoch), left_shift=left_shift)
     if write_outputs:
         from teccl.sends import schedule_json
         with open(f"Schedules/{prefix}_flat.json", "w") as f:

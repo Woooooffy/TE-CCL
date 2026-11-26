@@ -11,9 +11,24 @@ import numpy as np
 from gurobipy import GRB
 from teccl.gurobi_env import get_gurobi_env
 from teccl.input_data import *
-from teccl.sends import Branch, Send
+from teccl.sends import Branch, Send, delivery_index
 from teccl.solvers.base_formulation import BaseFormulation
 from teccl.topologies.topology import Topology
+
+
+def _send_order(send: Send):
+    """The order "10-Sends" lists records in: by start, then sender, identity and fan-out."""
+    return (send.epoch, send.sender, send.identity, send.fanout)
+
+
+def _segment(send: Send, branch: Branch) -> str:
+    """One hop of a demand's chain as "8-Chunk paths" / "7-Flows" write it: sender to receiver in
+    the send's start epoch, naming the switches in between (teccl_ncclize's PATH_SEGMENT_RE). A
+    switch copy is one line per branch, each with the send's sender and epoch."""
+    out = f"{send.sender}->{branch.receiver} in epoch {send.epoch}"
+    if branch.via:
+        out += " via switches " + " -> ".join(str(x) for x in branch.via)
+    return out
 
 
 class MILPFormulation(BaseFormulation):
@@ -1278,35 +1293,8 @@ class MILPFormulation(BaseFormulation):
                                      f"traversal keeps one class end to end")
             sends.append(Send(identity=(f[0], f[3]), sender=f[1], epoch=f[4],
                               fanout=tuple(branches), span=max(classes) + 1))
-        sends.sort(key=lambda x: (x.epoch, x.sender, x.identity, x.fanout))
+        sends.sort(key=_send_order)
         return sends
-
-    def chunk_flow_path_to_string(self, chunk_path: List[Tuple[int, int, int, int, int]]) -> Tuple[int, List[str]]:
-        """
-            Convert the input flow path to a string merging the flows that go through the switches.
-        """
-        path = []
-        start = 0
-        next = 0
-        chunk_path = chunk_path[::-1]
-        while start < len(chunk_path):
-            accumulated_flows = [chunk_path[start]]
-            # Find the flows that goes through the switches.
-            while chunk_path[next][2] in self.topology.switch_indices:
-                next += 1
-                accumulated_flows.append(chunk_path[next])
-            start_node = accumulated_flows[0][1]
-            end_node = accumulated_flows[-1][2]
-            sending_epoch = accumulated_flows[0][4]
-            switches = " -> ".join([str(x[2]) for x in accumulated_flows[:-1]])
-            if switches:
-                path.append(
-                    (sending_epoch, f'{start_node}->{end_node} in epoch {sending_epoch} via switches {switches}'))
-            else:
-                path.append(
-                    (sending_epoch, f'{start_node}->{end_node} in epoch {sending_epoch}'))
-            start = next = next + 1
-        return path
 
     def dfs_remove_unnecessary_flows(self, astar: bool) -> Tuple[List[Tuple[int, int, int, int, int]], Dict]:
         """
@@ -1336,12 +1324,27 @@ class MILPFormulation(BaseFormulation):
             flows_str_info['7-Flows'] = [
                 f"Chunk {c} from {s} traveled over {i}->{j} in epoch {k}" for s, i, j, c, k in flows]
             return flows, flows_str_info
+        # Three steps, each reading only what the previous one produced: the solver's flows become
+        # the forest of Sends (`self.sends`, the schedule), the schedule is optionally re-timed, and
+        # every output section is rendered from the schedule alone -- so whatever happens to the
+        # records between extraction and rendering is what the output describes.
+        required_flows = self._extract_sends(flows, demand_met_epoch, buffers)
+        self._retime_sends()
+        return required_flows, self._render_schedule()
+
+    def _extract_sends(self, flows: List[Tuple[int, int, int, int, int]],
+                       demand_met_epoch: Dict[Tuple[int, int, int], int],
+                       buffers: Dict[Tuple[int, int, int], int]
+                       ) -> List[Tuple[int, int, int, int, int]]:
+        """The solver's flows -> the forest of streams every traced demand uses -> `self.sends`.
+
+        Also leaves the per-demand VIEW of that forest as solved (`per_demand_paths`,
+        `per_demand_classes`) and the demands no acyclic path was found for (`untraced_demands`).
+        Those describe the solver's routing and timing; the output is rendered from `self.sends`.
+        Returns the flow tuples the traced demands use, in epoch order.
+        """
         required_flows = set()
-        required_flows_str = set()
         flows = set(flows)
-        chunk_paths = {}
-        demand_met_str = defaultdict(
-            lambda: defaultdict(lambda: defaultdict(float)))
         # (s, d, c, k) -> [(s, i, d, c, k'), ...]. Memoizes the viable incoming flows that
         # could have delivered chunk (s, c) to d by epoch k (a pure function of `flows`).
         pred_memo = {}
@@ -1370,8 +1373,6 @@ class MILPFormulation(BaseFormulation):
             if (s, d, c) not in demand_met_epoch:
                 logging.warning(f"Demand not satisfied for s_{s}, d_{d}, c_{c}")
                 continue
-            demand_met_str[f"GPU {d}"][f"GPU {s}"][f"Chunk {c}"] = self.epoch_duration * (
-                demand_met_epoch[(s, d, c)] + 1)
             # We use demand_met as the last step may not have a buffer variable.
             demand_met_k = demand_met_epoch[(s, d, c)]
             # Trace the chunk's delivery back to the source with a backtracking DFS. It follows
@@ -1408,20 +1409,57 @@ class MILPFormulation(BaseFormulation):
             required_flows.update(my_path)
             self.per_demand_paths[(s, d, c)] = my_path
             self.per_demand_classes[(s, d, c)] = classes
-            chunk_str_path = self.chunk_flow_path_to_string(my_path)
-            chunk_paths[f"Demand at {d} for chunk {c} from {s} met by epoch {demand_met_k}"] = [
-                x[1] for x in chunk_str_path]
-            for epoch, cpath in chunk_str_path:
-                required_flows_str.add(
-                    (epoch, f"Chunk {c} from {s} traveled over {cpath}"))
 
         # The authoritative result: one Send per physical transmission (teccl/sends.py).
         self.sends = self._sends_of_forest(forest)
         logging.debug(f'Number of flows after pruning: {len(required_flows)}')
         required_flows = list(required_flows)
         required_flows.sort(key=lambda x: x[4])
-        required_flows_str = list(required_flows_str)
-        required_flows_str.sort(key=lambda x: x[0])
+        return required_flows
+
+    def _retime_sends(self) -> None:
+        """The left shift (teccl/retime.py) on `self.sends`, if InstanceParams.left_shift asks for
+        it. The ledger is this formulation's own capacity row: link (i, j) carries
+        capacity * epoch_duration chunks per epoch, and a send of volume v and span sigma streams
+        v / sigma of it in each epoch it holds the link."""
+        self.retime_report = None
+        if not self.user_input.instance.left_shift:
+            return
+        from teccl.retime import left_shift
+        shifted, report = left_shift(
+            self.sends, lambda link: self.topology.capacity[link[0]][link[1]] * self.epoch_duration)
+        self.sends = sorted(shifted, key=_send_order)
+        self.retime_report = report
+        print(f"[MILP] {report.summary()}")
+
+    def _render_schedule(self) -> Dict:
+        """Every output section, from `self.sends` and the demand alone.
+
+        A traced demand's chain is read off the records (`delivery_index`: on a forest, the send
+        that delivered an identity to a node is unique), so the chunk paths, the flows, the demand
+        completion times and the epoch count all describe the records -- re-timed or not.
+        """
+        index = delivery_index(self.sends)
+        chunk_paths = {}
+        lines = set()
+        demand_met_str = defaultdict(lambda: defaultdict(lambda: defaultdict(float)))
+        epochs_required = 0
+        for s, d, c in self.per_demand_paths:
+            chain, cur = [], d
+            while cur != s:
+                send, branch = index[((s, c), cur)]
+                chain.append((send, branch))
+                cur = send.sender
+            chain.reverse()
+            ready = chain[-1][1].ready
+            epochs_required = max(epochs_required, ready)
+            # `ready` is the first epoch d holds the chunk; the demand is met by the end of the
+            # epoch before it -- the index total_demand_sat first turns on at.
+            demand_met_str[f"GPU {d}"][f"GPU {s}"][f"Chunk {c}"] = self.epoch_duration * ready
+            segments = [_segment(send, branch) for send, branch in chain]
+            chunk_paths[f"Demand at {d} for chunk {c} from {s} met by epoch {ready - 1}"] = segments
+            lines.update((send.epoch, f"Chunk {c} from {s} traveled over {seg}")
+                         for (send, _b), seg in zip(chain, segments))
         flows_str_info = {}
         # The collective this MILP actually solved (allgather or alltoall), so ncclize builds the
         # right collective instead of assuming allgather; "0-Formulation" is emitted alongside it
@@ -1433,14 +1471,17 @@ class MILPFormulation(BaseFormulation):
             flows_str_info["0-Root"] = self.user_input.instance.root
         flows_str_info["1-Epoch_Duration"] = self.epoch_duration
         flows_str_info["2-Expected_Epoch_Duration"] = self.expected_epoch_duration
-        flows_str_info["3-Epochs_Required"] = self.find_demand_satisfied_k() + 1
+        flows_str_info["3-Epochs_Required"] = epochs_required
         flows_str_info["4-Collective_Finish_Time"] = flows_str_info["1-Epoch_Duration"] * flows_str_info["3-Epochs_Required"]
         # See the astar branch above: node_per_chassis * chassis assumes uniform GPUs-per-
         # chassis, which breaks on heterogeneous topologies. len(self.sources) is exactly the
         # demand-bearing source count here (self.sources is not overridden on this path).
-        flows_str_info["5-Algo_Bandwidth"] = len(self.sources) * self.topology.chunk_size * self.num_chunks / flows_str_info["4-Collective_Finish_Time"]
+        # A schedule that delivers nothing (every demand untraced) finishes at 0 and moves nothing.
+        finish = flows_str_info["4-Collective_Finish_Time"]
+        flows_str_info["5-Algo_Bandwidth"] = (len(self.sources) * self.topology.chunk_size
+                                              * self.num_chunks / finish) if finish else 0.0
         flows_str_info["6-Demand_Met"] = demand_met_str
-        flows_str_info['7-Flows'] = [x[1] for x in required_flows_str]
+        flows_str_info['7-Flows'] = [line for _epoch, line in sorted(lines)]
         flows_str_info['8-Chunk paths'] = chunk_paths
         flows_str_info["9-Chunk_Size"] = self.topology.chunk_size
         # The transmissions themselves (teccl_ncclize.parse_sends): a switch copy is ONE record
@@ -1453,7 +1494,7 @@ class MILPFormulation(BaseFormulation):
              "branches": [{"to": b.receiver, "via": list(b.via), "ready": b.ready}
                           for b in x.fanout]}
             for x in self.sends]
-        return required_flows, flows_str_info
+        return flows_str_info
 
     def find_demand_satisfied_k(self):
         satisfied_epochs = {}

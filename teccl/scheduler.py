@@ -369,10 +369,14 @@ class TECCLSolver(object):
         # Every level solves through TECCLSolver, and the root level would otherwise write its
         # COARSE schedule over the user's output file -- which has to hold the flat one.
         level_input.instance.schedule_output_file = f"Schedules/{prefix}_coarse.json"
+        # The left shift applies to the FINAL schedule, which the stitch builds; a level's own
+        # timing is re-laid by the stitch, so a level never shifts its records.
+        level_input.instance.left_shift = False
 
         info, solution = solve_hierarchical(
             topology, level_input, instance.collective, num_chunks,
-            prefix=prefix, debug=instance.debug, level_chunk=instance.level_chunk)
+            prefix=prefix, debug=instance.debug, level_chunk=instance.level_chunk,
+            left_shift=instance.left_shift)
 
         if instance.hierarchy_side_outputs and solution.resolution is not None:
             write_side_outputs(solution.resolution, solution.flows, prefix)
@@ -404,6 +408,16 @@ class TECCLSolver(object):
             # its own chunk), so neither the feasible search nor get_schedules applies.
             self.solve_hierarchy(start)
             return
+
+        if user_input.instance.left_shift and (
+                not isinstance(solver, MILPFormulation) or isinstance(solver, AStarFormulation)):
+            # The left shift re-times Send records, and only the MILP's extraction produces them
+            # on a flat solve: the LP's flows are fractional with no per-transmission records,
+            # and A* assembles its schedule across rounds.
+            logging.warning(
+                f"left_shift is set but {type(solver).__name__} produces no Send records on a flat "
+                f"solve; the schedule is written as solved")
+            user_input.instance.left_shift = False
 
         if user_input.instance.num_epochs == -1:
             # Search for a feasible time to estimate the number of epochs

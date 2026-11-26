@@ -145,7 +145,7 @@ def parse_flows(schedule, collective_name='allgather', port_qualify=None, gpu_ra
     - flow_completion_epochs maps (step_idx, global_chunk_id, src, dst) -> the
       raw epoch by which dst actually holds the chunk. For a flow relayed through
       switches, "in epoch N" in a 7-Flows line is only the *start* epoch (see
-      chunk_flow_path_to_string() in teccl/solvers/milp_formulation.py), so a relayed
+      _segment() in teccl/solvers/milp_formulation.py), so a relayed
       flow's true completion can be several epochs later; it is read from the
       "8-Chunk paths" section's "met by epoch E" rather than assumed to be one
       epoch per hop, which only holds at zero link latency. Used to place a recv
@@ -669,6 +669,12 @@ def unpinned_sends(paced_sends, gates):
 
     Returns a sorted list of (gpu, start_epoch) for the sends nothing pins.
     """
+    return sorted({(key[1], paced_sends[key][0]) for key in unpinned_keys(paced_sends, gates)})
+
+
+def unpinned_keys(paced_sends, gates):
+    """The send keys behind `unpinned_sends`: every paced send with start > 0 that no emitted
+    gate's producer lands exactly at."""
     landing = {}
     for key, (_start, finish) in paced_sends.items():
         step, src, dst, path_key = key
@@ -682,8 +688,29 @@ def unpinned_sends(paced_sends, gates):
         if at is not None and at == paced_sends[consumer][0]:
             pinned.add(consumer)
 
-    return sorted({(key[1], start) for key, (start, _f) in paced_sends.items()
-                   if start > 0 and key not in pinned})
+    return {key for key, (start, _f) in paced_sends.items() if start > 0 and key not in pinned}
+
+
+def split_data_held(paced_sends, gates, data_ready):
+    """`unpinned_sends`, split by whether the send is still held by its DATA.
+
+    A paced send no gate pins has no paced clock at its start. If its data reaches its sender
+    exactly at that start, though, it is not free to fire early: its data dependency (the recv of
+    that data) holds it, and it fires when the data lands -- on schedule, as long as the hop that
+    delivers the data runs on schedule. That hop is UNPACED (a paced delivery landing at the start
+    would have pinned the send already, P3), typically an intra-cell staging transfer, so the send
+    is held by ordering rather than by a clock: the right thing to report separately, not as a
+    send that fires early.
+
+    `data_ready` maps a send key to the set of epochs its data reaches its sender (one per record
+    behind the key; a key is held only if every record behind it is). Returns
+    (early, held): sorted (gpu, start) pairs for the sends nothing holds, and for the ones only
+    their data holds.
+    """
+    unpinned = unpinned_keys(paced_sends, gates)
+    held = {k for k in unpinned if data_ready.get(k) == {paced_sends[k][0]}}
+    view = lambda keys: sorted({(k[1], paced_sends[k][0]) for k in keys})
+    return view(unpinned - held), view(held)
 
 
 def parse_flows_lp(schedule, collective_name, port_qualify=None, gpu_ranks=None):
@@ -1067,9 +1094,17 @@ def parse_sends(schedule, collective_name, port_qualify=None, gpu_ranks=None, mu
     # epoch -> {(chunk_id, src, dst): None}, insertion-ordered: records are written in first-use
     # order, so a schedule without copy reproduces parse_flows_lp()'s order and hence its XML.
     by_epoch = defaultdict(dict)
-    entries = []   # (epoch, chunk_id, src, dst, route, completion, rate, peer, span)
+    entries = []   # (epoch, chunk_id, src, dst, route, completion, rate, peer, span, data_ready)
+    # (origin, label, gpu) -> the first epoch that gpu holds the data, over every record (paced
+    # or not): when a send's data reaches its sender, for the pacing report's data-held split.
+    lands = {}
+    for rec in records:
+        for b in rec['branches']:
+            k = (rec['from'], rec['chunk'], b['to'])
+            lands[k] = min(lands.get(k, b['ready']), b['ready'])
     for rec in records:
         sender, epoch, label, origin = rec['sender'], rec['epoch'], rec['chunk'], rec['from']
+        data_ready = 0 if sender == origin else lands.get((origin, label, sender))
         src = rank_map[sender]
         branches = rec['branches']
         if multicast and len(branches) > 1:
@@ -1091,7 +1126,7 @@ def parse_sends(schedule, collective_name, port_qualify=None, gpu_ranks=None, mu
             chunk_id = chunk_id_of(label, origin)
             by_epoch[epoch][(chunk_id, src, dst)] = None
             entries.append((epoch, chunk_id, src, dst, route, b['ready'], rec['rate'],
-                            dst if peer is None else peer, rec['span']))
+                            dst if peer is None else peer, rec['span'], data_ready))
 
     sorted_epochs = sorted(by_epoch)
     steps_in_order = [list(by_epoch[epoch]) for epoch in sorted_epochs]
@@ -1100,8 +1135,9 @@ def parse_sends(schedule, collective_name, port_qualify=None, gpu_ranks=None, mu
     flow_path_keys, flow_completion_epochs, flow_rates, paced_sends = {}, {}, {}, {}
     # As in parse_flows_lp(): a schedule with no rate anywhere is a flat one, still paced, at one
     # epoch per send; in a schedule that HAS rates, a send without one is deliberately unpaced.
-    flat = all(rate is None for *_, rate, _peer, _span in entries)
-    for epoch, chunk_id, src, dst, route, ready, rate, peer, span in entries:
+    flat = all(rate is None for *_, rate, _peer, _span, _data in entries)
+    send_data = defaultdict(set)   # paced send key -> when its data reaches its sender
+    for epoch, chunk_id, src, dst, route, ready, rate, peer, span, data_ready in entries:
         step_idx = epoch_to_step_idx[epoch]
         key = (step_idx, chunk_id, src, dst)
         flow_path_keys[key] = route
@@ -1112,21 +1148,27 @@ def parse_sends(schedule, collective_name, port_qualify=None, gpu_ranks=None, mu
                 raise ValueError(f'Flow {src}->{dst} chunk {chunk_id} at step {step_idx} carries '
                                  f'two different rates ({prev} and {rate}).')
             paced_sends[(step_idx, src, peer, route)] = (epoch, epoch + span)
+            send_data[(step_idx, src, peer, route)].add(data_ready)
         elif flat:
             paced_sends[(step_idx, src, peer, route)] = (epoch, epoch + 1)
+            send_data[(step_idx, src, peer, route)].add(data_ready)
 
     # Remote (P4) gates follow the legacy parser of the same format: parse_flows_lp() derives them,
     # the flat MILP path (parse_flows) never did. Kept so each format's XML is unchanged.
     remote = REMOTE_PACING_GATES and schedule.get('0-Formulation') != 'MILP'
     pacing_gates = _finish_before_start_gates(paced_sends, remote_gates=remote)
-    early = unpinned_sends(paced_sends, pacing_gates)
+    early, held = split_data_held(paced_sends, pacing_gates, send_data)
     if early:
         print(f'[ncclize] pacing: {len(early)} of {len(paced_sends)} paced sends are not pinned to '
               f'their epoch by any gate -- they will fire early [(gpu, epoch)]: {early[:8]}')
-    elif not paced_sends:
+    if held:
+        print(f'[ncclize] pacing: {len(held)} of {len(paced_sends)} paced sends have no gate but '
+              f'start exactly when their data lands over an unpaced hop -- held by that data '
+              f'dependency, on time as long as the hop is [(gpu, epoch)]: {held[:8]}')
+    if not paced_sends:
         print('[ncclize] pacing: no paced sends, so no gates -- every send fires as soon as its '
               'data dependency allows')
-    else:
+    elif not early and not held:
         print(f'[ncclize] pacing: all {len(paced_sends)} paced sends are pinned to their epoch by '
               f'a gate landing exactly at their start')
 

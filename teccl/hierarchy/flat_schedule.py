@@ -60,6 +60,7 @@ import logging
 import math
 from collections import defaultdict
 from dataclasses import replace
+from types import SimpleNamespace
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from teccl.hierarchy.crossbar_solve import PROLOGUE_BAND, IntraFlow, rounds_in
@@ -363,50 +364,81 @@ def serialize(records: Sequence[Send],
 # ----------------------------------------------------------------------------------------------
 # Orchestration
 # ----------------------------------------------------------------------------------------------
-def assert_link_capacity(records: Sequence[Send], fine_topology: Topology, coarse_epoch: float,
-                         scale: ChunkScale, m: int) -> None:
-    """Per fine link per COARSE epoch, the network traffic must fit the link.
+def link_budget(fine_topology: Topology, delta: float, scale: ChunkScale):
+    """Per fine link, the volume (in records' units: chunks at the live scale) it carries in one
+    fine epoch. Capacity is in chunks/s at the topology's own chunk_size, so it goes back to
+    bytes/s first -- the conversion `flatten.derive_grid` sizes delta with."""
+    return lambda link: (fine_topology.capacity[link[0]][link[1]] * fine_topology.chunk_size
+                         * delta / scale.bytes_per_chunk)
 
-    Only network records are checked: they are the ones the coarse solve made a capacity promise
-    about, and the intra flows are certified separately by the phase-3 round bound (`rounds <= m`),
-    which is the same statement in the NVSwitch's own units.
 
-    A send charges every link of its tree once (teccl.sends.link_windows), spread evenly over the
-    coarse epochs it holds the link: a switch copy's shared links count one transmission.
+def assert_link_capacity(records: Sequence[Send], fine_topology: Topology, delta: float,
+                         scale: ChunkScale) -> None:
+    """Per fine link per FINE epoch, everything the records put on the link must fit it.
+
+    Every kind is charged, on one ledger. A send charges every link of its tree once
+    (teccl.sends.link_windows), `volume / span` in each fine epoch it holds the link, so a switch
+    copy's shared links count one transmission. For an inter-cell send that is the coarse solve's
+    capacity promise, spread over the m fine epochs of each coarse epoch it holds the link. For an
+    intra-cell transfer it is the crossbar's own rule: a fine epoch is one chunk across one NVSwitch
+    port, so a port link at delta carries one chunk per round. Checking per fine epoch rather than
+    per coarse epoch is what keeps the check meaningful for records that do not sit on band edges
+    (after `retime.left_shift`); for records that do, the two agree.
     """
+    budget = link_budget(fine_topology, delta, scale)
     load: Dict[Tuple[int, int, int], float] = defaultdict(float)
     for r in records:
-        if r.kind != NETWORK:
-            continue
-        per_epoch = r.volume * scale.bytes_per_chunk * m / r.span
+        per_epoch = r.volume / r.span
         for (a, b), window in link_windows(r).items():
-            for e in range(window.start, window.stop, m):
+            for e in window:
                 load[(a, b, e)] += per_epoch
-    over = [(a, b, k, round(v, 4), round(fine_topology.capacity[a][b] * coarse_epoch, 4))
+    over = [(a, b, k, round(v, 4), round(budget((a, b)), 4))
             for (a, b, k), v in sorted(load.items())
-            if v > fine_topology.capacity[a][b] * coarse_epoch + 1e-9]
+            if v > budget((a, b)) * (1 + 1e-9) + 1e-12]
     if over:
         raise AssertionError(
-            f"fine link oversubscribed within a coarse epoch on {len(over)} (link, epoch) pairs "
-            f"[(src, dst, epoch, GB, capacity)]: {over[:6]}")
+            f"fine link oversubscribed on {len(over)} (link, fine epoch) pairs "
+            f"[(src, dst, epoch, chunks, capacity)]: {over[:6]}")
+
+
+def shipped_records(records: Sequence[Send],
+                    paths: Dict[Tuple[int, Identity], List[Delivery]]) -> List[Send]:
+    """The records ncclize will emit: each with only the branches some demand's chain takes, in
+    first-use order (the projection `serialize` writes as "10-Sends"); records no chain uses are
+    dropped. A record `back_trace` pruned never ships, so it must not hold capacity a re-timing
+    could use."""
+    used: Dict[Send, List[Branch]] = {}
+    for _key, chain in sorted(paths.items()):
+        for r, b in chain:
+            branches = used.setdefault(r, [])
+            if b not in branches:
+                branches.append(b)
+    return [r if len(bs) == len(r.fanout) else replace(r, fanout=tuple(bs))
+            for r, bs in used.items()]
 
 
 def emitted_network_sends(paths: Dict[Tuple[int, Identity], List[Delivery]],
-                          W: int, m: int) -> set:
-    """The network deliveries that survive `back_trace`, as (identity, sender, coarse epoch,
-    receiver).
+                          W: int = 0, m: int = 1) -> set:
+    """The network deliveries that survive `back_trace`, as (identity, sender, epoch, receiver).
 
     A delivery reachable from some demand's chain is one ncclize will emit; everything else is
-    pruned and exists only as a "7-Flows" line. `m` un-scales the record epoch back to the coarse
-    epoch the send was filed at (record epoch = W + m * epoch, see build_records).
+    pruned and exists only as a "7-Flows" line. The defaults key by the record's own fine epoch;
+    `W` and `m` un-scale it back to the coarse epoch the send was filed at (record epoch =
+    W + m * epoch, see build_records), for a check that runs on `res.pieces`.
     """
     return {(r.identity, r.sender, (r.epoch - W) // m, b.receiver)
             for chain in paths.values() for r, b in chain if r.kind == NETWORK}
 
 
 def check_network_pacing(res: IdentityResolution, coarse_epoch: float,
-                         emitted: Optional[set] = None) -> List[Tuple[int, int]]:
+                         emitted: Optional[set] = None, origin: int = 0) -> List[Tuple[int, int]]:
     """Per-uplink (network-layer) realizability: which paced sends still fire early.
+
+    `res` is anything with `.pieces`: the coarse `IdentityResolution` (epochs in coarse units,
+    `origin` 0), or -- as `build_flat_schedule` calls it -- the stitched NETWORK records on the fine
+    axis, with `origin` the fine epoch of coarse epoch 0 (the prologue width W). The rule is the
+    same affine-invariant predicate in either unit; only the fine-axis form stays true after the
+    records have been re-timed off the band edges.
 
     This is the network layer's own pacing check, run in its own units (coarse epochs) -- the
     counterpart to the flat check in teccl.ncclize.helpers, which cannot reason correctly about a
@@ -449,8 +481,8 @@ def check_network_pacing(res: IdentityResolution, coarse_epoch: float,
         tick available. ncclize realizes this one as a depid/deps edge on the send, which the
         kernel discharges when the proxy marks the recv slot filled.
 
-    At k=0 the send is held by the egress staging it depends on (P1). If NEITHER clock ticks at k
-    (k>0) nothing pins the send and it fires as early as its data dependency allows; those
+    At k <= origin the send is held by the egress staging it depends on (P1). If NEITHER clock
+    ticks at a later k nothing pins the send and it fires as early as its data dependency allows; those
     residuals are returned as (gpu, epoch) pairs. Closing them needs a clock this layer does not
     have -- the remaining cases are GPUs that neither send nor receive anything paced in the
     preceding epoch.
@@ -481,7 +513,7 @@ def check_network_pacing(res: IdentityResolution, coarse_epoch: float,
     residual: List[Tuple[int, int]] = []
     for gpu, epochs in sorted(starts.items()):
         for k in sorted(epochs):
-            if k == 0 or k in finishes[gpu] or k in arrivals[gpu]:
+            if k <= origin or k in finishes[gpu] or k in arrivals[gpu]:
                 continue
             residual.append((gpu, k))
     return residual
@@ -489,8 +521,8 @@ def check_network_pacing(res: IdentityResolution, coarse_epoch: float,
 
 def build_flat_schedule(res: IdentityResolution, intra_flows: Sequence[IntraFlow],
                         fine_topology: Topology, fine_demand, coarse_epoch: float,
-                        collective: str, grid: Optional[Tuple[float, int]] = None
-                        ) -> Tuple[Dict, List[Send]]:
+                        collective: str, grid: Optional[Tuple[float, int]] = None,
+                        left_shift: bool = False) -> Tuple[Dict, List[Send]]:
     """The assembled hierarchical solution -> one flat schedule dict on the fine topology.
 
     Runs ONCE, at the end, on flows that `flatten.rebase` has already folded into the ROOT's
@@ -501,6 +533,12 @@ def build_flat_schedule(res: IdentityResolution, intra_flows: Sequence[IntraFlow
     LevelSolution -- so the axis laid out here is the same one the recursion folded onto rather than
     an independent recomputation. It defaults to re-deriving for callers replaying a schedule from
     JSON, who have no LevelSolution to take it from.
+
+    `left_shift` re-times the records that ship (teccl/retime.py) before anything is serialized.
+    This is the one place the pass can run for a hierarchical schedule: it needs the absolute axis,
+    the dependencies across every kind of record (staging -> network -> fan-out), and every link's
+    load at once, and none of that exists until `build_records`. The re-timed records go through the
+    same capacity check and back-trace as the laid-out ones, and are what `serialize` writes.
 
     Returns (flow_str_info, records). The records keep every send's fan-out; the info dict is the
     per-branch projection ncclize reads today.
@@ -513,30 +551,42 @@ def build_flat_schedule(res: IdentityResolution, intra_flows: Sequence[IntraFlow
     assert_bands_fit(intra_flows, m, num_coarse_epochs)
 
     records, W = build_records(res, intra_flows, m)
-    assert_link_capacity(records, fine_topology, coarse_epoch, res.scale, m)
+    assert_link_capacity(records, fine_topology, delta, res.scale)
     paths = back_trace(records, fine_demand, res.subdivision)
+
+    if left_shift:
+        from teccl.retime import left_shift as retime
+        records, report = retime(shipped_records(records, paths),
+                                 link_budget(fine_topology, delta, res.scale))
+        print(f"[flat] {report.summary()}")
+        assert_link_capacity(records, fine_topology, delta, res.scale)
+        paths = back_trace(records, fine_demand, res.subdivision)
 
     # Network-layer pacing residuals (paced sends neither clock can pin). Reported, not fatal.
     # Runs AFTER back_trace and on its surviving deliveries only: ncclize derives its gate manifest
-    # from the demand chains, so a check over all of res.pieces would count pruned deliveries as
+    # from the demand chains, so a check over every network record would count pruned deliveries as
     # clock ticks the emitted schedule does not have and report residuals as pinned. See
-    # check_network_pacing's docstring for the measured case that motivated this.
-    emitted = emitted_network_sends(paths, W, m)
-    pruned = sum(1 for p in res.pieces
-                 if not any((p.identity, p.sender, p.epoch, b.receiver) in emitted for b in p.fanout))
-    residual = check_network_pacing(res, coarse_epoch, emitted)
+    # check_network_pacing's docstring for the measured case that motivated this. It runs on the
+    # records, in fine epochs, so it judges the schedule that is written whether or not it was
+    # re-timed.
+    network = [r for r in records if r.kind == NETWORK]
+    emitted = emitted_network_sends(paths)
+    pruned = sum(1 for r in network
+                 if not any((r.identity, r.sender, r.epoch, b.receiver) in emitted for b in r.fanout))
+    residual = check_network_pacing(SimpleNamespace(pieces=network), coarse_epoch, emitted,
+                                    origin=W)
     if pruned:
         print(f"[flat] network pacing: {pruned} paced send(s) are pruned by back_trace and never "
               f"emitted; they are excluded from the pacing clocks below (see the deferred coarse "
               f"no-copy relay gap in check_network_pacing's docstring)")
     if residual:
-        print(f"[flat] network pacing: {len(residual)} (gpu, epoch) send group(s) fire early -- at "
-              f"epoch k no send from that GPU finishes serializing (P2) and no paced delivery "
-              f"arrives at it (P3), so nothing pins them to their coarse epoch [(gpu, epoch)]: "
+        print(f"[flat] network pacing: {len(residual)} (gpu, fine epoch) send group(s) fire early "
+              f"-- at that epoch no send from that GPU finishes serializing (P2) and no paced "
+              f"delivery arrives at it (P3), so nothing pins them [(gpu, fine epoch)]: "
               f"{residual[:8]}")
     else:
-        print("[flat] network pacing: every emitted paced send is pinned to its coarse epoch, by "
-              "one of the GPU's own sends completing (P2) or by a delivery arriving at it (P3)")
+        print("[flat] network pacing: every emitted paced send is pinned, by one of the GPU's own "
+              "sends completing (P2) or by a delivery arriving at it (P3)")
 
     # Algorithmic bandwidth counts the demand-bearing sources, matching the convention in
     # lp_formulation.get_flow_schedule (len(self.sources)); payload_per_gpu comes from the scale,
