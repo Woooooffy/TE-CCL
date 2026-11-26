@@ -225,12 +225,14 @@ class LevelSolution:
         transfer with several receivers in the parent.
 
         `epoch` becomes the round offset because a piece leaving in this level's epoch k is,
-        from the parent's point of view, a transfer in round k of the band it granted.
+        from the parent's point of view, a transfer in round k of the band it granted. `span`
+        carries over the same way: both are still in THIS level's epochs here, and
+        `flatten.rebase` converts the two together into the parent's rounds.
         """
         return [IntraFlow(
             cell=cell_id, identity=p.identity, sender=p.sender,
             fanout=tuple(Branch(b.receiver, b.via) for b in p.fanout), volume=p.volume, band=band,
-            local_round=int(p.epoch), kind="sublevel_transfer", hard=False)
+            local_round=int(p.epoch), span=p.span, kind="sublevel_transfer", hard=False)
             for p in self.pieces]
 
 

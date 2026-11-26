@@ -230,7 +230,11 @@ def rebase(sol, cell_id: int, band: int, sub_topology=None) -> List[IntraFlow]:
 
     out = [replace(f, band=band, local_round=(f.band - PROLOGUE_BAND) * w + f.local_round)
            for f in flows]
-    # `pieces_as_flows` already put the child's epoch in `local_round`; place it at that epoch's
-    # window leading edge, on the same axis the flows above were just mapped onto.
-    out += [replace(p, band=band, local_round=(p.local_round + 1) * w) for p in pieces]
+    # `pieces_as_flows` already put the child's epoch in `local_round` and its span in `span`, both
+    # in CHILD epochs; place the piece at that epoch's window leading edge, on the same axis the
+    # flows above were just mapped onto, and stretch its span by the same stride. A piece holding
+    # its link for one child epoch holds it for w rounds: converting only the start would record a
+    # w-round transfer as a one-round burst at w times the link rate, landing w-1 rounds early.
+    out += [replace(p, band=band, local_round=(p.local_round + 1) * w, span=p.span * w)
+            for p in pieces]
     return out

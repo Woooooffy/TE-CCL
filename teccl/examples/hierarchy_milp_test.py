@@ -247,6 +247,9 @@ def test_multicast_survives_the_fold():
     assert flow.sender == 10 and [(b.receiver, b.via) for b in flow.fanout] == [
         (12, (14,)), (13, (14,))], flow
     assert flow.band == 2 and flow.local_round == (1 + 1) * 4, flow
+    # The span is in child epochs too and stretches by the same stride: one child epoch on the
+    # link is 4 parent rounds, not a 1-round burst at 4x the link rate.
+    assert flow.span == child_send.span * 4, flow
     try:
         flow.receiver
         raise AssertionError("a multicast flow has no single receiver")
