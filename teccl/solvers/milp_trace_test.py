@@ -186,7 +186,7 @@ def _replay(topology, switch_copy, flows, demand_met, buffers, copies=None):
                                          max(demand_met.values()))
     f.find_demand_satisfied_k = lambda: max(demand_met.values())
     f.sources = [n for n in f.nodes if f.demand[n].any()]     # set by initialize_variables
-    f.dfs_remove_unnecessary_flows(astar=False)
+    f.dfs_remove_unnecessary_flows()
     return f
 
 

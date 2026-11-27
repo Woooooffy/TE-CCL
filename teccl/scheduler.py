@@ -10,7 +10,6 @@ from gurobipy import GRB
 from teccl.input_data import *
 from teccl.sends import schedule_json
 from teccl.solvers.milp_formulation import MILPFormulation
-from teccl.solvers.allgather_astar import AStarFormulation
 from teccl.solvers.lp_formulation import LPFormulation
 from teccl.solvers.base_formulation import BaseFormulation
 from teccl.topologies.dgx1 import DGX1
@@ -168,11 +167,6 @@ class TECCLSolver(object):
                 raise NotImplementedError(
                     f"MILP formulation is only implemented for ALLGATHER and ALLTOALL, "
                     f"not {collective}")
-            if user_input.instance.objective_type == ObjectiveType.ASTAR:
-                if collective != Collective.ALLGATHER:
-                    raise NotImplementedError(
-                        f"The A* objective is only implemented for ALLGATHER, not {collective}")
-                return AStarFormulation(user_input, topology)
             if collective == Collective.ALLTOALL:
                 # The MILP is demand-tensor driven exactly like the LP -- it never branches on
                 # the collective, it just satisfies self.demand -- so alltoall needs nothing but
@@ -410,10 +404,9 @@ class TECCLSolver(object):
             return
 
         if user_input.instance.left_shift and (
-                not isinstance(solver, MILPFormulation) or isinstance(solver, AStarFormulation)):
+                not isinstance(solver, MILPFormulation)):
             # The left shift re-times Send records, and only the MILP's extraction produces them
-            # on a flat solve: the LP's flows are fractional with no per-transmission records,
-            # and A* assembles its schedule across rounds.
+            # on a flat solve: the LP's flows are fractional with no per-transmission records.
             logging.warning(
                 f"left_shift is set but {type(solver).__name__} produces no Send records on a flat "
                 f"solve; the schedule is written as solved")

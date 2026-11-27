@@ -1,7 +1,6 @@
 import logging
 import math
 from abc import ABC, abstractmethod
-from itertools import product
 from typing import List, Tuple
 
 import gurobipy as gp
@@ -145,37 +144,6 @@ class BaseFormulation(ABC):
         """
         epoch_capacity = self.topology.capacity[i][j] * self.epoch_duration
         return max(0, math.ceil(1 / epoch_capacity) - 1)
-
-    def compute_floyd_warshall(self) -> None:
-        """
-            Computes the shortest path between all pairs of nodes in the network,
-            where the distance between two nodes is the number of epochs it
-            takes for a chunk to travel between them.
-        """
-        INF = float("inf")
-        # epoch_distance is the number of epochs it takes for a chunk to cross the link
-        epoch_distance = []
-        for i, row in enumerate(self.topology.capacity):
-            dist_row = []
-            for j, c in enumerate(row):
-                if c > 0:
-                    epochs_for_one_chunk = 1 / (c * self.epoch_duration)
-                    alpha_epochs = 0
-                    if (self.topology.alpha[i][j] / self.epoch_duration) > self.user_input.instance.alpha_threshold:
-                        alpha_epochs = math.ceil(
-                            self.topology.alpha[i][j] / self.epoch_duration)
-                    total_epochs = epochs_for_one_chunk + alpha_epochs
-                    dist_row.append(total_epochs)
-                else:
-                    dist_row.append(INF)
-            epoch_distance.append(dist_row)
-        n = len(self.topology.capacity)
-
-        for k, i, j in product(range(n), repeat=3):
-            epoch_distance[i][j] = min(
-                epoch_distance[i][j], epoch_distance[i][k] + epoch_distance[k][j])
-
-        self.floyd_warshall = epoch_distance
 
     class LinkType(Enum):
         GPU_GPU = 1

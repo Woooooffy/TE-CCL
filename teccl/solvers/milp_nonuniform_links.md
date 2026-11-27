@@ -79,10 +79,8 @@ Delivery therefore takes **`1 + beta(L1) + Σ alpha`**. Meanwhile each link Li i
 own `beta(Li) + 1` epochs in the capacity window, starting at that hop's own epoch.
 
 **The LP is immune.** Flow is continuous and splits across epochs, so it has no `beta` machinery,
-and its per-epoch row `capacity · epoch` is exact. **The A\* variant** (`allgather_astar.py`)
-inherits the MILP rules. Its `compute_floyd_warshall` (`base_formulation.py:149-178`) uses
-**store-and-forward** per-hop distances, `Σ 1/(c·Δ)`, which are inconsistent with the cut-through
-rules above. That is a side note, worth a line in the findings.
+and its per-epoch row `capacity · epoch` is exact. (The A\* variant, `allgather_astar.py`, was
+removed on 2026-11-26; its store-and-forward Floyd-Warshall distances no longer exist.)
 
 ## 2. When it matters
 
@@ -242,7 +240,7 @@ Constraints any fix must respect:
 - the LP must stay untouched;
 - every place that re-derives the offsets must change together: `_arrival_flow`, the switch send
   rule, `hop_timing`, `get_viable_predecessors`, `initialize_variables` pruning,
-  `use_one_less_epoch`, the objective's windows (`milp_formulation.py:555-558`), and the A\* variant.
+  `use_one_less_epoch`, and the objective's windows (`milp_formulation.py:555-558`).
 
 ## 7. Pointers
 

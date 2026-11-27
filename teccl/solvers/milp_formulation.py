@@ -230,8 +230,7 @@ class MILPFormulation(BaseFormulation):
         # feasible set or optimum -- and shrinks the model by num_nodes/#sources.
         # Relaying is preserved: an idle node still forwards an active source's
         # chunk as an intermediate i/j hop in flow[active_source][i][j] (the node
-        # dimension stays all num_nodes). (AStarFormulation overrides this to keep
-        # all nodes as sources -- see its initialize_variables.)
+        # dimension stays all num_nodes).
         self.sources = [s for s in self.nodes if self.demand[s].any()]
         # Sparse container: the dense num_nodes^3 x num_chunks x num_epochs list this
         # used to be is almost entirely zeros -- only real links carry a variable, and
@@ -292,10 +291,10 @@ class MILPFormulation(BaseFormulation):
         logging.debug(
             f'Finished initializing buffer and demand_sat variables in {time.time()- time_start}')
 
-    def destination_constraints(self, astar_multiple_rounds: bool = False) -> None:
+    def destination_constraints(self) -> None:
         """
-            Adds constraints to the model for calculating the demand satisfied at each node after each epoch.
-            When astar_multiple_rounds is False, it adds constraints that demand must be satisfied by the end of the last epoch.
+            Adds constraints to the model for calculating the demand satisfied at each node after each epoch,
+            and that every demand is satisfied by the end of the last epoch.
         """
         logging.debug(f'Adding destination constraints')
         start = time.time()
@@ -325,10 +324,9 @@ class MILPFormulation(BaseFormulation):
                                 self.flow[s][i][d][c][k - alpha_num_back - beta_num_back])
                 self.model.addConstr(dem_sat_constr == self.total_demand_sat[
                     s][d][c][k], name="dest_total_last_s_%d_d_%d_c_%d_k_%d" % (s, d, c, k))
-                if not astar_multiple_rounds:
-                    # At the end of the last epoch, the demand must be satisfied if it is not an A* round
-                    self.model.addConstr(self.total_demand_sat[
-                        s][d][c][k] == self.demand[s][d][c], name="dest_final_s_%d_d_%d_c_%d_k_%d" % (s, d, c, k))
+                # At the end of the last epoch, the demand must be satisfied.
+                self.model.addConstr(self.total_demand_sat[
+                    s][d][c][k] == self.demand[s][d][c], name="dest_final_s_%d_d_%d_c_%d_k_%d" % (s, d, c, k))
         logging.debug(
             f'Finished adding destination constraints in {time.time() - start}')
 
@@ -376,7 +374,7 @@ class MILPFormulation(BaseFormulation):
             return self.flow[s][j][i][c][k - alpha_num_back - 1 - beta_num_back]
         return None
 
-    def node_constraint_helper(self, i: int, s: int, c: int, k: int, previous_round_buffers: List[List[int]]) -> None:
+    def node_constraint_helper(self, i: int, s: int, c: int, k: int) -> None:
         """
             Adds contraints to model how the buffer changes with each epoch.
             Adds constraints to model what flows can arise from a node given the buffers.
@@ -385,13 +383,8 @@ class MILPFormulation(BaseFormulation):
         if k == 0 and i != s:
             # The node i is not the source and the epoch is the first epoch.
             buffer_constr.add(self.buffer[s][i][c][k])
-            from_last_round = 0
-            if i not in self.topology.switch_indices and previous_round_buffers:
-                # If the node is not a switch then it can have the chunk from the previous round into the buffer.
-                # For a switch, buffer is always zero; the previous round flows are accounted in the flow constraints below.
-                from_last_round = previous_round_buffers[s][i][c][0]
             self.model.addConstr(
-                buffer_constr == from_last_round, name="node_first_buffer_s_%d_i_%d_c_%d_k_%d" % (s, i, c, k))
+                buffer_constr == 0, name="node_first_buffer_s_%d_i_%d_c_%d_k_%d" % (s, i, c, k))
         elif k == 0 and i == s:
             # max request for chunk C that originates from node s.
             dem_c = max([self.demand[s][d][c] for d in self.nodes])
@@ -407,11 +400,6 @@ class MILPFormulation(BaseFormulation):
                     arrival = self._arrival_flow(s, j, i, c, k)
                     if arrival is not None:
                         buffer_constr.add(arrival)
-            if previous_round_buffers and k < len(previous_round_buffers[s][i][c]):
-                if previous_round_buffers[s][i][c][k - 1] == 0 and previous_round_buffers[s][i][c][k] == 1:
-                    # The chunk sent in the previous round arrived by the beginning of epoch k
-                    # If previous k-1 is positive, it means the chunk has arrived before.
-                    buffer_constr.add(previous_round_buffers[s][i][c][k])
             self.model.addConstr(buffer_constr == self.buffer[
                 s][i][c][k], name="node_buffer_s_%d_i_%d_c_%d_k_%d" % (s, i, c, k))
         elif i in self.topology.switch_indices:
@@ -446,8 +434,7 @@ class MILPFormulation(BaseFormulation):
             # hence paced at its slowest link (see the pace-class note at the top of the class).
             # Every in-link counts at k - alpha, the GPU->switch one included: the traversal's
             # links all start in the sender's epoch. Epoch 0 is no exception -- a source GPU's
-            # epoch-0 send is relayed in epoch 0. (previous_round_buffers is A*-only and A* keeps
-            # its own timing rules, so it is not threaded through here.)
+            # epoch-0 send is relayed in epoch 0.
             inflow = defaultdict(lambda: gp.LinExpr(0.0))
             for j in self.nodes:
                 if self.topology.capacity[j][i] > 0:
@@ -485,9 +472,6 @@ class MILPFormulation(BaseFormulation):
                         if k - alpha_num_back - 1 - beta_num_back >= 0:
                             switch_node_constr.add(
                                 self.flow[s][j][i][c][k - alpha_num_back - 1 - beta_num_back])
-
-            if previous_round_buffers and k < len(previous_round_buffers[s][i][c]):
-                switch_node_constr.add(previous_round_buffers[s][i][c][k])
 
             self._switch_egress_constr(
                 switch_node_constr,
@@ -557,7 +541,7 @@ class MILPFormulation(BaseFormulation):
                     if inflow.size() != 1 or inflow.getConstant():
                         self.model.addConstr(inflow <= 1, name="switch_single_" + tag)
 
-    def node_constraints(self, previous_buffers=None) -> None:
+    def node_constraints(self) -> None:
         logging.debug(f'Adding node buffer and flow constraints')
         start = time.time()
         # s ranges only over demand-bearing sources; i (the node whose buffer/flow
@@ -565,7 +549,7 @@ class MILPFormulation(BaseFormulation):
         # an active source's chunk. flow/buffer for a zero-demand source are provably
         # 0 and were not created, so their constraints would be vacuous.
         for i, s, c, k in product(self.nodes, self.sources, self.chunks, self.epochs):
-            self.node_constraint_helper(i, s, c, k, previous_buffers)
+            self.node_constraint_helper(i, s, c, k)
         logging.debug(
             f'Finished adding node buffer and flow constraints in {time.time() - start}')
 
@@ -1006,12 +990,12 @@ class MILPFormulation(BaseFormulation):
             ("latency_chain", latency_chain, 0.0),
         ]
 
-    def encode_problem(self, use_one_less_epoch: bool = False, previous_buffers: List[List[int]] = []) -> int:
+    def encode_problem(self, use_one_less_epoch: bool = False) -> int:
         setup_start = time.time()
         self.model = gp.Model(self.solver_name, env=get_gurobi_env())
         self.initialize_variables()
         self.destination_constraints()
-        self.node_constraints(previous_buffers)
+        self.node_constraints()
         self.forward_dwell_constraints()
         self.capacity_constraints()
         self.switch_acyclicity_constraints()
@@ -1296,7 +1280,7 @@ class MILPFormulation(BaseFormulation):
         sends.sort(key=_send_order)
         return sends
 
-    def dfs_remove_unnecessary_flows(self, astar: bool) -> Tuple[List[Tuple[int, int, int, int, int]], Dict]:
+    def dfs_remove_unnecessary_flows(self) -> Tuple[List[Tuple[int, int, int, int, int]], Dict]:
         """
             This function removes the unnecessary flows from the list of flows.
             Traces the path of the chunk from the destination to the source accumulating the flows required to satisfy the demand.
@@ -1304,26 +1288,6 @@ class MILPFormulation(BaseFormulation):
         """
         flows, demand_met_epoch, buffers, _ = self.get_flows_buffer_demand()
         logging.debug(f'Number of flows before pruning: {len(flows)}')
-        if astar:
-            # In an A* round, we can't say whether a flow is required or not until the end of all the rounds as
-            #  the node receiving the chunk may be an intermediate node in the path to the destination in the later rounds.
-            flows.sort(key=lambda x: x[4])
-            flows_str_info = {}
-            flows_str_info["1-Epoch_Duration"] = self.epoch_duration
-            flows_str_info["2-Expected_Epoch_Duration"] = self.expected_epoch_duration
-            flows_str_info["3-Epochs_Required"] = self.find_demand_satisfied_k() + 1
-            flows_str_info["4-Collective_Finish_Time"] = flows_str_info["1-Epoch_Duration"] * flows_str_info["3-Epochs_Required"]
-            # node_per_chassis * chassis assumes every chassis contributes the same GPU
-            # count; on heterogeneous topologies (e.g. HeteroTaperedCluster) that undercounts
-            # the real number of demand-bearing sources. Count actual sources from self.demand
-            # instead -- correct for any topology, and unaffected by AStar's self.sources
-            # override (self.demand itself is never overridden), so it holds here even though
-            # this branch runs for AStarFormulation instances too.
-            num_data_sources = sum(1 for s in self.nodes if self.demand[s].any())
-            flows_str_info["5-Algo_Bandwidth"] = num_data_sources * self.topology.chunk_size * self.num_chunks / flows_str_info["4-Collective_Finish_Time"]
-            flows_str_info['7-Flows'] = [
-                f"Chunk {c} from {s} traveled over {i}->{j} in epoch {k}" for s, i, j, c, k in flows]
-            return flows, flows_str_info
         # Three steps, each reading only what the previous one produced: the solver's flows become
         # the forest of Sends (`self.sends`, the schedule), the schedule is optionally re-timed, and
         # every output section is rendered from the schedule alone -- so whatever happens to the
@@ -1473,9 +1437,8 @@ class MILPFormulation(BaseFormulation):
         flows_str_info["2-Expected_Epoch_Duration"] = self.expected_epoch_duration
         flows_str_info["3-Epochs_Required"] = epochs_required
         flows_str_info["4-Collective_Finish_Time"] = flows_str_info["1-Epoch_Duration"] * flows_str_info["3-Epochs_Required"]
-        # See the astar branch above: node_per_chassis * chassis assumes uniform GPUs-per-
-        # chassis, which breaks on heterogeneous topologies. len(self.sources) is exactly the
-        # demand-bearing source count here (self.sources is not overridden on this path).
+        # len(self.sources) is the demand-bearing source count, which is right on heterogeneous
+        # topologies too (node_per_chassis * chassis assumes uniform GPUs per chassis).
         # A schedule that delivers nothing (every demand untraced) finishes at 0 and moves nothing.
         finish = flows_str_info["4-Collective_Finish_Time"]
         flows_str_info["5-Algo_Bandwidth"] = (len(self.sources) * self.topology.chunk_size
@@ -1573,8 +1536,7 @@ class MILPFormulation(BaseFormulation):
                 # under debug to confirm/locate any (e.g. if that constraint is disabled).
                 self.diagnose_switch_phantom_cycles()
             if not self.required_flows:
-                self.required_flows, self.flows_str_info = self.dfs_remove_unnecessary_flows(
-                    astar=False)
+                self.required_flows, self.flows_str_info = self.dfs_remove_unnecessary_flows()
             return self.required_flows, self.flows_str_info
         else:
             return [], {}

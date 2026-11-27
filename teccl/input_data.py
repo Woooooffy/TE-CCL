@@ -47,7 +47,6 @@ class ObjectiveType(Enum):
         1 - BINARY_USED_EPOCHS - Uses a binary variable for each epoch and minimizes the number of used epochs.
         2 - TOTAL_DEMAND - Gives a reward starting from the epoch all the demands are met.
         3 - PAPER - For each demand met, gives a reward starting from the epoch the demand is met.
-        4 - ASTAR - Motivate the solver to make as much progress towards the goal of satisfying all demands as possible in each epoch.
         5 - TOTAL_DEMAND_MIN_SWITCH_HOPS - Identical reward to TOTAL_DEMAND, plus a tiny per-hop
             penalty on flow crossing switch->switch links (e.g. leaf<->spine). Among solutions
             that finish in the same epoch (the TOTAL_DEMAND term dominates), this makes the
@@ -80,7 +79,6 @@ class ObjectiveType(Enum):
     BINARY_USED_EPOCHS = 1
     TOTAL_DEMAND = 2
     PAPER = 3
-    ASTAR = 4
     TOTAL_DEMAND_MIN_SWITCH_HOPS = 5
     LEXICOGRAPHIC = 6
 
@@ -260,7 +258,7 @@ class InstanceParams:
     # makespan and every landing can only improve. Applied to the FINAL schedule only: the flat
     # MILP's records between extraction and output, and the hierarchical stitch's records (never a
     # level of the hierarchy, whose timing the stitch re-lays). Skipped with a warning where there
-    # are no records to shift (a flat LP solve, A*), and by the pass itself where its guarantee does
+    # are no records to shift (a flat LP solve), and by the pass itself where its guarantee does
     # not hold (propagation delay, or a store-and-forward switch on a path).
     left_shift: bool = False
     switch_pipeline: bool = True # If True, switches are a cut-through (pipelined) fabric: a chunk relayed through switches only pays propagation delay per hop, not a full store-and-forward serialization epoch. If False, every switch hop is store-and-forward. Which hops are made cut-through depends on the formulation: allgather pipelines the switch->switch and switch->gpu (egress) hops; alltoall pipelines the gpu->switch (ingress) and switch->switch hops. (The complementary leg is already handled by each formulation's structure: the first gpu->switch hop for allgather, the final switch->gpu hop for alltoall.)

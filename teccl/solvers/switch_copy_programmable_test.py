@@ -80,7 +80,7 @@ def test_model_structure():
     f.model = gp.Model("structure", env=get_gurobi_env())
     f.initialize_variables()
     f.destination_constraints()
-    f.node_constraints([])
+    f.node_constraints()
     f.model.update()
     names = [c.ConstrName for c in f.model.getConstrs() if c.ConstrName.startswith("switch_flow_")]
 
