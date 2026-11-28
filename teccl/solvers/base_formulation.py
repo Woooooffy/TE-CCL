@@ -371,12 +371,12 @@ class BaseFormulation(ABC):
         A COST tier is one whose objective has no negative coefficient on a variable with a
         finite lower bound: every term only charges activity, so its floor -- the value with every
         variable at its lower bound -- is a true lower bound, and any schedule that reaches it is
-        optimal. host_relay and the LP's switch_chain are cost tiers (floor 0: no relay, no switch
+        optimal. The LP's host_relay and switch_chain are cost tiers (floor 0: no relay, no switch
         hop); makespan, latency and the MILP's latency_chain are not -- they reward progress, and
         their floor (everything met at epoch 0) is never feasible.
 
         A cost tier often reaches its floor: on rail_optimized_256gpu_dual_plane b4 host_relay
-        is 0. Gurobi still spent 2 h on that tier's root LP (7000 s of crossover) only to bound it
+        (then a MILP tier too) is 0. Gurobi still spent 2 h on that tier's root LP (7000 s of crossover) only to bound it
         at 0, and its heuristics found the 0-relay schedule 5 s after the root. So every tier after
         the first gets
           NoRelHeurTime = budget     Gurobi's no-relaxation heuristic, the one heuristic that runs
@@ -404,7 +404,7 @@ class BaseFormulation(ABC):
                       else self.COST_TIER_NOREL_SHARE_OF_LIMIT * hours * 60 * 60)
             env = self.model.getMultiobjEnv(index)
             # Every tier after the first gets the pre-root search, not only cost tiers: the MILP's
-            # latency_chain tier would otherwise start from the host_relay tier's arbitrary 0-relay
+            # latency_chain tier would otherwise start from the previous tier's arbitrary
             # schedule. Only a cost tier has a floor to stop at.
             env.setParam("NoRelHeurTime", budget)
             if floor is None:

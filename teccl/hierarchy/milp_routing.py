@@ -386,7 +386,7 @@ def _place_column(d: Identity, holder: int, sends: Sequence[Send], gateways: Dic
     Phase p places the landings of kind p, and each forward once its cell's landing is placed,
     recording both in `decided`, keyed (d, send, branch) and (d, send); the ORDINARY phase also
     appends the output. Placed column by column instead, a looser landing took the one GPU a later,
-    tighter one needed whenever most columns relay, as they do without the host_relay tier. One call
+    tighter one needed whenever most columns relay, as they do on the MILP (no host_relay tier). One call
     with the defaults (an empty `decided`, the ORDINARY phase) places a lone column in one pass.
 
     `at[cell]` is the GPU holding `d` in that cell and `ready[cell]` the epoch it holds it from. For

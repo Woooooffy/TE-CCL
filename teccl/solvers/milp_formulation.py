@@ -1111,8 +1111,7 @@ class MILPFormulation(BaseFormulation):
         over the extra chunk index this formulation carries:
 
           tier 0, makespan:      the epoch by which every demand is met (makespan_tier).
-          tier 1, host relay:    flow leaving a host that did not originate there (s != n).
-          tier 2, latency+chain: latency + switch_chain at equal weight, where
+          tier 1, latency+chain: latency + switch_chain at equal weight, where
                                    latency      = -sum over (s, d, c, k) of total_demand_sat:
                                                   every chunk pays one unit for every epoch it
                                                   has not landed yet;
@@ -1121,8 +1120,16 @@ class MILPFormulation(BaseFormulation):
                                                   traverses: 0 for a direct link, 1 for
                                                   gpu->switch->gpu, 3 for leaf->spine->leaf.
 
-        Latency and switch chain share one tier, after host relay. As separate tiers (latency
-        above relay above chain, as the LP still has them), latency pinned at its exact optimum
+        There is no host relay tier (the LP has one). A forward by a GPU that wants the chunk
+        replaces a send from its source one for one, so it costs no traffic, and exploiting it is
+        much of what a solve is for: charging it only pushes sends back onto the source, at the
+        cost of latency (measured 2026-11-28, Schedules/reduction_host_relay). What the tier was
+        guarding -- a cell forwarding in its arrival epoch with no time for the hop to another GPU
+        of the cell -- is a constraint here, forward_dwell_constraints; a GPU of a flat solve owns
+        both of its links, so it forwards from its buffer the epoch after a chunk lands.
+
+        Latency and switch chain share one tier. As separate tiers (latency above chain, as the
+        LP still has them), latency pinned at its exact optimum
         decides the routing alone: on rail_optimized_256gpu_dual_plane b4 that is every cell's
         ingress saturated in every epoch, which costs switch_chain 119+ against the 64 of a leaf
         broadcast, for 2.45% of summed completion epochs. One tier lets a switch hop be traded
@@ -1134,9 +1141,9 @@ class MILPFormulation(BaseFormulation):
         (-8928, 64) = -8864), and the merged tier reached the same flat finish as the four
         separate tiers (611 flat epochs) in ~1050 s instead of 4588 s.
 
-        Relay therefore outranks latency on the MILP: only makespan can force a host relay. The
-        tier has negative coefficients, so it is not a cost tier (no floor stop), but like every
-        tier after the first it gets the pre-root NoRel search, and as the last tier it stops at
+        The latency_chain tier has negative coefficients, so it is not a cost tier (no floor stop),
+        but like every tier after the first it gets the pre-root NoRel search, and as the last tier
+        it stops at
         BaseFormulation.LAST_TIER_MIP_GAP (see _set_cost_tier_stops and _set_last_tier_gap).
 
         Only variables that were actually created are read; the sparse flow container returns
@@ -1150,17 +1157,6 @@ class MILPFormulation(BaseFormulation):
         makespan = self.makespan_tier(
             lambda k: (self.total_demand_sat[s][d][c][k] for s, d, c in demanded))
 
-        relay = gp.LinExpr(0.0)
-        for n in self.host_indices():
-            for j in self.nodes:
-                if self.topology.capacity[n][j] <= 0:
-                    continue
-                for s in self.sources:
-                    if s == n:
-                        continue
-                    for c, k in product(self.chunks, self.epochs):
-                        relay.add(self.flow[s][n][j][c][k], 1.0)
-
         latency_chain = gp.LinExpr(0.0)
         for s, d, c, k in product(self.sources, self.nodes, self.chunks, self.epochs):
             if self.demand[s][d][c]:
@@ -1169,25 +1165,17 @@ class MILPFormulation(BaseFormulation):
             for s, c, k in product(self.sources, self.chunks, self.epochs):
                 latency_chain.add(self.flow[s][i][j][c][k], 1.0)
 
-        if instance.reduction_dual:
-            # The dual of a reduction (teccl/reduction_design.md, 6.3). host_relay would count
-            # merges performed at GPUs and prefer incast at the owner over aggregation trees at
-            # any latency cost, which no hardware cost supports: it is left out. The latency half
-            # of the last tier picks, mirrored, the reduction that releases contributions as LATE
-            # as possible; reduction_release_tier flips it to as EARLY as possible.
-            if instance.reduction_release_tier:
-                for s, d, c, k in product(self.sources, self.nodes, self.chunks, self.epochs):
-                    if self.demand[s][d][c]:
-                        latency_chain.add(self.total_demand_sat[s][d][c][k], 2.0)
-            return [
-                ("makespan", makespan, instance.objective_makespan_rel_tol),
-                ("release_chain" if instance.reduction_release_tier else "latency_chain",
-                 latency_chain, 0.0),
-            ]
+        # The dual of a reduction (teccl/reduction_design.md, 6.3): the latency half of the last
+        # tier picks, mirrored, the reduction that releases contributions as LATE as possible;
+        # reduction_release_tier flips it to as EARLY as possible.
+        release = instance.reduction_dual and instance.reduction_release_tier
+        if release:
+            for s, d, c, k in product(self.sources, self.nodes, self.chunks, self.epochs):
+                if self.demand[s][d][c]:
+                    latency_chain.add(self.total_demand_sat[s][d][c][k], 2.0)
         return [
             ("makespan", makespan, instance.objective_makespan_rel_tol),
-            ("host_relay", relay, instance.objective_relay_rel_tol),
-            ("latency_chain", latency_chain, 0.0),
+            ("release_chain" if release else "latency_chain", latency_chain, 0.0),
         ]
 
     def encode_problem(self, use_one_less_epoch: bool = False) -> int:

@@ -69,14 +69,16 @@ class ObjectiveType(Enum):
             multi-objective support, in strictly decreasing priority. The tiers differ by
             formulation (LPFormulation / MILPFormulation.hierarchical_objective_tiers):
               LP    latency > host relay > switch chain
-              MILP  makespan > host relay > latency + switch chain (weight 1)
+              MILP  makespan > latency + switch chain (weight 1)
             where
               makespan       MILP only: the epoch by which EVERY demand is met (the collective's
                              finish time), so the tiers below only choose among the fastest
                              schedules,
               latency        the demand-weighted completion time,
-              host relay     the volume a GPU forwards on behalf of another GPU (relay through a
-                             host burns that host's link bandwidth and its copy engines),
+              host relay     LP only: the volume a GPU forwards on behalf of another GPU (relay
+                             through a host burns that host's link bandwidth and its copy
+                             engines); the MILP has no such tier, see
+                             MILPFormulation.hierarchical_objective_tiers,
               switch chain   the number of switch hops the volume takes (flow entering a switch):
                              a direct link over a one-switch path, and a one-switch path over a
                              leaf->spine->leaf detour.
@@ -381,8 +383,8 @@ class InstanceParams:
     # --- Reducing collectives (teccl/reduction.py) ----------------------------------------------
     # Set by TECCLSolver, NOT by users: this instance solves the multicast DUAL of a reducing
     # collective, on the transposed topology. Inherited by every hierarchy level (deep-copied like
-    # level_depth). Under it the MILP copies only at reducing switches, adds the in-switch
-    # reduction rows, and drops the host_relay objective tier.
+    # level_depth). Under it the MILP copies only at reducing switches and adds the in-switch
+    # reduction rows.
     reduction_dual: bool = False
     # MILP only, under reduction_dual: flip the latency half of the last objective tier, so among
     # makespan-optimal duals the solver prefers reductions that release contributions EARLY

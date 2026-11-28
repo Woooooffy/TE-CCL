@@ -3,28 +3,28 @@ Behavioral tests for ObjectiveType.LEXICOGRAPHIC, run against BOTH formulations.
 differ by formulation:
 
   LP    latency > host_relay > switch_chain    (LPFormulation.hierarchical_objective_tiers)
-  MILP  makespan > host_relay > latency_chain  (MILPFormulation.hierarchical_objective_tiers),
-        where latency_chain = latency + switch_chain at weight 1.
+  MILP  makespan > latency_chain              (MILPFormulation.hierarchical_objective_tiers),
+        where latency_chain = latency + switch_chain at weight 1; the MILP has no relay tier.
 
-On the MILP only makespan outranks the relay penalty; latency and switch hops are traded in
-the last tier. The probes below decide every case either by makespan or by a tie on it, so the
+On the MILP latency and switch hops are traded in the last tier. The probes below decide every case either by makespan or by a tie on it, so the
 same routing assertions hold on both.
 
 Each test runs an AllGather between two GPUs on a tiny topology (teccl.topologies.
 objective_probes) that offers two routes, and asserts WHICH route the objective picks:
 
   [1] direct_vs_switch   equal-bandwidth direct link vs one-switch path.
-      Latency and host relay tie, so the switch-chain term decides: take the direct link,
+      Latency (and on the LP host relay) ties, so the switch-chain term decides: take the direct link,
       0 switch hops.
 
   [2] one_vs_two_switch  equal-bandwidth one-switch path vs two-switch path.
-      Latency and host relay tie again, so the switch-chain term decides: take the shorter
+      Latency (and on the LP host relay) ties again, so the switch-chain term decides: take the shorter
       chain.
 
   [3] slow_switch_vs_relay  a slow one-switch path vs a fast path relaying through a passive
-      GPU. The relay tier wants to avoid the relay, but the finish time outranks it (latency on
-      the LP, makespan on the MILP): when the relay is strictly faster it MUST be used, and when
-      the two paths are equally fast the relay must be dropped. Both directions are checked --
+      GPU. When the relay is strictly faster it MUST be used (the finish outranks the LP's relay
+      tier), and when the switch path is as fast it must be dropped: by the LP's relay tier, and on
+      the MILP by latency, since the relay's two store-and-forward hops land a chunk an epoch
+      later than the cut-through switch path. Both directions are checked --
       that is what makes it a test of the hierarchy rather than of any single term.
 
 Every test runs on the MILP (MILPFormulation) and on the LP (LPFormulation, which is what
@@ -195,7 +195,7 @@ def assert_hierarchy_installed(m):
     solved model carried the named objectives (makespan first on the MILP), and Gurobi's own
     optimal value for the makespan/relay/chain tiers equals what we measured off the solution.
     """
-    expected = (["makespan", "host_relay", "latency_chain"] if m["formulation"] == Formulation.MILP
+    expected = (["makespan", "latency_chain"] if m["formulation"] == Formulation.MILP
                 else ["latency", "host_relay", "switch_chain"])
     assert m["num_obj"] == len(expected), \
         f"expected {len(expected)} lexicographic objectives on the solved model, found " \
@@ -212,7 +212,7 @@ def assert_hierarchy_installed(m):
         assert abs(by_name["makespan"] + (NUM_EPOCHS - m["epochs"] + 1)) < 0.5, \
             f"Gurobi's makespan tier ({by_name['makespan']:g}) disagrees with the finish " \
             f"epoch ({m['epochs']} of {NUM_EPOCHS})"
-    assert abs(by_name["host_relay"] - m["host_relay"]) <= TOL, \
+    assert "host_relay" not in by_name or abs(by_name["host_relay"] - m["host_relay"]) <= TOL, \
         f"Gurobi's host_relay tier ({by_name['host_relay']:g}) disagrees with the flows " \
         f"({m['host_relay']:g}) -- the tier is not measuring what the test measures"
     if "switch_chain" in by_name:
@@ -273,10 +273,10 @@ def test_slow_switch_vs_relay(formulation=Formulation.MILP):
     [3] Finish time outranks the relay penalty, and only outranks it when it actually pays.
 
     (a) switch path 4x slower than the relay path -> the relay through the passive GPU is used,
-        even though the relay tier charges for it, because the finish is strictly earlier with
-        it (latency on the LP; makespan on the MILP, where it is the only tier above relay).
-    (b) same shape with the switch path made just as fast -> the finish ties, so the relay tier
-        takes over and the relay is dropped.
+        even though the LP's relay tier charges for it, because the finish is strictly earlier
+        with it (latency on the LP; makespan on the MILP).
+    (b) same shape with the switch path made just as fast -> the relay is dropped: by the relay
+        tier on the LP, and on the MILP by latency (the relay lands an epoch later).
     """
     passive = SlowSwitchVsRelay.PASSIVE
     slow = metrics(solve(build_topology(SlowSwitchVsRelay, passive=passive),
@@ -292,7 +292,7 @@ def test_slow_switch_vs_relay(formulation=Formulation.MILP):
         f"the relay path takes 2 epochs (2 hops); the slow switch path takes at least 4, so a " \
         f"finish-first objective must land at or under 3, got {slow['epochs']}: {slow['volume']}"
     assert fast["host_relay"] <= TOL, \
-        f"with both paths equally fast the relay is pure relay-tier cost and should be dropped: {fast['volume']}"
+        f"with the switch path as fast, the relay should be dropped: {fast['volume']}"
     assert fast["switch_hops"] > TOL, \
         f"dropping the relay means going through the switch: {fast['volume']}"
     print(f"    [3] slow_switch_vs_relay  OK  slow: epochs={slow['epochs']} relay={slow['host_relay']:g} "

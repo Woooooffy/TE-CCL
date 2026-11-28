@@ -15,14 +15,15 @@ all collective-agnostic groundwork:
 
 Decided 2026-11-26 (§11): reducing set defaults to ∅ (GPU-only); reduction resources in
 `TopologyParams`; left shift ON by default for reduction outputs; LP + any copy or reduce at a
-switch always raises; host_relay dropped in the dual (trial); release tier off; BROADCAST
+switch always raises; host_relay dropped from the MILP altogether (§11.10, 2026-11-28); release tier off; BROADCAST
 defaults to the MILP; names as proposed; unset `switch_copy` resolves per formulation (§11.11 a);
 A* removed (§11.8). Nothing in §11 is open.
 
 **Base: main 347aefb.** Main squashed the multicast branches (switch-copy-send and
 milp-tier-speedups, e0f67b6) and cleaned up after the squash (347aefb). What main changes for this
 plan:
-- the MILP tiers are now makespan > host_relay > latency_chain (§6.3, §9.1);
+- the MILP tiers were makespan > host_relay > latency_chain on main; host_relay has since been
+  dropped from the MILP for every collective (§11.10), leaving makespan > latency_chain;
 - `switch_no_drop` exists on main (§4.5);
 - automatic per-tier stops exist (§6.3);
 - two of the five §4.6 fixtures were deleted (§4.6, §6.1).
@@ -118,7 +119,7 @@ The constraints encode the following timing:
 | switch rule | per class: Σout ≤ in (no copy), or each out ≤ in (copy); switch buffer = 0 | `_switch_egress_constr`, :483-545 |
 | horizon | a send variable exists only if it can land: k + α_ℓ + b ≤ T − 1 | :182, :247-257 |
 | demand | `total_demand_sat[s][d][c][T−1] = 1` | `destination_constraints`, :281-319 |
-| objective tiers (LEXICOGRAPHIC, MILP) | makespan > host_relay > latency_chain, where latency_chain = −Σ_{s,d,c,k} `total_demand_sat` + Σ (flow entering a switch), at weight 1 | `hierarchical_objective_tiers`, :924-993 (latency half :981-985) |
+| objective tiers (LEXICOGRAPHIC, MILP) | makespan > latency_chain (host_relay dropped 2026-11-28, §11.10), where latency_chain = −Σ_{s,d,c,k} `total_demand_sat` + Σ (flow entering a switch), at weight 1 | `hierarchical_objective_tiers`, :924-993 (latency half :981-985) |
 
 Δ is the epoch duration, and T is `num_epochs`.
 
@@ -682,7 +683,7 @@ So the AG latency term, −Σ sat = −Σ(ℓ + 1), picks, among makespan-optima
 **as late as possible**. Flipping its sign (+Σ sat) picks the RS that releases as early as possible.
 
 **On main the MILP has no separate latency tier.** Latency shares the last tier with switch_chain at
-weight 1: `latency_chain = −Σ sat + Σ switch-ingress flow` (:981-985), below host_relay. The release
+weight 1: `latency_chain = −Σ sat + Σ switch-ingress flow` (:981-985), then below host_relay. The release
 tier therefore flips only the latency half:
 
 ```
@@ -722,6 +723,8 @@ merge costs 1, a GPU merge fed through that switch costs m). **Decided (trial, 2
 host_relay from the tiers under `reduction_dual` (§11.10), so the dual's tiers are makespan >
 latency_chain (or release_chain). The dual solve is then no longer the AG solve on Gᵀ tier for
 tier, but the makespan tier, and hence Theorem 1's makespan equality, is unchanged.
+**Superseded 2026-11-28:** host_relay is dropped from the MILP for every collective (§11.10), so
+the dual solve is again the AG solve on Gᵀ tier for tier.
 
 The tier and the left-shift do different jobs: the tier chooses among routings, and the left-shift
 only re-times the routing it is given.
@@ -869,7 +872,7 @@ three things, each gated so that a run with the flag off keeps its model fingerp
 |---|---|---|
 | `__init__` (:37-39) | `copy_switches &= reducing_switch_indices` | every copy decision already reads `copies_at()` (the switch rule, `class_copies`, the MTZ gate, the trace join), so one line keeps all four consistent |
 | new `switch_reduction_constraints()`, called from `encode_problem` beside `switch_acyclicity_constraints` | §5.2–5.4 rows, only when `has_multicast(self.demand_spec)` holds at this level and a reducing switch has a finite budget | a separate method; no existing row is touched. A unicast-only coarse level (§3.2) gets none |
-| `hierarchical_objective_tiers` (:924-993) | host_relay tier omitted (§11.10); the latency half of `latency_chain` flipped, only if `reduction_release_tier` is set; plus the cost-floor handling of §6.3 | §6.3 |
+| `hierarchical_objective_tiers` (:924-993) | host_relay tier omitted (§11.10; since 2026-11-28 for every collective); the latency half of `latency_chain` flipped, only if `reduction_release_tier` is set; plus the cost-floor handling of §6.3 | §6.3 |
 
 ### 9.2 Files
 
@@ -1002,6 +1005,14 @@ Done the same way as `alltoall.py` → `lp_formulation.py` (9d4a844):
     `reduction_dual`: makespan > latency_chain / release_chain only; one condition in
     `hierarchical_objective_tiers`, AllGather and AllToAll untouched. Solve time with one tier
     fewer needs a remote measurement on the rail inputs (P2/P3).
+    **Extended 2026-11-28: dropped from the MILP altogether.** Measured locally on 16 topologies
+    (`Schedules/reduction_host_relay/RESULTS.md`): with the tier, makespan is equal or slightly
+    better, but wherever the tier-off solve converged the last tier is worse by 2 to 96 units --
+    it charges forwards by GPUs that want the chunk, which replace a send from the source one for
+    one and are much of what a solve is for. Its original purpose, a cell forwarding in its
+    arrival epoch with no time for the hop to another of its GPUs, is a constraint on the MILP
+    (`forward_dwell_constraints`), and a flat GPU forwards from its buffer the epoch after a chunk
+    lands. The LP keeps the tier: it has no forward dwell, and an AllToAll relay is pure transit.
 11. **An UNSET `switch_copy` on the LP** (raised by §11.6b). The default `(True, False)` is on at
     depth 0, so under 6b every LP input that leaves it unset raises, today only `ndv2_input.json`.
     Options: (a) the user-facing rule is "unset means copy where the formulation can", i.e. the
@@ -1021,7 +1032,7 @@ Done the same way as `alltoall.py` → `lp_formulation.py` (9d4a844):
 | `transposed`, `check_forest`, `flip`, `reduction_joins`, `shift_reduction`, `serialize`, `check_reduce_schedule`, `refine`, `dual_budget`, `reduction_info` | `teccl/reduction.py` (Gurobi-free) |
 | `left_shift(..., joins=)`: a record waits for EVERY record it combines; the forward-frame path is unchanged | `retime.py` |
 | dispatch on `has_reduction`; MILP iff `has_multicast or has_reduction`; LP + copy or reducing switch raises; flat LP reduction raises | `scheduler.py` |
-| copy gate, `switch_reduction_constraints` (§5.2-5.4), host_relay dropped, `reduction_release_tier` | `solvers/milp_formulation.py` |
+| copy gate, `switch_reduction_constraints` (§5.2-5.4), host_relay dropped (all MILP solves since 2026-11-28), `reduction_release_tier` | `solvers/milp_formulation.py` |
 | `reducing_switch_indices` + resources on `Topology`, carried by `abstract`, `induce`, `_CellView`; cell copy needs a reducing cell switch; coarse demand tagged `volumes` on LP levels | `topologies/topology.py`, `hierarchy/` |
 | tests: helpers on every §3.2 shape, flip/windows, Theorem 2, joins, 7 committed fixtures (flat MILP at real capacity, hierarchical MILP and LP), NDv2 | `teccl/reduction_test.py` |
 
@@ -1104,7 +1115,9 @@ makespan rises 3 -> 4 (see §12.3 (1) for why it should not rise above the GPU-o
    one coarse epoch), and the lowering lands both on one fine GPU. The host_relay tier hides this
    for AllGather; dropping it in the dual (§11.10) exposes it. Options: make the MILP lowering's
    ingress landing capacity-aware for relays (the LP path already is), or keep host_relay on MILP
-   coarse levels of a reduction until it is.
+   coarse levels of a reduction until it is. **Fixed 2026-11-28** in the lowering (4c61474,
+   0f68d0a): landings placed in three phases over all columns -- transits forwarded in their
+   arrival epoch, then later-forwarded transits, then ordinary landings.
 
 ## 13. References
 
