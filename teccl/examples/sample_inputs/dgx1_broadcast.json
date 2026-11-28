@@ -16,6 +16,8 @@
     },
     "InstanceParams": {
         "collective": 4,
+        "_formulation_note": "Pinned to the LP (2), which was the default for BROADCAST until 2026-11-27; a demand that fans out now defaults to the MILP.",
+        "formulation": 2,
         "root": 0,
         "num_chunks": 1,
         "epoch_type": 1,

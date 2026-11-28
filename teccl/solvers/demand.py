@@ -9,11 +9,54 @@ the tensor. Keeping the builders here -- Gurobi-free -- lets the coarsification 
 build demand without constructing a solver model. BaseFormulation just assigns the result.
 """
 from collections import defaultdict
+from dataclasses import dataclass, replace
+from typing import Optional
 
 import numpy as np
 
 from teccl.input_data import Collective
 from teccl.topologies.topology import Topology
+
+
+@dataclass(frozen=True, eq=False)
+class Demand:
+    """What a solve must satisfy, with what its entries MEAN (teccl/reduction_design.md, 3.1).
+
+    `tensor[s][t][c] > 0` relates GPU t to the identity (s, c). Without `combining`, t WANTS a copy
+    of (s, c) from s (fan-out: AllGather, Broadcast, AllToAll, Gather). With `combining`, t
+    CONTRIBUTES its value of (s, c) to shard (s, c), and the owner s ends with its own value
+    combined with every contribution (fan-in: ReduceScatter, Reduce). `volumes` marks a tensor of
+    aggregate volumes of distinct data -- the LP's weighted coarse slot -- where a per-identity
+    question (does this identity fan out?) has no answer.
+    """
+    tensor: np.ndarray
+    combining: bool = False
+    root: Optional[int] = None
+    volumes: bool = False
+
+
+def fan(d: Demand) -> np.ndarray:
+    """[s][c]: how many GPUs receive (or contribute to) identity (s, c)."""
+    return (np.asarray(d.tensor) > 0).sum(axis=1)
+
+
+def has_multicast(d: Demand) -> bool:
+    """Whether copying can help: some identity is wanted by at least two GPUs."""
+    f = fan(d)
+    return not d.volumes and not d.combining and f.size > 0 and int(f.max()) >= 2
+
+
+def has_reduction(d: Demand) -> bool:
+    """Whether an owner must combine values: any contribution at all. A single contributor is
+    already a reduction (the owner folds it into its own value), so the threshold is 1, not 2;
+    whether contributions can also merge on the way is has_multicast(dual(d))."""
+    return not d.volumes and d.combining and bool(np.asarray(d.tensor).any())
+
+
+def dual(d: Demand) -> Demand:
+    """The same tensor read the other way: a reducing demand's multicast dual, solved on the
+    transposed topology (and back). The root is kept."""
+    return replace(d, combining=not d.combining)
 
 
 def _demand_sources(topology: Topology):
@@ -82,16 +125,49 @@ def broadcast_demand(topology: Topology, num_chunks: int, root: int) -> np.ndarr
     return demand
 
 
+def build_demand_spec(collective: Collective, topology: Topology, num_chunks: int,
+                      root: int = 0) -> Demand:
+    """The requested collective as a Demand. A reducing collective has exactly its dual's tensor:
+    ReduceScatter's is AllGather's (d contributes to shard (s, c) iff d would want (s, c)), and
+    Reduce(r)'s is Broadcast(r)'s."""
+    if collective == Collective.ALLGATHER:
+        return Demand(all_gather_demand(topology, num_chunks))
+    if collective == Collective.ALLTOALL:
+        return Demand(all_to_all_demand(topology, num_chunks))
+    if collective == Collective.GATHER:
+        return Demand(gather_demand(topology, num_chunks, root), root=root)
+    if collective == Collective.BROADCAST:
+        return Demand(broadcast_demand(topology, num_chunks, root), root=root)
+    if collective == Collective.REDUCE_SCATTER:
+        return Demand(all_gather_demand(topology, num_chunks), combining=True)
+    if collective == Collective.REDUCE:
+        return Demand(broadcast_demand(topology, num_chunks, root), combining=True, root=root)
+    raise ValueError(f"Demand type {collective} is not expected")
+
+
 def build_demand(collective: Collective, topology: Topology, num_chunks: int,
                  root: int = 0) -> np.ndarray:
-    """Dispatch to the builder for `collective`. Single source of truth for the fine demand,
-    used by BaseFormulation and by the hierarchical coarsification/driver/tests."""
-    if collective == Collective.ALLGATHER:
-        return all_gather_demand(topology, num_chunks)
-    if collective == Collective.ALLTOALL:
-        return all_to_all_demand(topology, num_chunks)
-    if collective == Collective.GATHER:
-        return gather_demand(topology, num_chunks, root)
-    if collective == Collective.BROADCAST:
-        return broadcast_demand(topology, num_chunks, root)
-    raise ValueError(f"Demand type {collective} is not expected")
+    """The tensor of build_demand_spec. Single source of truth for the fine demand, used by
+    BaseFormulation and by the hierarchical coarsification/driver/tests."""
+    return build_demand_spec(collective, topology, num_chunks, root).tensor
+
+
+def resolve_demand(instance, topology: Topology) -> Demand:
+    """The one answer to "what does this solve satisfy".
+
+    A hierarchy level's coarse topology carries its demand (`demand_override`, a Demand or, from
+    older callers, a bare tensor); otherwise the instance's collective is built on `topology`.
+    Under `instance.reduction_dual` a combining demand is returned as its dual, so a formulation
+    never sees a combining demand -- and since the dual is the same tensor, it builds exactly the
+    model it would build anyway.
+    """
+    override = getattr(topology, "demand_override", None)
+    if override is None:
+        d = build_demand_spec(instance.collective, topology, instance.num_chunks, instance.root)
+    elif isinstance(override, Demand):
+        d = override
+    else:
+        d = Demand(np.asarray(override))
+    if getattr(instance, "reduction_dual", False) and d.combining:
+        d = dual(d)
+    return d

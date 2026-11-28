@@ -12,6 +12,8 @@ from teccl.sends import schedule_json
 from teccl.solvers.milp_formulation import MILPFormulation
 from teccl.solvers.lp_formulation import LPFormulation
 from teccl.solvers.base_formulation import BaseFormulation
+from teccl.solvers.demand import has_multicast, has_reduction, resolve_demand
+from teccl.reduction import ReductionContext, contributors_of, reduction_info, transposed
 from teccl.topologies.dgx1 import DGX1
 from teccl.topologies.dgx2 import DGX2
 from teccl.topologies.ndv2 import NDv2
@@ -57,6 +59,13 @@ class TECCLSolver(object):
     def __init__(self, user_input: UserInputParams):
         self.user_input = user_input
         self.topology_obj = self.get_topology(user_input.topology)
+        # A reducing collective is solved as its multicast dual on the transposed topology and
+        # mirrored when written (teccl/reduction.py). Decided here, once, from the requested
+        # demand; every level of a hierarchy inherits the frame through reduction_dual.
+        self.reduction = None
+        requested = resolve_demand(user_input.instance, self.topology_obj)
+        if has_reduction(requested) and not user_input.instance.reduction_dual:
+            self.topology_obj = self._enter_reduction_dual(requested)
         if user_input.instance.hierarchical:
             # No flat solver: each level builds its own (see solve_hierarchy). Building one here
             # would not just waste a model on the full fine topology -- get_solver's LP AllGather
@@ -66,6 +75,29 @@ class TECCLSolver(object):
             self.solver = None
         else:
             self.solver = self.get_solver(copy.deepcopy(user_input), self.topology_obj)
+
+    def _enter_reduction_dual(self, requested) -> Topology:
+        """Remember the requested reduction, switch the instance to its dual frame, and return
+        the topology the dual is solved on."""
+        instance = self.user_input.instance
+        self.reduction = ReductionContext(
+            collective=instance.collective.name.lower(),
+            contributors=contributors_of(requested.tensor), topology=self.topology_obj,
+            root=requested.root, reduce_skew=instance.reduce_skew,
+            # On unless explicitly off. It shifts the REDUCTION; the dual itself must not be
+            # left-shifted (that would push the reduction late), so the instance's own flag,
+            # which the MILP and the stitch read, is turned off.
+            left_shift=instance.left_shift is not False)
+        instance.reduction_dual = True
+        instance.left_shift = False
+        return transposed(self.topology_obj)
+
+    def _reduction_output(self, info: Dict, subdivision: int = 1) -> Dict:
+        """The dual's schedule dict as the requested reduction's, or unchanged for any other
+        collective. The ledger is the capacity of the topology the dual was solved on."""
+        if getattr(self, "reduction", None) is None:
+            return info
+        return reduction_info(info, self.reduction, self.topology_obj, subdivision)
 
     def _require_hierarchy(self) -> None:
         if not self.topology_obj.cells:
@@ -125,7 +157,8 @@ class TECCLSolver(object):
                 f"Input topology {topology_params.name} not implemented")
 
 
-    def _resolve_formulation(self, user_input: UserInputParams) -> Formulation:
+    def _resolve_formulation(self, user_input: UserInputParams,
+                             topology: Topology = None) -> Formulation:
         """
             Resolves the effective solver formulation. If the user set one explicitly it is
             honored; otherwise the per-collective default is used: ALLGATHER -> MILP, every other
@@ -138,7 +171,13 @@ class TECCLSolver(object):
         f = resolve_formulation(user_input.instance, user_input.instance.level_depth)
         if f is not None:
             return f
-        return Formulation.MILP if user_input.instance.collective == Collective.ALLGATHER else Formulation.LP
+        # The MILP wherever copying can help or a reduction is asked for: the LP can copy
+        # neither, and a reduction's dual is a multicast. Read off the demand, not the
+        # collective's name; under reduction_dual the demand is already the dual's.
+        d = resolve_demand(user_input.instance, topology or self.topology_obj)
+        if has_multicast(d) or has_reduction(d) or user_input.instance.reduction_dual:
+            return Formulation.MILP
+        return Formulation.LP
 
     @staticmethod
     def _scale_alltoall_num_chunks(user_input: UserInputParams, topology: Topology) -> UserInputParams:
@@ -160,13 +199,16 @@ class TECCLSolver(object):
 
     def get_solver(self, user_input: UserInputParams, topology: Topology) -> BaseFormulation:
         collective = user_input.instance.collective
-        formulation = self._resolve_formulation(user_input)
+        formulation = self._resolve_formulation(user_input, topology)
+        demand = resolve_demand(user_input.instance, topology)
 
         if formulation == Formulation.MILP:
-            if collective not in (Collective.ALLGATHER, Collective.ALLTOALL):
+            # The MILP is demand-driven: any demand whose entries are identities (not the LP's
+            # aggregate volumes) is one it can satisfy.
+            if demand.volumes:
                 raise NotImplementedError(
-                    f"MILP formulation is only implemented for ALLGATHER and ALLTOALL, "
-                    f"not {collective}")
+                    "the MILP solves demands of chunk identities; this level's demand is "
+                    "aggregate volumes (an LP coarse level)")
             if collective == Collective.ALLTOALL:
                 # The MILP is demand-tensor driven exactly like the LP -- it never branches on
                 # the collective, it just satisfies self.demand -- so alltoall needs nothing but
@@ -180,11 +222,22 @@ class TECCLSolver(object):
 
         # LP formulation: collective-agnostic, demand-matrix driven.
         assert formulation == Formulation.LP
-        if collective == Collective.ALLGATHER and resolve_switch_copy(
-                user_input.instance, user_input.instance.level_depth):
+        depth = user_input.instance.level_depth
+        if resolve_switch_copy(user_input.instance, depth, Formulation.LP):
             raise ValueError(
-                "AllGather with the LP formulation requires switch_copy=False: the LP aggregates "
-                "flow per source and cannot represent switch/GPU copy (replication).")
+                f"switch_copy is on at level {depth}, which the LP formulation solves: the LP "
+                f"aggregates flow per source and cannot represent switch copy (replication). Set "
+                f"switch_copy false for this level, or solve it with the MILP.")
+        if user_input.instance.reduction_dual:
+            if getattr(topology, "reducing_switch_indices", None):
+                raise ValueError(
+                    f"switches {list(topology.reducing_switch_indices)} reduce, but level {depth} "
+                    f"is solved by the LP, which cannot merge (a merge is a copy of the dual). "
+                    f"Solve it with the MILP, or declare no reducing switch.")
+            if not demand.volumes:
+                raise NotImplementedError(
+                    f"{collective.name} is solved through its multicast dual, which the LP cannot "
+                    f"represent on a flat (per-identity) level; use the MILP.")
         if collective == Collective.ALLTOALL:
             return LPFormulation(
                 self._scale_alltoall_num_chunks(user_input, topology), topology)
@@ -195,7 +248,7 @@ class TECCLSolver(object):
         """
             Finds a feasible time in which the collective can finish using large epochs with fewer of them.
         """
-        is_lp = self._resolve_formulation(user_input) == Formulation.LP
+        is_lp = self._resolve_formulation(user_input, topology_obj) == Formulation.LP
         if is_lp:
             num_epochs = math.ceil(topology_obj.get_max_hop_distance() * 20)
             factor = 100
@@ -374,6 +427,10 @@ class TECCLSolver(object):
 
         if instance.hierarchy_side_outputs and solution.resolution is not None:
             write_side_outputs(solution.resolution, solution.flows, prefix)
+        # A reduction is written as the mirror of its dual; the stitch labels sub-chunks by the
+        # root resolution's refinement Q.
+        info = self._reduction_output(
+            info, solution.resolution.subdivision if solution.resolution is not None else 1)
 
         output_file = instance.schedule_output_file or f"Schedules/{prefix}_flat.json"
         info["Solver_Time"] = time() - start
@@ -433,6 +490,9 @@ class TECCLSolver(object):
             self.best_solver = solver
             if user_input.instance.schedule_output_file == "":
                 output_file = f'{user_input.topology.name}_{solver.num_nodes}-nodes_{solver.num_chunks}-chunks_{user_input.topology.chunk_size}-chunksize_{solver.solver_name}_{timestamp}.json'
+            entry = epoch_result_schedule_solver[best_epochs]
+            # A reduction is written as the mirror of its dual (teccl/reduction.py).
+            entry["schedule"] = (entry["schedule"][0], self._reduction_output(entry["schedule"][1]))
             epoch_result_schedule_solver[best_epochs]["schedule"][1]["Solver_Time"] = time(
             ) - start
             pathlib.Path(output_file).parent.mkdir(parents=True, exist_ok=True)

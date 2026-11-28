@@ -1,0 +1,37 @@
+{
+    "_comment": "Flat MILP ReduceScatter on mini_1gpu_1nic (4 hosts x 1 GPU, 2 leaves / 2 spines), reducing at GPUs only (no reducing switch, the default). Solved as its dual, AllGather on the transposed topology (here the topology itself, which is symmetric), with no switch copy because no switch can reduce; the schedule is mirrored in time and left-shifted into \"11-Reduces\" (teccl/reduction.py). Every record has one leg. Same epoch as the AllGather sample (0.08 s). Output: Schedules/<name>.json. See teccl/reduction_design.md.",
+    "TopologyParams": {
+        "topo_file": "teccl/topologies/topology-dsl-frontend/examples/mini_1gpu_1nic.topo",
+        "name": "Mini1GPU1NIC",
+        "chassis": 1,
+        "chunk_size": 1
+    },
+    "GurobiParams": {
+        "time_limit": 1,
+        "output_flag": 1,
+        "log_to_console": 0,
+        "log_file": "_mini_1gpu_1nic_reduce_scatter_milp",
+        "mip_gap": 0.0001,
+        "mip_focus": 0,
+        "feasibility_tol": 0.0001,
+        "intfeas_tol": 0.0001,
+        "optimality_tol": 0.0001
+    },
+    "InstanceParams": {
+        "collective": 5,
+        "formulation": 1,
+        "num_chunks": 1,
+        "epoch_type": 2,
+        "epoch_multiplier": 1,
+        "epoch_duration": 0.08,
+        "num_epochs": -1,
+        "alpha_threshold": 0.1,
+        "switch_copy": true,
+        "switch_pipeline": true,
+        "symmetry": true,
+        "objective_type": 6,
+        "solution_method": 1,
+        "hierarchical": false,
+        "schedule_output_file": "Schedules/mini_1gpu_1nic_reduce_scatter_milp.json"
+    }
+}

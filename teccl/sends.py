@@ -151,6 +151,10 @@ def delivery_index(sends: Iterable[Send]) -> Dict[Tuple[Identity, int], Tuple[Se
 # what and when first, the fan-out last, so a record reads top-down.
 SEND_FIELDS = ("sender", "from", "chunk", "epoch", "span", "rate", "volume", "branches")
 BRANCH_FIELDS = ("to", "via", "ready")
+# The same for a reduction's "11-Reduces" record (teccl/reduction.py) and its legs: the mirror of a
+# send, with sender/receiver, epoch/ready and branches/legs trading places.
+REDUCE_FIELDS = ("receiver", "from", "chunk", "ready", "span", "rate", "volume", "legs")
+LEG_FIELDS = ("from", "via", "epoch")
 
 
 def schedule_json(info: Dict) -> str:
@@ -181,6 +185,10 @@ def schedule_json(info: Dict) -> str:
             out[key] = [{**ordered(s, SEND_FIELDS),
                          "branches": [ordered(b, BRANCH_FIELDS) for b in s["branches"]]}
                         for s in info[key]]
+        elif key == "11-Reduces":
+            out[key] = [{**ordered(r, REDUCE_FIELDS),
+                         "legs": [ordered(g, LEG_FIELDS) for g in r["legs"]]}
+                        for r in info[key]]
         else:
             out[key] = sort_all(info[key])
     return json.dumps(out, indent=2)

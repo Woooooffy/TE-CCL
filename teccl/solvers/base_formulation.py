@@ -8,7 +8,7 @@ import numpy as np
 from gurobipy import GRB
 from teccl.gurobi_env import get_gurobi_env
 from teccl.input_data import *
-from teccl.solvers.demand import build_demand
+from teccl.solvers.demand import resolve_demand
 from teccl.topologies.topology import Topology
 
 
@@ -24,23 +24,16 @@ class BaseFormulation(ABC):
         self.topology = topology
         self.model = gp.Model('Base', env=get_gurobi_env())
 
-        collective = user_input.instance.collective
-        if collective in (Collective.GATHER, Collective.BROADCAST):
-            self._validate_root(user_input.instance.root)
-
-        # Hierarchical coarse solve: abstract() attaches a precomputed COARSE demand matrix
-        # (coarsify_demand of the fine demand) to the coarse topology. When present, satisfy it
-        # directly so the coarse solve is collective-agnostic -- it routes the aggregated
-        # inter-cell volumes instead of regenerating a per-chunk demand for the collapsed graph.
-        # Otherwise build the fine demand for the requested collective (single source of truth
-        # in teccl.solvers.demand).
-        demand_override = getattr(self.topology, "demand_override", None)
-        if demand_override is not None:
-            self.demand = np.asarray(demand_override, dtype=np.int32)
-        else:
-            self.demand = build_demand(
-                collective, self.topology, user_input.instance.num_chunks,
-                user_input.instance.root)
+        # What this solve satisfies, and what its entries mean (teccl.solvers.demand.Demand). A
+        # hierarchy level's coarse topology carries its own demand (`demand_override`, the
+        # coarsification of the fine demand), so a coarse solve routes the aggregated inter-cell
+        # volumes instead of regenerating a per-chunk demand for the collapsed graph; otherwise
+        # the requested collective is built here. Under reduction_dual a reducing collective
+        # arrives as its multicast dual, the same tensor, so nothing below ever sees a reduction.
+        self.demand_spec = resolve_demand(user_input.instance, self.topology)
+        if self.demand_spec.root is not None:
+            self._validate_root(self.demand_spec.root)
+        self.demand = np.asarray(self.demand_spec.tensor, dtype=np.int32)
 
         self.num_nodes = len(self.topology.capacity)
         # num_chunks tracks the demand tensor's chunk axis exactly. For the ordinary path this

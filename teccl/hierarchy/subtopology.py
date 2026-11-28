@@ -137,6 +137,12 @@ def induce(topology: Topology, cell: Cell) -> InducedTopology:
         programmable_switch_indices=tuple(
             sorted(local[s] for s in cell.internal_switches
                    if s in _programmable(topology))),
+        reducing_switch_indices=tuple(
+            sorted(local[s] for s in cell.internal_switches
+                   if s in set(getattr(topology, "reducing_switch_indices", ()) or ()))),
+        reduce_state_gb=getattr(topology, "reduce_state_gb", None),
+        reduce_max_fanin=getattr(topology, "reduce_max_fanin", None),
+        reduce_throughput=getattr(topology, "reduce_throughput", None),
     )
     return InducedTopology(
         topo_input,

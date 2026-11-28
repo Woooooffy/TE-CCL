@@ -256,12 +256,21 @@ def abstract(topology: Topology) -> Tuple[CoarseTopology, HierarchyMapping]:
         if coarse_passthrough[cid] in fine_programmable
     )
 
+    # Likewise reducing (teccl/reduction_design.md, 5.1), with the same per-switch resources.
+    fine_reducing = set(getattr(topology, "reducing_switch_indices", ()) or ())
+    coarse_reducing = sorted(
+        cid for cid in coarse_switch_indices if coarse_passthrough[cid] in fine_reducing)
+
     topo_input = TopologyParams(
         name=f"{topology.__class__.__name__}_coarse",
         chassis=1,
         chunk_size=topology.chunk_size,
         passive_node_indices=tuple(coarse_passive),
         programmable_switch_indices=tuple(coarse_programmable),
+        reducing_switch_indices=tuple(coarse_reducing),
+        reduce_state_gb=getattr(topology, "reduce_state_gb", None),
+        reduce_max_fanin=getattr(topology, "reduce_max_fanin", None),
+        reduce_throughput=getattr(topology, "reduce_throughput", None),
     )
     coarse = CoarseTopology(
         topo_input,

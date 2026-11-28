@@ -1,0 +1,217 @@
+{
+  "0-Collective": "reduce_scatter",
+  "0-Dual": "allgather",
+  "0-Formulation": "MILP",
+  "1-Epoch_Duration": 0.08,
+  "2-Expected_Epoch_Duration": 0.08,
+  "3-Epochs_Required": 3,
+  "4-Collective_Finish_Time": 0.24,
+  "5-Algo_Bandwidth": 16.666666666666668,
+  "6-Shard_Done": {
+    "GPU 0": {
+      "Chunk 0": 3
+    },
+    "GPU 1": {
+      "Chunk 0": 3
+    },
+    "GPU 2": {
+      "Chunk 0": 3
+    },
+    "GPU 3": {
+      "Chunk 0": 3
+    }
+  },
+  "9-Chunk_Size": 1,
+  "11-Reduces": [
+    {
+      "receiver": 0,
+      "from": 0,
+      "chunk": 0,
+      "ready": 1,
+      "span": 1,
+      "rate": 12.5,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 1,
+          "via": [
+            4
+          ],
+          "epoch": 0
+        }
+      ]
+    },
+    {
+      "receiver": 1,
+      "from": 1,
+      "chunk": 0,
+      "ready": 1,
+      "span": 1,
+      "rate": 12.5,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 0,
+          "via": [
+            4
+          ],
+          "epoch": 0
+        }
+      ]
+    },
+    {
+      "receiver": 2,
+      "from": 2,
+      "chunk": 0,
+      "ready": 1,
+      "span": 1,
+      "rate": 12.5,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 3,
+          "via": [
+            5
+          ],
+          "epoch": 0
+        }
+      ]
+    },
+    {
+      "receiver": 3,
+      "from": 3,
+      "chunk": 0,
+      "ready": 1,
+      "span": 1,
+      "rate": 12.5,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 2,
+          "via": [
+            5
+          ],
+          "epoch": 0
+        }
+      ]
+    },
+    {
+      "receiver": 0,
+      "from": 0,
+      "chunk": 0,
+      "ready": 3,
+      "span": 2,
+      "rate": 6.25,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 2,
+          "via": [
+            5,
+            7,
+            4
+          ],
+          "epoch": 1
+        },
+        {
+          "from": 3,
+          "via": [
+            5,
+            7,
+            4
+          ],
+          "epoch": 1
+        }
+      ]
+    },
+    {
+      "receiver": 1,
+      "from": 1,
+      "chunk": 0,
+      "ready": 3,
+      "span": 2,
+      "rate": 6.25,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 2,
+          "via": [
+            5,
+            6,
+            4
+          ],
+          "epoch": 1
+        },
+        {
+          "from": 3,
+          "via": [
+            5,
+            6,
+            4
+          ],
+          "epoch": 1
+        }
+      ]
+    },
+    {
+      "receiver": 2,
+      "from": 2,
+      "chunk": 0,
+      "ready": 3,
+      "span": 2,
+      "rate": 6.25,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 0,
+          "via": [
+            4,
+            6,
+            5
+          ],
+          "epoch": 1
+        },
+        {
+          "from": 1,
+          "via": [
+            4,
+            6,
+            5
+          ],
+          "epoch": 1
+        }
+      ]
+    },
+    {
+      "receiver": 3,
+      "from": 3,
+      "chunk": 0,
+      "ready": 3,
+      "span": 2,
+      "rate": 6.25,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 0,
+          "via": [
+            4,
+            7,
+            5
+          ],
+          "epoch": 1
+        },
+        {
+          "from": 1,
+          "via": [
+            4,
+            7,
+            5
+          ],
+          "epoch": 1
+        }
+      ]
+    }
+  ],
+  "Left_Shift": "left shift: 0 of 8 sends start earlier (0 epochs in total); makespan 3 -> 3, summed landing 28 -> 28",
+  "Solver_Time": 0.9986429214477539
+}

@@ -289,6 +289,12 @@ def cell_switch_copy(ctx: LevelContext, problem: "Subproblem") -> bool:
     if not level_switch_copy(ctx, problem.depth):
         return False
     topo = problem.topology
+    instance = getattr(getattr(ctx, "user_input", None), "instance", None)
+    if getattr(instance, "reduction_dual", False):
+        # The dual of a reduction: a cell switch's copy is, mirrored, an in-switch merge (NVLS
+        # reduce), so it may copy only if it can reduce (teccl/reduction_design.md, 5.1).
+        # Otherwise partials go unicast to a GPU and merge there.
+        return bool(getattr(topo, "reducing_switch_indices", ()))
     if set(getattr(topo, "programmable_switch_indices", topo.switch_indices)):
         return True
     if not getattr(ctx, "warned_switch_copy", False):
@@ -332,7 +338,13 @@ def gurobi_level_solver(problem: Subproblem, ctx: LevelContext, mapping, demand_
             "(milp_routing.coarsify_demand_preserving), not the LP's weighted slot")
         milp_demand, demand_tensor = demand_tensor, demand_tensor.tensor
     if demand_tensor is not None:
-        topo.demand_override = demand_tensor
+        # Tagged with what its entries are: an LP level's single weighted slot holds aggregate
+        # VOLUMES (so no per-identity question, e.g. "can copying help here", has an answer),
+        # a MILP level's preserving tensor holds identities (teccl/reduction_design.md, 3.2).
+        import numpy as np
+        from teccl.solvers.demand import Demand
+        topo.demand_override = Demand(np.asarray(demand_tensor),
+                                      volumes=(formulation == Formulation.LP))
     ui = copy.deepcopy(ctx.user_input)
     # Always a scalar, always explicit: a level must not fall through to the FLAT per-collective
     # default (TECCLSolver._resolve_formulation: ALLGATHER -> MILP), which is how a hierarchical
@@ -647,6 +659,8 @@ class _CellView:
         declared = getattr(parent, "programmable_switch_indices", None)
         self.programmable_switch_indices = [
             sw for sw in self.switch_indices if declared is None or sw in set(declared)]
+        reducing = set(getattr(parent, "reducing_switch_indices", ()) or ())
+        self.reducing_switch_indices = [sw for sw in self.switch_indices if sw in reducing]
         self.passive_indices = [i for i in range(n) if i not in members]
         self.chunk_size = parent.chunk_size
         self.cells = []

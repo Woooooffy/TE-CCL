@@ -23,6 +23,18 @@ class TopologyParams:
     # intra-node NVSwitches out of the table. Does NOT affect the solve -- routing/capacity still
     # use every switch; it only scopes the emitted switch program.
     programmable_switch_indices: tuple = None
+    # Switches that can REDUCE in the network (SHARP, NVLS, a Tofino aggregator): a subset of the
+    # programmable switches. None => none, so a reducing collective reduces at GPUs only. Read
+    # only by a reducing collective, whose dual solve may copy exactly at these switches
+    # (teccl/reduction_design.md, section 5).
+    reducing_switch_indices: tuple = None
+    # Per reducing switch, the resources an in-switch reduction uses (section 5.2-5.4). None =>
+    # unbounded. reduce_state_gb: memory for partial sums, in GB. reduce_max_fanin: streams one
+    # reduction may merge. reduce_throughput: aggregation rate in GB/s, summed over the streams
+    # it merges.
+    reduce_state_gb: float = None
+    reduce_max_fanin: int = None
+    reduce_throughput: float = None
 
 @dataclass
 class GurobiParams:
@@ -87,6 +99,10 @@ class Collective(Enum):
     ALLTOALL = 2
     GATHER = 3    # every (non-root) GPU sends its distinct data to a single root GPU
     BROADCAST = 4 # a single root GPU sends its data to every other GPU
+    # Reducing collectives, solved as their multicast dual on the transposed topology and mirrored
+    # in time (teccl/reduction.py, teccl/reduction_design.md).
+    REDUCE_SCATTER = 5  # GPU s ends with the reduction of every GPU's shard s
+    REDUCE = 6          # the root ends with the reduction of every GPU's data
 
 class Formulation(Enum):
     """
@@ -184,10 +200,25 @@ def resolve_formulation(instance: "InstanceParams", depth: int = 0) -> Optional[
     return Formulation(f)
 
 
-def resolve_switch_copy(instance: "InstanceParams", depth: int = 0) -> bool:
+# What an unset InstanceParams.switch_copy means where copying is possible: copy at the root level
+# only (copying inside a cell needs NVSwitch multicast, NVLS-class hardware).
+DEFAULT_SWITCH_COPY = (True, False)
+
+
+def resolve_switch_copy(instance: "InstanceParams", depth: int = 0,
+                        formulation: Optional["Formulation"] = None) -> bool:
     """Whether switches copy at hierarchy level `depth` (scalar or per-level list). A flat solve is
-    depth 0. See InstanceParams.switch_copy."""
-    return bool(_at_depth(instance.switch_copy, depth, "switch_copy"))
+    depth 0. See InstanceParams.switch_copy.
+
+    An unset value resolves per formulation: off on the LP, which cannot copy, and
+    DEFAULT_SWITCH_COPY everywhere else (the MILP, and a cell solved without Gurobi). A value the
+    user set is returned as set, so an LP level asked to copy can be refused, not ignored."""
+    value = instance.switch_copy
+    if value is None:
+        if formulation == Formulation.LP:
+            return False
+        value = DEFAULT_SWITCH_COPY
+    return bool(_at_depth(value, depth, "switch_copy"))
 
 
 MILP_CHUNKING_POLICIES = ("fine", "holder", "cell")
@@ -218,7 +249,7 @@ class InstanceParams:
     # everything else->LP), LP at every level of a hierarchical one. Scalar or a per-level LIST in a
     # hierarchical solve, like epoch_type (see resolve_formulation).
     formulation: Union[Formulation, List[Formulation]] = None
-    root: int = 0 # Root GPU index for rooted collectives (GATHER destination / BROADCAST source); ignored otherwise
+    root: int = 0 # Root GPU index for rooted collectives (GATHER / REDUCE destination, BROADCAST source); ignored otherwise
     num_chunks: int = 1 # Number of chunks to be transferred from each node to each other node
     # Scalar (one policy for the whole solve) or a LIST indexed by hierarchy level depth, so each
     # level can size its own epoch; depths past the end take the last entry. See
@@ -243,7 +274,9 @@ class InstanceParams:
     # self-routing switch -- a PCIe root complex, or an NVSwitch a topology declares self-routing --
     # forwards one copy per copy received (MILPFormulation.copy_switches,
     # hierarchy.solve.cell_switch_copy).
-    switch_copy: Union[bool, List[bool]] = (True, False)
+    # None (the default) depends on the formulation: (True, False) on the MILP and in the cells,
+    # False on the LP, which cannot copy. An explicit True on an LP level is an error.
+    switch_copy: Union[bool, List[bool]] = None
     # Opt-in post-solve pass (LP only): average the finished solution over the topology's
     # symmetry group, projecting it onto the symmetric optimum. Default OFF because it changes
     # nothing about the makespan and is not always wanted -- it DENSIFIES the flow, which is how
@@ -260,7 +293,9 @@ class InstanceParams:
     # level of the hierarchy, whose timing the stitch re-lays). Skipped with a warning where there
     # are no records to shift (a flat LP solve), and by the pass itself where its guarantee does
     # not hold (propagation delay, or a store-and-forward switch on a path).
-    left_shift: bool = False
+    # None (the default) means off, except for a reducing collective, whose mirrored schedule is
+    # re-timed in the reduction's own frame unless this is explicitly False (teccl/reduction.py).
+    left_shift: Optional[bool] = None
     switch_pipeline: bool = True # If True, switches are a cut-through (pipelined) fabric: a chunk relayed through switches only pays propagation delay per hop, not a full store-and-forward serialization epoch. If False, every switch hop is store-and-forward. Which hops are made cut-through depends on the formulation: allgather pipelines the switch->switch and switch->gpu (egress) hops; alltoall pipelines the gpu->switch (ingress) and switch->switch hops. (The complementary leg is already handled by each formulation's structure: the first gpu->switch hop for allgather, the final switch->gpu hop for alltoall.)
     debug: bool = False # If True, prints debug information
     debug_output_file: str = "" # If debug is True, prints debug information to this file
@@ -343,6 +378,19 @@ class InstanceParams:
     # 5^3=125, past the default 64. Per-instance rather than global because most inputs run at the
     # default feasibility_tol=1e-4, which a global raise would break outright (not just make thin).
     max_denom: int = None
+    # --- Reducing collectives (teccl/reduction.py) ----------------------------------------------
+    # Set by TECCLSolver, NOT by users: this instance solves the multicast DUAL of a reducing
+    # collective, on the transposed topology. Inherited by every hierarchy level (deep-copied like
+    # level_depth). Under it the MILP copies only at reducing switches, adds the in-switch
+    # reduction rows, and drops the host_relay objective tier.
+    reduction_dual: bool = False
+    # MILP only, under reduction_dual: flip the latency half of the last objective tier, so among
+    # makespan-optimal duals the solver prefers reductions that release contributions EARLY
+    # (section 6.3). Off by default: the left shift already removes the idle head.
+    reduction_release_tier: bool = False
+    # theta in (0, 1]: the fraction of an epoch by which streams merging at a reducing switch may
+    # be skewed; scales the state a merge holds (section 5.2). 1.0 is the worst case.
+    reduce_skew: float = 1.0
     # How a hierarchy level solved by the MILP groups fine identities into its chunks (scalar or a
     # per-level list). One MILP chunk is a BUNDLE of b identities that rides one path:
     #   "fine"    b = 1, one chunk per identity. No rescale; the largest model.

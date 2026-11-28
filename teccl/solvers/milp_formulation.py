@@ -4,7 +4,7 @@ import math
 import time
 from itertools import product
 from types import SimpleNamespace
-from typing import Dict, List, Set, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 import gurobipy as gp
 import numpy as np
@@ -13,6 +13,7 @@ from teccl.gurobi_env import get_gurobi_env
 from teccl.input_data import *
 from teccl.sends import Branch, Send, delivery_index
 from teccl.solvers.base_formulation import BaseFormulation
+from teccl.solvers.demand import has_multicast
 from teccl.topologies.topology import Topology
 
 
@@ -40,7 +41,8 @@ class MILPFormulation(BaseFormulation):
         # so an alltoall run does not overwrite an allgather log.
         self.collective_name = user_input.instance.collective.name.lower()
         # Whether this level's switches copy (InstanceParams.switch_copy may be per level).
-        self.switch_copy = resolve_switch_copy(user_input.instance, user_input.instance.level_depth)
+        self.switch_copy = resolve_switch_copy(user_input.instance, user_input.instance.level_depth,
+                                               Formulation.MILP)
         # WHICH switches may copy: only the programmable ones (Topology.programmable_switch_indices),
         # the same set ncclize writes a forwarding program for. A copy is a forwarding decision --
         # the switch must be told to replicate a flow to several ports -- so a self-routing switch
@@ -51,6 +53,17 @@ class MILPFormulation(BaseFormulation):
         self.copy_switches = frozenset(
             (topology.switch_indices if programmable is None else programmable)
             if self.switch_copy else ())
+        if user_input.instance.reduction_dual:
+            # The dual of a reduction: a copy here is a merge there, so a switch may copy only if
+            # it can reduce (teccl/reduction_design.md, 5.1). Every copy decision reads
+            # copies_at(), so this one line keeps the switch rule, class_copies, the acyclicity
+            # rows and the forest extraction consistent.
+            self.copy_switches &= frozenset(getattr(topology, "reducing_switch_indices", ()) or ())
+        # The switches whose streams are told apart as pass-through or copied (_add_role_vars):
+        # in the dual of a reduction, every copying switch is a reducing one.
+        self.reducing_switches = (self.copy_switches if user_input.instance.reduction_dual
+                                  else frozenset())
+        self.roles = {}
         self.solver_name = f"{user_input.instance.collective.name.title()}_MILP"
         self.required_flows = []
         self.flows_str_info = {}
@@ -170,7 +183,15 @@ class MILPFormulation(BaseFormulation):
         spends its capacity. Concurrent copies then exist only across classes. The exception is a
         link into a switch that cannot copy (copy off, or not programmable): it forwards one copy
         per copy received, so several receivers behind it need several copies -- max_copies, as
-        when switch copy is off."""
+        when switch copy is off.
+
+        A REDUCING switch is the other exception: there a copy is a merge, which costs the
+        switch's reduction resources, so two same-class copies on one link into it are not
+        dominated by one copy and a switch copy -- they are two partials passing through
+        unmerged. Its in-links carry max_copies, split by _add_role_vars into pass-through copies
+        and at most one copied stream."""
+        if j in self.reducing_switches:
+            return self.max_copies(s, c)
         if self.switch_copy and not (j in self._switches and not self.copies_at(j)):
             return 1
         return self.max_copies(s, c)
@@ -212,6 +233,41 @@ class MILPFormulation(BaseFormulation):
             self.model.addConstr(flow == gp.quicksum(pace.values()),
                                  name='pace_sum_%d_%d_%d_%d_%d' % (s, i, j, c, k))
             self.pace[s][i][j][c][k] = pace
+
+    def _add_role_vars(self) -> None:
+        """At every reducing switch w, each class-b pace variable of a link at w is split into
+        two: the copies w passes through unmerged and the one stream w copies (a merge, mirrored).
+
+            pace = pass + copy,    pass <= max_copies,    copy <= 1
+
+        `self.roles[(w, s, u, v, c, k)] = {b: (pass, copy)}` for link (u, v) at w (in-link v == w,
+        out-link u == w) sending in epoch k. A link between two reducing switches gets a pair at
+        each end: a stream copied at one may pass through the next. Only the copy part is charged
+        to the switch's reduction resources (switch_reduction_constraints, the fan-in row)."""
+        self.roles = {}
+        if not self.reducing_switches:
+            return
+        if not self.user_input.instance.switch_pipeline:
+            raise NotImplementedError(
+                "reducing switches need cut-through switches (switch_pipeline): pass-through and "
+                "copied streams are told apart per pace class")
+        cap = self.topology.capacity
+        for w in sorted(self.reducing_switches):
+            links = ([(u, w) for u in self.nodes if cap[u][w] > 0] +
+                     [(w, v) for v in self.nodes if cap[w][v] > 0])
+            for (u, v), s, c, k in product(links, self.sources, self.chunks, self.epochs):
+                classes = self._pace(s, u, v, c, k)
+                if not classes:
+                    continue
+                pair = {}
+                for b, var in classes.items():
+                    tag = "w_%d_s_%d_%d_%d_c_%d_k_%d_b_%d" % (w, s, u, v, c, k, b)
+                    p = self.model.addVar(0, self.max_copies(s, c), vtype=GRB.INTEGER,
+                                          name="role_pass_" + tag)
+                    q = self.model.addVar(0, 1, vtype=GRB.INTEGER, name="role_copy_" + tag)
+                    self.model.addConstr(var == p + q, name="role_sum_" + tag)
+                    pair[b] = (p, q)
+                self.roles[(w, s, u, v, c, k)] = pair
 
     def initialize_variables(self) -> None:
         """
@@ -271,6 +327,7 @@ class MILPFormulation(BaseFormulation):
                 # We leave the SWITCH_GPU link as it is as it links to the buffers on the GPUs and can not be set arbitarily.
                 self.flow[s][i][j][c][k] = self.model.addVar(
                     0, 1, vtype=GRB.INTEGER, name='flow_%d_%d_%d_%d_%d' % (s, i, j, c, k))
+        self._add_role_vars()
         logging.debug(
             f'Finished initializing flow variables in {time.time()-time_start}')
 
@@ -435,6 +492,9 @@ class MILPFormulation(BaseFormulation):
             # Every in-link counts at k - alpha, the GPU->switch one included: the traversal's
             # links all start in the sender's epoch. Epoch 0 is no exception -- a source GPU's
             # epoch-0 send is relayed in epoch 0.
+            if i in self.reducing_switches:
+                self._reducing_switch_constr(s, i, c, k)
+                return
             inflow = defaultdict(lambda: gp.LinExpr(0.0))
             for j in self.nodes:
                 if self.topology.capacity[j][i] > 0:
@@ -498,6 +558,8 @@ class MILPFormulation(BaseFormulation):
                                                        first does not: it is dead flow as well)
                     An out-link into a switch that cannot copy may carry several copies
                     (`out_bound` > 1); then the max_ itself is used, as under `symmetry`.
+
+        A reducing switch (the dual of a reduction) takes _reducing_switch_constr instead.
         """
         no_drop = self.user_input.instance.switch_no_drop
         if not self.copies_at(switch):
@@ -540,6 +602,67 @@ class MILPFormulation(BaseFormulation):
                     self.model.addConstr(inflow <= gp.quicksum(sent), name="switch_nodrop_" + tag)
                     if inflow.size() != 1 or inflow.getConstant():
                         self.model.addConstr(inflow <= 1, name="switch_single_" + tag)
+
+    def _reducing_switch_constr(self, s: int, w: int, c: int, k: int) -> None:
+        """The switch rule at reducing switch w for (s, c) in epoch k, per class b, on the role
+        variables (_add_role_vars): pass-through copies are conserved, the copied stream feeds any
+        out-link, and reduce_max_fanin caps how many partials one merge combines.
+
+            pass:   sum(pass in) >= sum(pass out)            (== under switch_no_drop)
+            copy:   copy in >= copy out, per out-link
+                    copy in <= sum(copy out), copy in <= 1   (under switch_no_drop or symmetry,
+                                                              i.e. copy in == max(copy out))
+            fan-in: reduce_max_fanin * copy in >= sum(copy out)
+
+        As in the other switch rules, in-links count at k - alpha."""
+        instance = self.user_input.instance
+        no_drop = instance.switch_no_drop
+        exact_copy = no_drop or instance.symmetry
+        fanin = self.reduce_fanin()
+        cap = self.topology.capacity
+        pass_in = defaultdict(lambda: gp.LinExpr(0.0))
+        copy_in = defaultdict(lambda: gp.LinExpr(0.0))
+        for u in self.nodes:
+            if cap[u][w] > 0:
+                key = (w, s, u, w, c, k - self.get_alpha_num_back(u, w))
+                for b, (p, q) in self.roles.get(key, {}).items():
+                    pass_in[b].add(p)
+                    copy_in[b].add(q)
+        pass_out = defaultdict(list)
+        copy_out = defaultdict(list)
+        for v in self.nodes:
+            if cap[w][v] > 0:
+                for b, (p, q) in self.roles.get((w, s, w, v, c, k), {}).items():
+                    pass_out[b].append(p)
+                    copy_out[b].append(q)
+        classes = set(pass_out)
+        if no_drop:
+            # a class that reaches the switch with no out-link left is dead flow too
+            classes |= {b for b, expr in pass_in.items() if expr.size()}
+        for b in sorted(classes):
+            tag = "s_%d_i_%d_c_%d_k_%d_b_%d" % (s, w, c, k, b)
+            passed = gp.quicksum(pass_out.get(b, []))
+            if no_drop:
+                self.model.addConstr(pass_in[b] == passed, name="switch_pass_" + tag)
+            else:
+                self.model.addConstr(pass_in[b] >= passed, name="switch_pass_" + tag)
+            copies = copy_out.get(b, [])
+            for n, q in enumerate(copies):
+                self.model.addConstr(copy_in[b] >= q, name="switch_copy_%s_%d" % (tag, n))
+            if exact_copy and copy_in[b].size():
+                self.model.addConstr(copy_in[b] <= gp.quicksum(copies), name="switch_copied_" + tag)
+                self.model.addConstr(copy_in[b] <= 1, name="switch_single_" + tag)
+            # Implied by the per-out-link rows when there are no more out-links than the fan-in.
+            if fanin is not None and len(copies) > fanin:
+                self.model.addConstr(fanin * copy_in[b] >= gp.quicksum(copies),
+                                     name="reduce_fanin_" + tag)
+
+    def reduce_fanin(self) -> Optional[int]:
+        """How many partials one in-switch merge may combine (TopologyParams.reduce_max_fanin), in
+        the dual of a reduction; None when unbounded or when this is not a reduction's dual."""
+        if not self.user_input.instance.reduction_dual:
+            return None
+        return getattr(self.topology, "reduce_max_fanin", None)
 
     def node_constraints(self) -> None:
         logging.debug(f'Adding node buffer and flow constraints')
@@ -722,6 +845,68 @@ class MILPFormulation(BaseFormulation):
                     name="switch_acyc_s_%d_a_%d_b_%d_c_%d_k_%d" % (s, a, b, c, k))
         logging.debug(
             f'Finished adding switch acyclicity constraints in {time.time() - start}')
+
+    def switch_reduction_constraints(self) -> None:
+        """In-switch reduction resources, for the dual of a reduction (teccl/reduction_design.md,
+        5.2, 5.4). A copy of (s, c) in class b at switch i in epoch k is, mirrored, a merge of that
+        many streams, so with out_b = the class-b copies leaving i:
+
+          state        r_b in {0, 1} with (out-degree - 1) r_b >= copied_b - 1, so r_b = 1 at every
+                       real merge (copied_b >= 2, the copied out-streams); a class-b merge holds chunk * theta / (b + 1) of
+                       partial sums in each of the b + 1 epochs it streams, so per epoch
+                         sum r_b / (b + 1) over the merges live in it <= state / (chunk * theta)
+          throughput   sum out_b / (b + 1) over the streams live in an epoch
+                         <= reduce_throughput * epoch / chunk  (conservative: counts every stream
+                       leaving i, pass-through included)
+
+        The merge indicator reads the copied part of each stream (_add_role_vars): two partials
+        passing through unmerged hold no state. Only under reduction_dual, only at reducing switches, only when this level's
+        demand fans out at all (a unicast-only level has no merge), and only for a resource the
+        topology bounds. r_b is free where there is no merge, so it can only tighten the row and
+        never changes an optimum the resources allow.
+
+        The fan-in bound (5.3) is per merge, so it lives in the switch rule itself
+        (_switch_egress_constr); these rows sum over every identity merging at a switch."""
+        instance = self.user_input.instance
+        topo = self.topology
+        if not instance.reduction_dual or not self.copy_switches:
+            return
+        if not has_multicast(self.demand_spec):
+            return
+        state_gb = getattr(topo, "reduce_state_gb", None)
+        throughput = getattr(topo, "reduce_throughput", None)
+        if state_gb is None and throughput is None:
+            return
+        budget = state_gb / (topo.chunk_size * instance.reduce_skew) if state_gb is not None else None
+        rate_cap = throughput * self.epoch_duration / topo.chunk_size if throughput is not None else None
+        last = self.num_epochs - 1
+        for i in sorted(self.copy_switches):
+            outs = [v for v in self.nodes if topo.capacity[i][v] > 0]
+            state = defaultdict(lambda: gp.LinExpr(0.0))
+            thru = defaultdict(lambda: gp.LinExpr(0.0))
+            for s, c, k in product(self.sources, self.chunks, self.epochs):
+                streams = defaultdict(list)     # every class-b stream leaving i
+                copied = defaultdict(list)      # the copied ones: a merge, mirrored
+                for v in outs:
+                    for b, (p, q) in self.roles.get((i, s, i, v, c, k), {}).items():
+                        streams[b].extend((p, q))
+                        copied[b].append(q)
+                for b in streams:
+                    tag = "s_%d_i_%d_c_%d_k_%d_b_%d" % (s, i, c, k, b)
+                    if budget is not None and len(copied[b]) > 1:
+                        # copy parts are at most 1 each, so a merge is sum(copied) >= 2
+                        r = self.model.addVar(vtype=GRB.BINARY, name="reduce_live_" + tag)
+                        self.model.addConstr((len(copied[b]) - 1) * r >= gp.quicksum(copied[b]) - 1,
+                                             name="reduce_merge_" + tag)
+                        for t in range(k, min(k + b, last) + 1):
+                            state[t].add(r, 1.0 / (b + 1))
+                    if rate_cap is not None:
+                        for t in range(k, min(k + b, last) + 1):
+                            thru[t].add(gp.quicksum(streams[b]), 1.0 / (b + 1))
+            for t, expr in state.items():
+                self.model.addConstr(expr <= budget, name="reduce_state_i_%d_k_%d" % (i, t))
+            for t, expr in thru.items():
+                self.model.addConstr(expr <= rate_cap, name="reduce_rate_i_%d_k_%d" % (i, t))
 
     def chunk_symmetry_constraints(self) -> None:
         """
@@ -984,6 +1169,21 @@ class MILPFormulation(BaseFormulation):
             for s, c, k in product(self.sources, self.chunks, self.epochs):
                 latency_chain.add(self.flow[s][i][j][c][k], 1.0)
 
+        if instance.reduction_dual:
+            # The dual of a reduction (teccl/reduction_design.md, 6.3). host_relay would count
+            # merges performed at GPUs and prefer incast at the owner over aggregation trees at
+            # any latency cost, which no hardware cost supports: it is left out. The latency half
+            # of the last tier picks, mirrored, the reduction that releases contributions as LATE
+            # as possible; reduction_release_tier flips it to as EARLY as possible.
+            if instance.reduction_release_tier:
+                for s, d, c, k in product(self.sources, self.nodes, self.chunks, self.epochs):
+                    if self.demand[s][d][c]:
+                        latency_chain.add(self.total_demand_sat[s][d][c][k], 2.0)
+            return [
+                ("makespan", makespan, instance.objective_makespan_rel_tol),
+                ("release_chain" if instance.reduction_release_tier else "latency_chain",
+                 latency_chain, 0.0),
+            ]
         return [
             ("makespan", makespan, instance.objective_makespan_rel_tol),
             ("host_relay", relay, instance.objective_relay_rel_tol),
@@ -999,6 +1199,7 @@ class MILPFormulation(BaseFormulation):
         self.forward_dwell_constraints()
         self.capacity_constraints()
         self.switch_acyclicity_constraints()
+        self.switch_reduction_constraints()
         self.chunk_symmetry_constraints()
         if use_one_less_epoch:
             self.use_one_less_epoch()
@@ -1180,6 +1381,15 @@ class MILPFormulation(BaseFormulation):
             A GPU already on the forest is a join too: it holds the chunk, and the stream that
             delivered it is the parent of whatever it sends.
 
+            At a REDUCING switch the solve says which of its streams are copied and which pass
+            through (_add_role_vars, read back as `self.role_counts`), and a stream keeps its role
+            across the switch: a pass-through output continues a pass-through input, the copied
+            outputs continue the one copied input. So an output is traced in a role it still has
+            room for (copy first, so the forest shares what the solve shares), the copied input is
+            joined like any copy, and a pass-through input feeds one output. Each hop carries the
+            role at its downstream end (None unless that end is a reducing switch), which
+            _commit uses to count both ends.
+
             This is a depth-first search WITH BACKTRACKING: when a switch has several viable
             predecessors (common under switch_copy) the greedy min-epoch pick may dead-end at a
             cut-through top-switch mesh even though a real predecessor reaches the source; on a
@@ -1201,28 +1411,42 @@ class MILPFormulation(BaseFormulation):
         # `node` is a switch whenever out_flow is set: it joins an already-traced input only if it
         # can replicate it (copies_at); a switch that cannot copy forwards each input once.
         copy = self.copies_at(node)
+        reducing = out_flow is not None and node in self.reducing_switches
         pace = out_pace if out_flow is not None and self._paced(out_flow[1], out_flow[2]) else None
         candidates = self.get_viable_predecessors(flows, s, node, c, k, pred_memo, pace)
         if out_flow is not None and copy:
             candidates = sorted(candidates, key=lambda fb: forest.used.get(fb, 0) == 0)
-        for f, f_pace in candidates:
+        roles = [r for r in ("copy", "pass")
+                 if forest.role_used[(node, out_flow, out_pace, r)]
+                 < self.role_counts.get((node, out_flow, out_pace, r), 0)] if reducing else [None]
+        for role, (f, f_pace) in product(roles, candidates):
             pred = f[1]
             if (pred, f[4]) in visited:
                 # picking f would revisit a same-epoch vertex -> a zero-time cycle; skip it.
                 continue
-            if out_flow is not None:
+            if reducing:
+                solved = self.role_counts.get((node, f, f_pace, role), 0)
+                if forest.role_used[(node, f, f_pace, role)] >= solved:
+                    # every copied input is already joinable (below); a pass-through input feeds
+                    # one output per copy the solve passed through
+                    if role == "pass" or not solved:
+                        continue
+                if role == "copy" and (node, f, f_pace) in forest.copy_stream:
+                    return [], forest.copy_stream[(node, f, f_pace)]
+            elif out_flow is not None:
                 used = forest.used.get((f, f_pace), 0)
                 if copy and used:
                     return [], (f, f_pace, 0)
                 if not copy and used >= self.stream_copies(f, f_pace):
                     continue
+            hop = (f, f_pace, role)
             if pred == s:
                 # reached the chunk source node.
-                return [(f, f_pace)], None
+                return [hop], None
             if pred not in self.topology.switch_indices:
                 held = forest.delivered.get((s, c, pred))
                 if held is not None:
-                    return [(f, f_pace)], held
+                    return [hop], held
                 # A GPU relays out of its buffer; the epoch it received the chunk is given by
                 # buffer. Without a buffer var this branch can't be continued -> try the next.
                 if (s, pred, c) not in buffers:
@@ -1236,18 +1460,29 @@ class MILPFormulation(BaseFormulation):
                 flows, s, pred, c, nk, visited | {(pred, f[4])}, pred_memo, buffers, budget, forest,
                 out_flow=f if pred in self.topology.switch_indices else None, out_pace=f_pace)
             if sub is not None:
-                return [(f, f_pace)] + sub[0], sub[1]
+                return [hop] + sub[0], sub[1]
         return None
 
     def _commit(self, forest: SimpleNamespace, s: int, c: int, hops: List, anchor) -> None:
-        """Add a traced path's new streams to the forest, source side first."""
+        """Add a traced path's new streams to the forest, source side first.
+
+        A hop's role (None unless its downstream end is a reducing switch) is counted at that
+        switch; its upstream end, if that is a reducing switch w, takes the role of the stream it
+        continues there (a stream keeps its role across w) and is counted at w too."""
         parent = anchor
-        for f, b in reversed(hops):
+        for f, b, role in reversed(hops):
             stream = (f, b, forest.used.get((f, b), 0))
             forest.used[(f, b)] = stream[2] + 1
             forest.parent[stream] = parent
             if parent is not None:
                 forest.children[parent].append(stream)
+            if role is not None:
+                forest.role_of[stream] = role
+                forest.role_used[(f[2], f, b, role)] += 1
+                if role == "copy":
+                    forest.copy_stream[(f[2], f, b)] = stream
+            if parent is not None and f[1] in self.reducing_switches:
+                forest.role_used[(f[1], f, b, forest.role_of[parent])] += 1
             if f[2] not in self.topology.switch_indices:
                 forest.delivered[(s, c, f[2])] = stream
             parent = stream
@@ -1320,7 +1555,19 @@ class MILPFormulation(BaseFormulation):
         #   children:  the inverse, for grouping the forest into sends
         #   used:      (flow, class) -> streams of it committed so far
         #   delivered: (s, c, non-switch node) -> the stream that lands the chunk there
-        forest = SimpleNamespace(parent={}, children=defaultdict(list), used={}, delivered={})
+        #   role_of:     stream entering a reducing switch -> "pass" | "copy" there
+        #   role_used:   (reducing switch, flow, class, role) -> streams committed in that role
+        #   copy_stream: (reducing switch, flow, class) -> the copied stream entering it
+        forest = SimpleNamespace(parent={}, children=defaultdict(list), used={}, delivered={},
+                                 role_of={}, role_used=defaultdict(int), copy_stream={})
+        # What the solve split at each reducing switch: (switch, flow, class, role) -> copies.
+        self.role_counts = {}
+        for (w, s_, u, v, c_, k), pair in self.roles.items():
+            for b, (p, q) in pair.items():
+                for role, var in (("pass", p), ("copy", q)):
+                    n = int(round(var.X))
+                    if n:
+                        self.role_counts[(w, (s_, u, v, c_, k), b, role)] = n
         # The traced paths as flow tuples, keyed like the demand, and the demands no acyclic path
         # was found for. The paths are a per-demand VIEW of the forest (walk a demand's delivery
         # up to the source); `self.sends` below is the forest itself.
@@ -1431,8 +1678,8 @@ class MILPFormulation(BaseFormulation):
         # structural nested-vs-flat sniff is only a fallback for schedules predating the field.
         flows_str_info["0-Collective"] = self.collective_name
         flows_str_info["0-Formulation"] = "MILP"
-        if self.user_input.instance.collective in (Collective.GATHER, Collective.BROADCAST):
-            flows_str_info["0-Root"] = self.user_input.instance.root
+        if self.demand_spec.root is not None:
+            flows_str_info["0-Root"] = self.demand_spec.root
         flows_str_info["1-Epoch_Duration"] = self.epoch_duration
         flows_str_info["2-Expected_Epoch_Duration"] = self.expected_epoch_duration
         flows_str_info["3-Epochs_Required"] = epochs_required
