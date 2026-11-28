@@ -322,7 +322,7 @@ def _segment_volume(match):
 
 def detect_collective(schedule):
     """Return the collective a schedule solves: 'alltoall', 'allgather',
-    'gather' or 'broadcast'.
+    'gather', 'broadcast', 'reduce_scatter' or 'reduce'.
 
     This is the collective *identity* (which pre/postconditions and chunk
     addressing apply), independent of the *format* the schedule is written in
@@ -1177,6 +1177,131 @@ def parse_sends(schedule, collective_name, port_qualify=None, gpu_ranks=None, mu
             pacing_gates, rank_map, participants)
 
 
+REDUCING_COLLECTIVES = ('reduce_scatter', 'reduce')
+
+
+def parse_reduces(schedule, collective_name, port_qualify=None, gpu_ranks=None):
+    """Parse a reduction's "11-Reduces" section (teccl/reduction.py) into parse_sends()'s tuple.
+
+    A record is {chunk, from, receiver, ready, span, rate, volume, legs: [{from, via, epoch}]}:
+    the shard is (`from` = its owner, `chunk` = its label), each leg is one contributor streaming
+    its current partial sum toward `receiver`, which holds the merged partial from `ready`. The
+    schedule's times are already forward (the mirror happened in the solver's output step).
+
+    Every leg becomes one taccl send of the shard's ADDRESS from the contributor to the receiver
+    (taccl_collectives.reduce_scatter / reduce: a shard is one address, each GPU's contribution
+    one chunk at it, and check_implements' union proves every contribution reaches its owner).
+    That is why only reductions performed at GPUs lower here: a record with several legs merges
+    them at a reducing switch, which needs the in-switch lowering of
+    teccl/reduction_design.md section 8.3, and is refused.
+
+    Addresses: ReduceScatter's shard of owner rank r, label j is r * factor + j; Reduce has one
+    owner (the root), so the label alone. Pacing windows are (leg epoch, leg epoch + span), the
+    occupancy of the leg's first link, exactly as parse_sends reads a send's.
+    """
+    if collective_name not in REDUCING_COLLECTIVES:
+        raise ValueError(f'"11-Reduces" in a {collective_name!r} schedule')
+    records = schedule['11-Reduces']
+    raw_ids, switch_raw_ids, owners, contributors = set(), set(), set(), set()
+    for rec in records:
+        if len(rec['legs']) != 1:
+            raise NotImplementedError(
+                f'reduce record {rec} merges {len(rec["legs"])} partials at a reducing switch; '
+                f'in-switch reduction lowering is not implemented (teccl/reduction_design.md '
+                f'section 8.3). Solve with no reducing switch to reduce at GPUs only.')
+        if abs(rec['volume'] - 1.0) > 1e-9:
+            raise ValueError(f'"11-Reduces" record {rec} carries volume {rec["volume"]}; the '
+                             f'section is only defined for whole (sub-)chunk reductions')
+        owners.add(rec['from'])
+        raw_ids.update((rec['from'], rec['receiver']))
+        for leg in rec['legs']:
+            raw_ids.add(leg['from'])
+            contributors.add(leg['from'])
+            switch_raw_ids.update(leg['via'])
+
+    rank_map, num_nodes = _rank_space(raw_ids, gpu_ranks, 'parse_reduces')
+    switch_rank_map = {raw: idx for idx, raw in enumerate(sorted(switch_raw_ids))}
+    participants = sorted(owners | contributors)
+    root_dense = None
+    if collective_name == 'reduce':
+        root_raw = schedule.get('0-Root')
+        if root_raw is None or root_raw not in rank_map:
+            raise ValueError(f"reduce schedule has no usable '0-Root' ({root_raw})")
+        root_dense = rank_map[root_raw]
+    factor = max(rec['chunk'] for rec in records) + 1 if records else 1
+
+    def address(owner_raw, label):
+        if collective_name == 'reduce':
+            return label
+        return rank_map[owner_raw] * factor + label
+
+    def route_key(sender, receiver, via, origin, label, epoch):
+        key = tuple(via) if via else None
+        if port_qualify is not None:
+            key = port_qualify(sender, receiver, key, origin, label, epoch)
+        return key
+
+    # When a contributor's partial is complete: the last landing of a partial addressed to it.
+    complete = defaultdict(int)
+    for rec in records:
+        k = (rec['from'], rec['chunk'], rec['receiver'])
+        complete[k] = max(complete[k], rec['ready'])
+
+    by_epoch = defaultdict(dict)
+    entries = []   # (epoch, addr, src, dst, route, completion, rate, span, data_ready)
+    for rec in records:
+        owner, label = rec['from'], rec['chunk']
+        leg = rec['legs'][0]
+        sender, epoch = leg['from'], leg['epoch']
+        src, dst = rank_map[sender], rank_map[rec['receiver']]
+        addr = address(owner, label)
+        route = route_key(sender, rec['receiver'], leg['via'], owner, label, epoch)
+        by_epoch[epoch][(addr, src, dst)] = None
+        entries.append((epoch, addr, src, dst, route, rec['ready'], rec['rate'], rec['span'],
+                        complete.get((owner, label, sender), 0)))
+
+    sorted_epochs = sorted(by_epoch)
+    steps_in_order = [list(by_epoch[epoch]) for epoch in sorted_epochs]
+    epoch_to_step_idx = {epoch: idx for idx, epoch in enumerate(sorted_epochs)}
+
+    flow_path_keys, flow_completion_epochs, flow_rates, paced_sends = {}, {}, {}, {}
+    flat = all(rate is None for *_, rate, _span, _data in entries)
+    send_data = defaultdict(set)
+    for epoch, addr, src, dst, route, ready, rate, span, data_ready in entries:
+        step_idx = epoch_to_step_idx[epoch]
+        key = (step_idx, addr, src, dst)
+        if key in flow_path_keys:
+            raise ValueError(f'two reductions of address {addr} from {src} to {dst} in one '
+                             f'epoch {epoch}; a node streams its partial of a shard once')
+        flow_path_keys[key] = route
+        flow_completion_epochs[key] = ready
+        if rate is not None:
+            flow_rates[key] = rate
+            paced_sends[(step_idx, src, dst, route)] = (epoch, epoch + span)
+            send_data[(step_idx, src, dst, route)].add(data_ready)
+        elif flat:
+            paced_sends[(step_idx, src, dst, route)] = (epoch, epoch + 1)
+            send_data[(step_idx, src, dst, route)].add(data_ready)
+
+    remote = REMOTE_PACING_GATES and schedule.get('0-Formulation') != 'MILP'
+    pacing_gates = _finish_before_start_gates(paced_sends, remote_gates=remote)
+    early, held = split_data_held(paced_sends, pacing_gates, send_data)
+    if early:
+        print(f'[ncclize] pacing: {len(early)} of {len(paced_sends)} paced reductions are not '
+              f'pinned to their epoch by any gate -- they will fire early [(gpu, epoch)]: '
+              f'{early[:8]}')
+    if held:
+        print(f'[ncclize] pacing: {len(held)} of {len(paced_sends)} paced reductions are held '
+              f'only by their data [(gpu, epoch)]: {held[:8]}')
+    if paced_sends and not early and not held:
+        print(f'[ncclize] pacing: all {len(paced_sends)} paced reductions are pinned to their '
+              f'epoch by a gate landing exactly at their start')
+
+    return (num_nodes, factor, steps_in_order, flow_path_keys, switch_rank_map,
+            sorted_epochs, flow_completion_epochs, flow_rates, root_dense,
+            pacing_gates, rank_map, participants)
+
+
 def build_switch_routes(flow_manifest, switch_rank_map, programmable_switches=None,
                         physical_port=None, gpu_rank_map=None, topology=None):
     """Build the switch forwarding program, format 2 (multicast_output_design.md section 5).
@@ -1486,7 +1611,7 @@ def _build_collective(collective_name, num_nodes, root_dense, participants=None)
     plain collective, so the ordinary full-participation path is unchanged.
     """
     from taccl_collectives import (allgather, allgather_subset, alltoall, alltoall_subset,
-                                   broadcast, gather)
+                                   broadcast, gather, reduce, reduce_scatter)
 
     partial = participants is not None and len(participants) < num_nodes
     if partial and collective_name not in ('alltoall', 'allgather'):
@@ -1499,12 +1624,14 @@ def _build_collective(collective_name, num_nodes, root_dense, participants=None)
         return alltoall_subset(num_nodes, participants) if partial else alltoall(num_nodes)
     if collective_name == 'allgather':
         return allgather_subset(num_nodes, participants) if partial else allgather(num_nodes)
-    if collective_name in ('gather', 'broadcast'):
+    if collective_name in ('gather', 'broadcast', 'reduce'):
         if root_dense is None:
             raise ValueError(
                 f"{collective_name} needs a root; the schedule has no '0-Root' field.")
-        ctor = gather if collective_name == 'gather' else broadcast
+        ctor = {'gather': gather, 'broadcast': broadcast, 'reduce': reduce}[collective_name]
         return ctor(num_nodes, root_dense)
+    if collective_name == 'reduce_scatter':
+        return reduce_scatter(num_nodes)
     raise NotImplementedError(
         f"No taccl collective mapping for {collective_name!r}")
 
@@ -1591,7 +1718,13 @@ def build_algorithm(schedule, name='teccl', topology=None, multicast=True):
     # own flat format.
     collective_name = detect_collective(schedule)
     lp_format = is_lp_format(schedule)
-    port_qualify, _port_assignment = _build_port_qualifier(schedule, topology, lp_format)
+    if '11-Reduces' in schedule:
+        # The port split is computed from "7-Flows", which a reduction does not have.
+        if topology is not None and getattr(topology, 'ports', None):
+            raise NotImplementedError('port-split links are not supported for reductions yet')
+        port_qualify = None
+    else:
+        port_qualify, _port_assignment = _build_port_qualifier(schedule, topology, lp_format)
 
     # With a real topology in hand, keep the GPUs' ORIGINAL indices as rank ids instead of
     # densifying over the ids the schedule happens to mention. That matters as soon as some GPUs
@@ -1608,7 +1741,13 @@ def build_algorithm(schedule, name='teccl', topology=None, multicast=True):
         if gpus == list(range(len(gpus))):
             gpu_ranks = len(gpus)
 
-    if '10-Sends' in schedule:
+    if '11-Reduces' in schedule:
+        (num_nodes, factor, steps_in_order, flow_path_keys, switch_rank_map,
+         sorted_epochs, flow_completion_epochs, flow_rates, root_dense,
+         pacing_gates, gpu_rank_map, participants) = parse_reduces(
+            schedule, collective_name, port_qualify, gpu_ranks)
+        collective = _build_collective(collective_name, num_nodes, root_dense, participants)
+    elif '10-Sends' in schedule:
         (num_nodes, factor, steps_in_order, flow_path_keys, switch_rank_map,
          sorted_epochs, flow_completion_epochs, flow_rates, root_dense,
          pacing_gates, gpu_rank_map, participants) = parse_sends(

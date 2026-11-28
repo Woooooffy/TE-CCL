@@ -1,0 +1,4385 @@
+{
+  "0-Collective": "reduce_scatter",
+  "0-Dual": "allgather",
+  "0-Formulation": "LP",
+  "1-Epoch_Duration": 0.0033333333333333335,
+  "2-Expected_Epoch_Duration": 0.0033333333333333335,
+  "3-Epochs_Required": 35,
+  "4-Collective_Finish_Time": 0.11666666666666667,
+  "5-Algo_Bandwidth": 137.14285714285714,
+  "6-Shard_Done": {
+    "GPU 0": {
+      "Chunk 0": 34
+    },
+    "GPU 1": {
+      "Chunk 0": 35
+    },
+    "GPU 10": {
+      "Chunk 0": 29
+    },
+    "GPU 11": {
+      "Chunk 0": 34
+    },
+    "GPU 12": {
+      "Chunk 0": 34
+    },
+    "GPU 13": {
+      "Chunk 0": 33
+    },
+    "GPU 14": {
+      "Chunk 0": 31
+    },
+    "GPU 15": {
+      "Chunk 0": 35
+    },
+    "GPU 2": {
+      "Chunk 0": 29
+    },
+    "GPU 3": {
+      "Chunk 0": 34
+    },
+    "GPU 4": {
+      "Chunk 0": 34
+    },
+    "GPU 5": {
+      "Chunk 0": 33
+    },
+    "GPU 6": {
+      "Chunk 0": 31
+    },
+    "GPU 7": {
+      "Chunk 0": 35
+    },
+    "GPU 8": {
+      "Chunk 0": 34
+    },
+    "GPU 9": {
+      "Chunk 0": 35
+    }
+  },
+  "9-Chunk_Size": 1,
+  "11-Reduces": [
+    {
+      "receiver": 0,
+      "from": 11,
+      "chunk": 0,
+      "ready": 1,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 4,
+          "via": [
+            16
+          ],
+          "epoch": 0
+        }
+      ]
+    },
+    {
+      "receiver": 1,
+      "from": 11,
+      "chunk": 0,
+      "ready": 1,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 7,
+          "via": [
+            16
+          ],
+          "epoch": 0
+        }
+      ]
+    },
+    {
+      "receiver": 2,
+      "from": 2,
+      "chunk": 0,
+      "ready": 1,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 1,
+          "via": [
+            16
+          ],
+          "epoch": 0
+        }
+      ]
+    },
+    {
+      "receiver": 3,
+      "from": 15,
+      "chunk": 0,
+      "ready": 1,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 2,
+          "via": [
+            16
+          ],
+          "epoch": 0
+        }
+      ]
+    },
+    {
+      "receiver": 4,
+      "from": 9,
+      "chunk": 0,
+      "ready": 1,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 3,
+          "via": [
+            16
+          ],
+          "epoch": 0
+        }
+      ]
+    },
+    {
+      "receiver": 5,
+      "from": 10,
+      "chunk": 0,
+      "ready": 1,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 0,
+          "via": [
+            16
+          ],
+          "epoch": 0
+        }
+      ]
+    },
+    {
+      "receiver": 6,
+      "from": 11,
+      "chunk": 0,
+      "ready": 1,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 5,
+          "via": [
+            16
+          ],
+          "epoch": 0
+        }
+      ]
+    },
+    {
+      "receiver": 7,
+      "from": 13,
+      "chunk": 0,
+      "ready": 1,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 6,
+          "via": [
+            16
+          ],
+          "epoch": 0
+        }
+      ]
+    },
+    {
+      "receiver": 8,
+      "from": 3,
+      "chunk": 0,
+      "ready": 1,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 12,
+          "via": [
+            17
+          ],
+          "epoch": 0
+        }
+      ]
+    },
+    {
+      "receiver": 9,
+      "from": 3,
+      "chunk": 0,
+      "ready": 1,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 15,
+          "via": [
+            17
+          ],
+          "epoch": 0
+        }
+      ]
+    },
+    {
+      "receiver": 10,
+      "from": 10,
+      "chunk": 0,
+      "ready": 1,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 9,
+          "via": [
+            17
+          ],
+          "epoch": 0
+        }
+      ]
+    },
+    {
+      "receiver": 11,
+      "from": 7,
+      "chunk": 0,
+      "ready": 1,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 10,
+          "via": [
+            17
+          ],
+          "epoch": 0
+        }
+      ]
+    },
+    {
+      "receiver": 12,
+      "from": 1,
+      "chunk": 0,
+      "ready": 1,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 11,
+          "via": [
+            17
+          ],
+          "epoch": 0
+        }
+      ]
+    },
+    {
+      "receiver": 13,
+      "from": 2,
+      "chunk": 0,
+      "ready": 1,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 8,
+          "via": [
+            17
+          ],
+          "epoch": 0
+        }
+      ]
+    },
+    {
+      "receiver": 14,
+      "from": 3,
+      "chunk": 0,
+      "ready": 1,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 13,
+          "via": [
+            17
+          ],
+          "epoch": 0
+        }
+      ]
+    },
+    {
+      "receiver": 15,
+      "from": 5,
+      "chunk": 0,
+      "ready": 1,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 14,
+          "via": [
+            17
+          ],
+          "epoch": 0
+        }
+      ]
+    },
+    {
+      "receiver": 0,
+      "from": 0,
+      "chunk": 0,
+      "ready": 2,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 6,
+          "via": [
+            16
+          ],
+          "epoch": 1
+        }
+      ]
+    },
+    {
+      "receiver": 1,
+      "from": 13,
+      "chunk": 0,
+      "ready": 2,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 0,
+          "via": [
+            16
+          ],
+          "epoch": 1
+        }
+      ]
+    },
+    {
+      "receiver": 2,
+      "from": 9,
+      "chunk": 0,
+      "ready": 2,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 7,
+          "via": [
+            16
+          ],
+          "epoch": 1
+        }
+      ]
+    },
+    {
+      "receiver": 3,
+      "from": 14,
+      "chunk": 0,
+      "ready": 2,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 2,
+          "via": [
+            16
+          ],
+          "epoch": 1
+        }
+      ]
+    },
+    {
+      "receiver": 4,
+      "from": 12,
+      "chunk": 0,
+      "ready": 2,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 1,
+          "via": [
+            16
+          ],
+          "epoch": 1
+        }
+      ]
+    },
+    {
+      "receiver": 5,
+      "from": 15,
+      "chunk": 0,
+      "ready": 2,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 4,
+          "via": [
+            16
+          ],
+          "epoch": 1
+        }
+      ]
+    },
+    {
+      "receiver": 6,
+      "from": 15,
+      "chunk": 0,
+      "ready": 2,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 3,
+          "via": [
+            16
+          ],
+          "epoch": 1
+        }
+      ]
+    },
+    {
+      "receiver": 7,
+      "from": 10,
+      "chunk": 0,
+      "ready": 2,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 5,
+          "via": [
+            16
+          ],
+          "epoch": 1
+        }
+      ]
+    },
+    {
+      "receiver": 8,
+      "from": 8,
+      "chunk": 0,
+      "ready": 2,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 14,
+          "via": [
+            17
+          ],
+          "epoch": 1
+        }
+      ]
+    },
+    {
+      "receiver": 9,
+      "from": 5,
+      "chunk": 0,
+      "ready": 2,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 8,
+          "via": [
+            17
+          ],
+          "epoch": 1
+        }
+      ]
+    },
+    {
+      "receiver": 10,
+      "from": 1,
+      "chunk": 0,
+      "ready": 2,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 15,
+          "via": [
+            17
+          ],
+          "epoch": 1
+        }
+      ]
+    },
+    {
+      "receiver": 11,
+      "from": 6,
+      "chunk": 0,
+      "ready": 2,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 10,
+          "via": [
+            17
+          ],
+          "epoch": 1
+        }
+      ]
+    },
+    {
+      "receiver": 12,
+      "from": 4,
+      "chunk": 0,
+      "ready": 2,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 9,
+          "via": [
+            17
+          ],
+          "epoch": 1
+        }
+      ]
+    },
+    {
+      "receiver": 13,
+      "from": 7,
+      "chunk": 0,
+      "ready": 2,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 12,
+          "via": [
+            17
+          ],
+          "epoch": 1
+        }
+      ]
+    },
+    {
+      "receiver": 14,
+      "from": 7,
+      "chunk": 0,
+      "ready": 2,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 11,
+          "via": [
+            17
+          ],
+          "epoch": 1
+        }
+      ]
+    },
+    {
+      "receiver": 15,
+      "from": 2,
+      "chunk": 0,
+      "ready": 2,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 13,
+          "via": [
+            17
+          ],
+          "epoch": 1
+        }
+      ]
+    },
+    {
+      "receiver": 0,
+      "from": 0,
+      "chunk": 0,
+      "ready": 3,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 7,
+          "via": [
+            16
+          ],
+          "epoch": 2
+        }
+      ]
+    },
+    {
+      "receiver": 1,
+      "from": 14,
+      "chunk": 0,
+      "ready": 3,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 0,
+          "via": [
+            16
+          ],
+          "epoch": 2
+        }
+      ]
+    },
+    {
+      "receiver": 2,
+      "from": 10,
+      "chunk": 0,
+      "ready": 3,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 6,
+          "via": [
+            16
+          ],
+          "epoch": 2
+        }
+      ]
+    },
+    {
+      "receiver": 3,
+      "from": 11,
+      "chunk": 0,
+      "ready": 3,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 2,
+          "via": [
+            16
+          ],
+          "epoch": 2
+        }
+      ]
+    },
+    {
+      "receiver": 4,
+      "from": 13,
+      "chunk": 0,
+      "ready": 3,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 1,
+          "via": [
+            16
+          ],
+          "epoch": 2
+        }
+      ]
+    },
+    {
+      "receiver": 6,
+      "from": 14,
+      "chunk": 0,
+      "ready": 3,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 3,
+          "via": [
+            16
+          ],
+          "epoch": 2
+        }
+      ]
+    },
+    {
+      "receiver": 7,
+      "from": 10,
+      "chunk": 0,
+      "ready": 3,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 4,
+          "via": [
+            16
+          ],
+          "epoch": 2
+        }
+      ]
+    },
+    {
+      "receiver": 8,
+      "from": 8,
+      "chunk": 0,
+      "ready": 3,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 15,
+          "via": [
+            17
+          ],
+          "epoch": 2
+        }
+      ]
+    },
+    {
+      "receiver": 9,
+      "from": 6,
+      "chunk": 0,
+      "ready": 3,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 8,
+          "via": [
+            17
+          ],
+          "epoch": 2
+        }
+      ]
+    },
+    {
+      "receiver": 10,
+      "from": 2,
+      "chunk": 0,
+      "ready": 3,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 14,
+          "via": [
+            17
+          ],
+          "epoch": 2
+        }
+      ]
+    },
+    {
+      "receiver": 11,
+      "from": 3,
+      "chunk": 0,
+      "ready": 3,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 10,
+          "via": [
+            17
+          ],
+          "epoch": 2
+        }
+      ]
+    },
+    {
+      "receiver": 12,
+      "from": 5,
+      "chunk": 0,
+      "ready": 3,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 9,
+          "via": [
+            17
+          ],
+          "epoch": 2
+        }
+      ]
+    },
+    {
+      "receiver": 14,
+      "from": 6,
+      "chunk": 0,
+      "ready": 3,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 11,
+          "via": [
+            17
+          ],
+          "epoch": 2
+        }
+      ]
+    },
+    {
+      "receiver": 15,
+      "from": 2,
+      "chunk": 0,
+      "ready": 3,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 12,
+          "via": [
+            17
+          ],
+          "epoch": 2
+        }
+      ]
+    },
+    {
+      "receiver": 1,
+      "from": 1,
+      "chunk": 0,
+      "ready": 4,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 0,
+          "via": [
+            16
+          ],
+          "epoch": 3
+        }
+      ]
+    },
+    {
+      "receiver": 2,
+      "from": 10,
+      "chunk": 0,
+      "ready": 4,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 7,
+          "via": [
+            16
+          ],
+          "epoch": 3
+        }
+      ]
+    },
+    {
+      "receiver": 3,
+      "from": 10,
+      "chunk": 0,
+      "ready": 4,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 1,
+          "via": [
+            16
+          ],
+          "epoch": 3
+        }
+      ]
+    },
+    {
+      "receiver": 4,
+      "from": 4,
+      "chunk": 0,
+      "ready": 4,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 2,
+          "via": [
+            16
+          ],
+          "epoch": 3
+        }
+      ]
+    },
+    {
+      "receiver": 5,
+      "from": 14,
+      "chunk": 0,
+      "ready": 4,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 4,
+          "via": [
+            16
+          ],
+          "epoch": 3
+        }
+      ]
+    },
+    {
+      "receiver": 6,
+      "from": 11,
+      "chunk": 0,
+      "ready": 4,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 3,
+          "via": [
+            16
+          ],
+          "epoch": 3
+        }
+      ]
+    },
+    {
+      "receiver": 7,
+      "from": 15,
+      "chunk": 0,
+      "ready": 4,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 5,
+          "via": [
+            16
+          ],
+          "epoch": 3
+        }
+      ]
+    },
+    {
+      "receiver": 9,
+      "from": 9,
+      "chunk": 0,
+      "ready": 4,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 8,
+          "via": [
+            17
+          ],
+          "epoch": 3
+        }
+      ]
+    },
+    {
+      "receiver": 10,
+      "from": 2,
+      "chunk": 0,
+      "ready": 4,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 15,
+          "via": [
+            17
+          ],
+          "epoch": 3
+        }
+      ]
+    },
+    {
+      "receiver": 11,
+      "from": 2,
+      "chunk": 0,
+      "ready": 4,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 9,
+          "via": [
+            17
+          ],
+          "epoch": 3
+        }
+      ]
+    },
+    {
+      "receiver": 12,
+      "from": 12,
+      "chunk": 0,
+      "ready": 4,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 10,
+          "via": [
+            17
+          ],
+          "epoch": 3
+        }
+      ]
+    },
+    {
+      "receiver": 13,
+      "from": 6,
+      "chunk": 0,
+      "ready": 4,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 12,
+          "via": [
+            17
+          ],
+          "epoch": 3
+        }
+      ]
+    },
+    {
+      "receiver": 14,
+      "from": 3,
+      "chunk": 0,
+      "ready": 4,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 11,
+          "via": [
+            17
+          ],
+          "epoch": 3
+        }
+      ]
+    },
+    {
+      "receiver": 15,
+      "from": 7,
+      "chunk": 0,
+      "ready": 4,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 13,
+          "via": [
+            17
+          ],
+          "epoch": 3
+        }
+      ]
+    },
+    {
+      "receiver": 0,
+      "from": 11,
+      "chunk": 0,
+      "ready": 5,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 6,
+          "via": [
+            16
+          ],
+          "epoch": 4
+        }
+      ]
+    },
+    {
+      "receiver": 1,
+      "from": 14,
+      "chunk": 0,
+      "ready": 5,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 5,
+          "via": [
+            16
+          ],
+          "epoch": 4
+        }
+      ]
+    },
+    {
+      "receiver": 2,
+      "from": 10,
+      "chunk": 0,
+      "ready": 5,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 3,
+          "via": [
+            16
+          ],
+          "epoch": 4
+        }
+      ]
+    },
+    {
+      "receiver": 3,
+      "from": 13,
+      "chunk": 0,
+      "ready": 5,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 2,
+          "via": [
+            16
+          ],
+          "epoch": 4
+        }
+      ]
+    },
+    {
+      "receiver": 5,
+      "from": 9,
+      "chunk": 0,
+      "ready": 5,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 1,
+          "via": [
+            16
+          ],
+          "epoch": 4
+        }
+      ]
+    },
+    {
+      "receiver": 6,
+      "from": 14,
+      "chunk": 0,
+      "ready": 5,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 7,
+          "via": [
+            16
+          ],
+          "epoch": 4
+        }
+      ]
+    },
+    {
+      "receiver": 7,
+      "from": 12,
+      "chunk": 0,
+      "ready": 5,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 0,
+          "via": [
+            16
+          ],
+          "epoch": 4
+        }
+      ]
+    },
+    {
+      "receiver": 8,
+      "from": 3,
+      "chunk": 0,
+      "ready": 5,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 14,
+          "via": [
+            17
+          ],
+          "epoch": 4
+        }
+      ]
+    },
+    {
+      "receiver": 9,
+      "from": 6,
+      "chunk": 0,
+      "ready": 5,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 13,
+          "via": [
+            17
+          ],
+          "epoch": 4
+        }
+      ]
+    },
+    {
+      "receiver": 10,
+      "from": 2,
+      "chunk": 0,
+      "ready": 5,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 11,
+          "via": [
+            17
+          ],
+          "epoch": 4
+        }
+      ]
+    },
+    {
+      "receiver": 11,
+      "from": 5,
+      "chunk": 0,
+      "ready": 5,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 10,
+          "via": [
+            17
+          ],
+          "epoch": 4
+        }
+      ]
+    },
+    {
+      "receiver": 13,
+      "from": 1,
+      "chunk": 0,
+      "ready": 5,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 9,
+          "via": [
+            17
+          ],
+          "epoch": 4
+        }
+      ]
+    },
+    {
+      "receiver": 14,
+      "from": 6,
+      "chunk": 0,
+      "ready": 5,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 15,
+          "via": [
+            17
+          ],
+          "epoch": 4
+        }
+      ]
+    },
+    {
+      "receiver": 15,
+      "from": 4,
+      "chunk": 0,
+      "ready": 5,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 8,
+          "via": [
+            17
+          ],
+          "epoch": 4
+        }
+      ]
+    },
+    {
+      "receiver": 0,
+      "from": 8,
+      "chunk": 0,
+      "ready": 6,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 4,
+          "via": [
+            16
+          ],
+          "epoch": 5
+        }
+      ]
+    },
+    {
+      "receiver": 1,
+      "from": 8,
+      "chunk": 0,
+      "ready": 6,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 5,
+          "via": [
+            16
+          ],
+          "epoch": 5
+        }
+      ]
+    },
+    {
+      "receiver": 2,
+      "from": 2,
+      "chunk": 0,
+      "ready": 29,
+      "span": 24,
+      "rate": 12.5,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 10,
+          "via": [
+            18
+          ],
+          "epoch": 5
+        }
+      ]
+    },
+    {
+      "receiver": 2,
+      "from": 8,
+      "chunk": 0,
+      "ready": 6,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 6,
+          "via": [
+            16
+          ],
+          "epoch": 5
+        }
+      ]
+    },
+    {
+      "receiver": 3,
+      "from": 3,
+      "chunk": 0,
+      "ready": 6,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 1,
+          "via": [
+            16
+          ],
+          "epoch": 5
+        }
+      ]
+    },
+    {
+      "receiver": 4,
+      "from": 12,
+      "chunk": 0,
+      "ready": 6,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 7,
+          "via": [
+            16
+          ],
+          "epoch": 5
+        }
+      ]
+    },
+    {
+      "receiver": 5,
+      "from": 5,
+      "chunk": 0,
+      "ready": 6,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 0,
+          "via": [
+            16
+          ],
+          "epoch": 5
+        }
+      ]
+    },
+    {
+      "receiver": 6,
+      "from": 12,
+      "chunk": 0,
+      "ready": 6,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 2,
+          "via": [
+            16
+          ],
+          "epoch": 5
+        }
+      ]
+    },
+    {
+      "receiver": 7,
+      "from": 13,
+      "chunk": 0,
+      "ready": 6,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 3,
+          "via": [
+            16
+          ],
+          "epoch": 5
+        }
+      ]
+    },
+    {
+      "receiver": 8,
+      "from": 0,
+      "chunk": 0,
+      "ready": 6,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 12,
+          "via": [
+            17
+          ],
+          "epoch": 5
+        }
+      ]
+    },
+    {
+      "receiver": 9,
+      "from": 0,
+      "chunk": 0,
+      "ready": 6,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 13,
+          "via": [
+            17
+          ],
+          "epoch": 5
+        }
+      ]
+    },
+    {
+      "receiver": 10,
+      "from": 0,
+      "chunk": 0,
+      "ready": 6,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 14,
+          "via": [
+            17
+          ],
+          "epoch": 5
+        }
+      ]
+    },
+    {
+      "receiver": 10,
+      "from": 10,
+      "chunk": 0,
+      "ready": 29,
+      "span": 24,
+      "rate": 12.5,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 2,
+          "via": [
+            18
+          ],
+          "epoch": 5
+        }
+      ]
+    },
+    {
+      "receiver": 11,
+      "from": 11,
+      "chunk": 0,
+      "ready": 6,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 9,
+          "via": [
+            17
+          ],
+          "epoch": 5
+        }
+      ]
+    },
+    {
+      "receiver": 12,
+      "from": 4,
+      "chunk": 0,
+      "ready": 6,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 15,
+          "via": [
+            17
+          ],
+          "epoch": 5
+        }
+      ]
+    },
+    {
+      "receiver": 13,
+      "from": 13,
+      "chunk": 0,
+      "ready": 6,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 8,
+          "via": [
+            17
+          ],
+          "epoch": 5
+        }
+      ]
+    },
+    {
+      "receiver": 14,
+      "from": 4,
+      "chunk": 0,
+      "ready": 6,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 10,
+          "via": [
+            17
+          ],
+          "epoch": 5
+        }
+      ]
+    },
+    {
+      "receiver": 15,
+      "from": 5,
+      "chunk": 0,
+      "ready": 6,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 11,
+          "via": [
+            17
+          ],
+          "epoch": 5
+        }
+      ]
+    },
+    {
+      "receiver": 0,
+      "from": 8,
+      "chunk": 0,
+      "ready": 7,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 2,
+          "via": [
+            16
+          ],
+          "epoch": 6
+        }
+      ]
+    },
+    {
+      "receiver": 1,
+      "from": 1,
+      "chunk": 0,
+      "ready": 7,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 6,
+          "via": [
+            16
+          ],
+          "epoch": 6
+        }
+      ]
+    },
+    {
+      "receiver": 2,
+      "from": 9,
+      "chunk": 0,
+      "ready": 7,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 5,
+          "via": [
+            16
+          ],
+          "epoch": 6
+        }
+      ]
+    },
+    {
+      "receiver": 4,
+      "from": 13,
+      "chunk": 0,
+      "ready": 7,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 7,
+          "via": [
+            16
+          ],
+          "epoch": 6
+        }
+      ]
+    },
+    {
+      "receiver": 5,
+      "from": 12,
+      "chunk": 0,
+      "ready": 7,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 3,
+          "via": [
+            16
+          ],
+          "epoch": 6
+        }
+      ]
+    },
+    {
+      "receiver": 6,
+      "from": 14,
+      "chunk": 0,
+      "ready": 7,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 1,
+          "via": [
+            16
+          ],
+          "epoch": 6
+        }
+      ]
+    },
+    {
+      "receiver": 7,
+      "from": 7,
+      "chunk": 0,
+      "ready": 7,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 4,
+          "via": [
+            16
+          ],
+          "epoch": 6
+        }
+      ]
+    },
+    {
+      "receiver": 8,
+      "from": 0,
+      "chunk": 0,
+      "ready": 7,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 10,
+          "via": [
+            17
+          ],
+          "epoch": 6
+        }
+      ]
+    },
+    {
+      "receiver": 9,
+      "from": 9,
+      "chunk": 0,
+      "ready": 7,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 14,
+          "via": [
+            17
+          ],
+          "epoch": 6
+        }
+      ]
+    },
+    {
+      "receiver": 10,
+      "from": 1,
+      "chunk": 0,
+      "ready": 7,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 13,
+          "via": [
+            17
+          ],
+          "epoch": 6
+        }
+      ]
+    },
+    {
+      "receiver": 12,
+      "from": 5,
+      "chunk": 0,
+      "ready": 7,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 15,
+          "via": [
+            17
+          ],
+          "epoch": 6
+        }
+      ]
+    },
+    {
+      "receiver": 13,
+      "from": 4,
+      "chunk": 0,
+      "ready": 7,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 11,
+          "via": [
+            17
+          ],
+          "epoch": 6
+        }
+      ]
+    },
+    {
+      "receiver": 14,
+      "from": 6,
+      "chunk": 0,
+      "ready": 7,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 9,
+          "via": [
+            17
+          ],
+          "epoch": 6
+        }
+      ]
+    },
+    {
+      "receiver": 15,
+      "from": 15,
+      "chunk": 0,
+      "ready": 7,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 12,
+          "via": [
+            17
+          ],
+          "epoch": 6
+        }
+      ]
+    },
+    {
+      "receiver": 0,
+      "from": 0,
+      "chunk": 0,
+      "ready": 8,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 4,
+          "via": [
+            16
+          ],
+          "epoch": 7
+        }
+      ]
+    },
+    {
+      "receiver": 1,
+      "from": 1,
+      "chunk": 0,
+      "ready": 8,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 3,
+          "via": [
+            16
+          ],
+          "epoch": 7
+        }
+      ]
+    },
+    {
+      "receiver": 3,
+      "from": 8,
+      "chunk": 0,
+      "ready": 8,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 7,
+          "via": [
+            16
+          ],
+          "epoch": 7
+        }
+      ]
+    },
+    {
+      "receiver": 4,
+      "from": 13,
+      "chunk": 0,
+      "ready": 8,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 5,
+          "via": [
+            16
+          ],
+          "epoch": 7
+        }
+      ]
+    },
+    {
+      "receiver": 5,
+      "from": 12,
+      "chunk": 0,
+      "ready": 8,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 6,
+          "via": [
+            16
+          ],
+          "epoch": 7
+        }
+      ]
+    },
+    {
+      "receiver": 6,
+      "from": 6,
+      "chunk": 0,
+      "ready": 31,
+      "span": 24,
+      "rate": 12.5,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 14,
+          "via": [
+            18
+          ],
+          "epoch": 7
+        }
+      ]
+    },
+    {
+      "receiver": 6,
+      "from": 9,
+      "chunk": 0,
+      "ready": 8,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 0,
+          "via": [
+            16
+          ],
+          "epoch": 7
+        }
+      ]
+    },
+    {
+      "receiver": 7,
+      "from": 15,
+      "chunk": 0,
+      "ready": 8,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 1,
+          "via": [
+            16
+          ],
+          "epoch": 7
+        }
+      ]
+    },
+    {
+      "receiver": 8,
+      "from": 8,
+      "chunk": 0,
+      "ready": 8,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 12,
+          "via": [
+            17
+          ],
+          "epoch": 7
+        }
+      ]
+    },
+    {
+      "receiver": 9,
+      "from": 9,
+      "chunk": 0,
+      "ready": 8,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 11,
+          "via": [
+            17
+          ],
+          "epoch": 7
+        }
+      ]
+    },
+    {
+      "receiver": 11,
+      "from": 0,
+      "chunk": 0,
+      "ready": 8,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 15,
+          "via": [
+            17
+          ],
+          "epoch": 7
+        }
+      ]
+    },
+    {
+      "receiver": 12,
+      "from": 5,
+      "chunk": 0,
+      "ready": 8,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 13,
+          "via": [
+            17
+          ],
+          "epoch": 7
+        }
+      ]
+    },
+    {
+      "receiver": 13,
+      "from": 4,
+      "chunk": 0,
+      "ready": 8,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 14,
+          "via": [
+            17
+          ],
+          "epoch": 7
+        }
+      ]
+    },
+    {
+      "receiver": 14,
+      "from": 1,
+      "chunk": 0,
+      "ready": 8,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 8,
+          "via": [
+            17
+          ],
+          "epoch": 7
+        }
+      ]
+    },
+    {
+      "receiver": 14,
+      "from": 14,
+      "chunk": 0,
+      "ready": 31,
+      "span": 24,
+      "rate": 12.5,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 6,
+          "via": [
+            18
+          ],
+          "epoch": 7
+        }
+      ]
+    },
+    {
+      "receiver": 15,
+      "from": 7,
+      "chunk": 0,
+      "ready": 8,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 9,
+          "via": [
+            17
+          ],
+          "epoch": 7
+        }
+      ]
+    },
+    {
+      "receiver": 0,
+      "from": 11,
+      "chunk": 0,
+      "ready": 9,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 1,
+          "via": [
+            16
+          ],
+          "epoch": 8
+        }
+      ]
+    },
+    {
+      "receiver": 1,
+      "from": 8,
+      "chunk": 0,
+      "ready": 9,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 3,
+          "via": [
+            16
+          ],
+          "epoch": 8
+        }
+      ]
+    },
+    {
+      "receiver": 2,
+      "from": 2,
+      "chunk": 0,
+      "ready": 9,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 7,
+          "via": [
+            16
+          ],
+          "epoch": 8
+        }
+      ]
+    },
+    {
+      "receiver": 3,
+      "from": 3,
+      "chunk": 0,
+      "ready": 9,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 2,
+          "via": [
+            16
+          ],
+          "epoch": 8
+        }
+      ]
+    },
+    {
+      "receiver": 4,
+      "from": 5,
+      "chunk": 0,
+      "ready": 32,
+      "span": 24,
+      "rate": 12.5,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 12,
+          "via": [
+            18
+          ],
+          "epoch": 8
+        }
+      ]
+    },
+    {
+      "receiver": 4,
+      "from": 9,
+      "chunk": 0,
+      "ready": 9,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 6,
+          "via": [
+            16
+          ],
+          "epoch": 8
+        }
+      ]
+    },
+    {
+      "receiver": 6,
+      "from": 15,
+      "chunk": 0,
+      "ready": 9,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 0,
+          "via": [
+            16
+          ],
+          "epoch": 8
+        }
+      ]
+    },
+    {
+      "receiver": 7,
+      "from": 7,
+      "chunk": 0,
+      "ready": 9,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 5,
+          "via": [
+            16
+          ],
+          "epoch": 8
+        }
+      ]
+    },
+    {
+      "receiver": 8,
+      "from": 3,
+      "chunk": 0,
+      "ready": 9,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 9,
+          "via": [
+            17
+          ],
+          "epoch": 8
+        }
+      ]
+    },
+    {
+      "receiver": 9,
+      "from": 0,
+      "chunk": 0,
+      "ready": 9,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 11,
+          "via": [
+            17
+          ],
+          "epoch": 8
+        }
+      ]
+    },
+    {
+      "receiver": 10,
+      "from": 10,
+      "chunk": 0,
+      "ready": 9,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 15,
+          "via": [
+            17
+          ],
+          "epoch": 8
+        }
+      ]
+    },
+    {
+      "receiver": 11,
+      "from": 11,
+      "chunk": 0,
+      "ready": 9,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 10,
+          "via": [
+            17
+          ],
+          "epoch": 8
+        }
+      ]
+    },
+    {
+      "receiver": 12,
+      "from": 1,
+      "chunk": 0,
+      "ready": 9,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 14,
+          "via": [
+            17
+          ],
+          "epoch": 8
+        }
+      ]
+    },
+    {
+      "receiver": 12,
+      "from": 13,
+      "chunk": 0,
+      "ready": 32,
+      "span": 24,
+      "rate": 12.5,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 4,
+          "via": [
+            18
+          ],
+          "epoch": 8
+        }
+      ]
+    },
+    {
+      "receiver": 14,
+      "from": 7,
+      "chunk": 0,
+      "ready": 9,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 8,
+          "via": [
+            17
+          ],
+          "epoch": 8
+        }
+      ]
+    },
+    {
+      "receiver": 15,
+      "from": 15,
+      "chunk": 0,
+      "ready": 9,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 13,
+          "via": [
+            17
+          ],
+          "epoch": 8
+        }
+      ]
+    },
+    {
+      "receiver": 0,
+      "from": 3,
+      "chunk": 0,
+      "ready": 33,
+      "span": 24,
+      "rate": 12.5,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 8,
+          "via": [
+            18
+          ],
+          "epoch": 9
+        }
+      ]
+    },
+    {
+      "receiver": 0,
+      "from": 8,
+      "chunk": 0,
+      "ready": 10,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 1,
+          "via": [
+            16
+          ],
+          "epoch": 9
+        }
+      ]
+    },
+    {
+      "receiver": 2,
+      "from": 9,
+      "chunk": 0,
+      "ready": 10,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 4,
+          "via": [
+            16
+          ],
+          "epoch": 9
+        }
+      ]
+    },
+    {
+      "receiver": 3,
+      "from": 3,
+      "chunk": 0,
+      "ready": 10,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 6,
+          "via": [
+            16
+          ],
+          "epoch": 9
+        }
+      ]
+    },
+    {
+      "receiver": 4,
+      "from": 12,
+      "chunk": 0,
+      "ready": 10,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 5,
+          "via": [
+            16
+          ],
+          "epoch": 9
+        }
+      ]
+    },
+    {
+      "receiver": 5,
+      "from": 5,
+      "chunk": 0,
+      "ready": 10,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 3,
+          "via": [
+            16
+          ],
+          "epoch": 9
+        }
+      ]
+    },
+    {
+      "receiver": 6,
+      "from": 15,
+      "chunk": 0,
+      "ready": 10,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 7,
+          "via": [
+            16
+          ],
+          "epoch": 9
+        }
+      ]
+    },
+    {
+      "receiver": 7,
+      "from": 7,
+      "chunk": 0,
+      "ready": 10,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 2,
+          "via": [
+            16
+          ],
+          "epoch": 9
+        }
+      ]
+    },
+    {
+      "receiver": 8,
+      "from": 0,
+      "chunk": 0,
+      "ready": 10,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 9,
+          "via": [
+            17
+          ],
+          "epoch": 9
+        }
+      ]
+    },
+    {
+      "receiver": 8,
+      "from": 11,
+      "chunk": 0,
+      "ready": 33,
+      "span": 24,
+      "rate": 12.5,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 0,
+          "via": [
+            18
+          ],
+          "epoch": 9
+        }
+      ]
+    },
+    {
+      "receiver": 10,
+      "from": 1,
+      "chunk": 0,
+      "ready": 10,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 12,
+          "via": [
+            17
+          ],
+          "epoch": 9
+        }
+      ]
+    },
+    {
+      "receiver": 11,
+      "from": 11,
+      "chunk": 0,
+      "ready": 10,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 14,
+          "via": [
+            17
+          ],
+          "epoch": 9
+        }
+      ]
+    },
+    {
+      "receiver": 12,
+      "from": 4,
+      "chunk": 0,
+      "ready": 10,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 13,
+          "via": [
+            17
+          ],
+          "epoch": 9
+        }
+      ]
+    },
+    {
+      "receiver": 13,
+      "from": 13,
+      "chunk": 0,
+      "ready": 10,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 11,
+          "via": [
+            17
+          ],
+          "epoch": 9
+        }
+      ]
+    },
+    {
+      "receiver": 14,
+      "from": 7,
+      "chunk": 0,
+      "ready": 10,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 15,
+          "via": [
+            17
+          ],
+          "epoch": 9
+        }
+      ]
+    },
+    {
+      "receiver": 15,
+      "from": 15,
+      "chunk": 0,
+      "ready": 10,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 10,
+          "via": [
+            17
+          ],
+          "epoch": 9
+        }
+      ]
+    },
+    {
+      "receiver": 0,
+      "from": 0,
+      "chunk": 0,
+      "ready": 34,
+      "span": 24,
+      "rate": 12.5,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 8,
+          "via": [
+            18
+          ],
+          "epoch": 10
+        }
+      ]
+    },
+    {
+      "receiver": 1,
+      "from": 1,
+      "chunk": 0,
+      "ready": 11,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 7,
+          "via": [
+            16
+          ],
+          "epoch": 10
+        }
+      ]
+    },
+    {
+      "receiver": 2,
+      "from": 1,
+      "chunk": 0,
+      "ready": 34,
+      "span": 24,
+      "rate": 12.5,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 10,
+          "via": [
+            18
+          ],
+          "epoch": 10
+        }
+      ]
+    },
+    {
+      "receiver": 2,
+      "from": 2,
+      "chunk": 0,
+      "ready": 11,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 0,
+          "via": [
+            16
+          ],
+          "epoch": 10
+        }
+      ]
+    },
+    {
+      "receiver": 3,
+      "from": 3,
+      "chunk": 0,
+      "ready": 11,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 4,
+          "via": [
+            16
+          ],
+          "epoch": 10
+        }
+      ]
+    },
+    {
+      "receiver": 4,
+      "from": 4,
+      "chunk": 0,
+      "ready": 11,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 3,
+          "via": [
+            16
+          ],
+          "epoch": 10
+        }
+      ]
+    },
+    {
+      "receiver": 4,
+      "from": 4,
+      "chunk": 0,
+      "ready": 34,
+      "span": 24,
+      "rate": 12.5,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 12,
+          "via": [
+            18
+          ],
+          "epoch": 10
+        }
+      ]
+    },
+    {
+      "receiver": 5,
+      "from": 5,
+      "chunk": 0,
+      "ready": 11,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 2,
+          "via": [
+            16
+          ],
+          "epoch": 10
+        }
+      ]
+    },
+    {
+      "receiver": 6,
+      "from": 6,
+      "chunk": 0,
+      "ready": 11,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 5,
+          "via": [
+            16
+          ],
+          "epoch": 10
+        }
+      ]
+    },
+    {
+      "receiver": 6,
+      "from": 7,
+      "chunk": 0,
+      "ready": 34,
+      "span": 24,
+      "rate": 12.5,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 14,
+          "via": [
+            18
+          ],
+          "epoch": 10
+        }
+      ]
+    },
+    {
+      "receiver": 7,
+      "from": 7,
+      "chunk": 0,
+      "ready": 11,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 1,
+          "via": [
+            16
+          ],
+          "epoch": 10
+        }
+      ]
+    },
+    {
+      "receiver": 8,
+      "from": 8,
+      "chunk": 0,
+      "ready": 34,
+      "span": 24,
+      "rate": 12.5,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 0,
+          "via": [
+            18
+          ],
+          "epoch": 10
+        }
+      ]
+    },
+    {
+      "receiver": 9,
+      "from": 9,
+      "chunk": 0,
+      "ready": 11,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 15,
+          "via": [
+            17
+          ],
+          "epoch": 10
+        }
+      ]
+    },
+    {
+      "receiver": 10,
+      "from": 9,
+      "chunk": 0,
+      "ready": 34,
+      "span": 24,
+      "rate": 12.5,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 2,
+          "via": [
+            18
+          ],
+          "epoch": 10
+        }
+      ]
+    },
+    {
+      "receiver": 10,
+      "from": 10,
+      "chunk": 0,
+      "ready": 11,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 8,
+          "via": [
+            17
+          ],
+          "epoch": 10
+        }
+      ]
+    },
+    {
+      "receiver": 11,
+      "from": 11,
+      "chunk": 0,
+      "ready": 11,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 12,
+          "via": [
+            17
+          ],
+          "epoch": 10
+        }
+      ]
+    },
+    {
+      "receiver": 12,
+      "from": 12,
+      "chunk": 0,
+      "ready": 34,
+      "span": 24,
+      "rate": 12.5,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 4,
+          "via": [
+            18
+          ],
+          "epoch": 10
+        }
+      ]
+    },
+    {
+      "receiver": 12,
+      "from": 12,
+      "chunk": 0,
+      "ready": 11,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 11,
+          "via": [
+            17
+          ],
+          "epoch": 10
+        }
+      ]
+    },
+    {
+      "receiver": 13,
+      "from": 13,
+      "chunk": 0,
+      "ready": 11,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 10,
+          "via": [
+            17
+          ],
+          "epoch": 10
+        }
+      ]
+    },
+    {
+      "receiver": 14,
+      "from": 14,
+      "chunk": 0,
+      "ready": 11,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 13,
+          "via": [
+            17
+          ],
+          "epoch": 10
+        }
+      ]
+    },
+    {
+      "receiver": 14,
+      "from": 15,
+      "chunk": 0,
+      "ready": 34,
+      "span": 24,
+      "rate": 12.5,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 6,
+          "via": [
+            18
+          ],
+          "epoch": 10
+        }
+      ]
+    },
+    {
+      "receiver": 15,
+      "from": 15,
+      "chunk": 0,
+      "ready": 11,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 9,
+          "via": [
+            17
+          ],
+          "epoch": 10
+        }
+      ]
+    },
+    {
+      "receiver": 0,
+      "from": 0,
+      "chunk": 0,
+      "ready": 12,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 5,
+          "via": [
+            16
+          ],
+          "epoch": 11
+        }
+      ]
+    },
+    {
+      "receiver": 2,
+      "from": 2,
+      "chunk": 0,
+      "ready": 12,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 6,
+          "via": [
+            16
+          ],
+          "epoch": 11
+        }
+      ]
+    },
+    {
+      "receiver": 3,
+      "from": 3,
+      "chunk": 0,
+      "ready": 12,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 7,
+          "via": [
+            16
+          ],
+          "epoch": 11
+        }
+      ]
+    },
+    {
+      "receiver": 4,
+      "from": 4,
+      "chunk": 0,
+      "ready": 12,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 1,
+          "via": [
+            16
+          ],
+          "epoch": 11
+        }
+      ]
+    },
+    {
+      "receiver": 6,
+      "from": 6,
+      "chunk": 0,
+      "ready": 12,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 4,
+          "via": [
+            16
+          ],
+          "epoch": 11
+        }
+      ]
+    },
+    {
+      "receiver": 7,
+      "from": 7,
+      "chunk": 0,
+      "ready": 12,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 3,
+          "via": [
+            16
+          ],
+          "epoch": 11
+        }
+      ]
+    },
+    {
+      "receiver": 8,
+      "from": 8,
+      "chunk": 0,
+      "ready": 12,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 13,
+          "via": [
+            17
+          ],
+          "epoch": 11
+        }
+      ]
+    },
+    {
+      "receiver": 10,
+      "from": 10,
+      "chunk": 0,
+      "ready": 12,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 14,
+          "via": [
+            17
+          ],
+          "epoch": 11
+        }
+      ]
+    },
+    {
+      "receiver": 11,
+      "from": 11,
+      "chunk": 0,
+      "ready": 12,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 15,
+          "via": [
+            17
+          ],
+          "epoch": 11
+        }
+      ]
+    },
+    {
+      "receiver": 12,
+      "from": 12,
+      "chunk": 0,
+      "ready": 12,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 9,
+          "via": [
+            17
+          ],
+          "epoch": 11
+        }
+      ]
+    },
+    {
+      "receiver": 14,
+      "from": 14,
+      "chunk": 0,
+      "ready": 12,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 12,
+          "via": [
+            17
+          ],
+          "epoch": 11
+        }
+      ]
+    },
+    {
+      "receiver": 15,
+      "from": 15,
+      "chunk": 0,
+      "ready": 12,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 11,
+          "via": [
+            17
+          ],
+          "epoch": 11
+        }
+      ]
+    },
+    {
+      "receiver": 0,
+      "from": 0,
+      "chunk": 0,
+      "ready": 13,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 2,
+          "via": [
+            16
+          ],
+          "epoch": 12
+        }
+      ]
+    },
+    {
+      "receiver": 1,
+      "from": 1,
+      "chunk": 0,
+      "ready": 13,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 5,
+          "via": [
+            16
+          ],
+          "epoch": 12
+        }
+      ]
+    },
+    {
+      "receiver": 2,
+      "from": 2,
+      "chunk": 0,
+      "ready": 13,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 4,
+          "via": [
+            16
+          ],
+          "epoch": 12
+        }
+      ]
+    },
+    {
+      "receiver": 4,
+      "from": 4,
+      "chunk": 0,
+      "ready": 13,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 0,
+          "via": [
+            16
+          ],
+          "epoch": 12
+        }
+      ]
+    },
+    {
+      "receiver": 5,
+      "from": 5,
+      "chunk": 0,
+      "ready": 13,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 1,
+          "via": [
+            16
+          ],
+          "epoch": 12
+        }
+      ]
+    },
+    {
+      "receiver": 6,
+      "from": 6,
+      "chunk": 0,
+      "ready": 13,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 3,
+          "via": [
+            16
+          ],
+          "epoch": 12
+        }
+      ]
+    },
+    {
+      "receiver": 8,
+      "from": 8,
+      "chunk": 0,
+      "ready": 13,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 10,
+          "via": [
+            17
+          ],
+          "epoch": 12
+        }
+      ]
+    },
+    {
+      "receiver": 9,
+      "from": 9,
+      "chunk": 0,
+      "ready": 13,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 13,
+          "via": [
+            17
+          ],
+          "epoch": 12
+        }
+      ]
+    },
+    {
+      "receiver": 10,
+      "from": 10,
+      "chunk": 0,
+      "ready": 13,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 12,
+          "via": [
+            17
+          ],
+          "epoch": 12
+        }
+      ]
+    },
+    {
+      "receiver": 12,
+      "from": 12,
+      "chunk": 0,
+      "ready": 13,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 8,
+          "via": [
+            17
+          ],
+          "epoch": 12
+        }
+      ]
+    },
+    {
+      "receiver": 13,
+      "from": 13,
+      "chunk": 0,
+      "ready": 13,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 9,
+          "via": [
+            17
+          ],
+          "epoch": 12
+        }
+      ]
+    },
+    {
+      "receiver": 14,
+      "from": 14,
+      "chunk": 0,
+      "ready": 13,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 11,
+          "via": [
+            17
+          ],
+          "epoch": 12
+        }
+      ]
+    },
+    {
+      "receiver": 0,
+      "from": 0,
+      "chunk": 0,
+      "ready": 14,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 3,
+          "via": [
+            16
+          ],
+          "epoch": 13
+        }
+      ]
+    },
+    {
+      "receiver": 1,
+      "from": 1,
+      "chunk": 0,
+      "ready": 14,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 4,
+          "via": [
+            16
+          ],
+          "epoch": 13
+        }
+      ]
+    },
+    {
+      "receiver": 2,
+      "from": 2,
+      "chunk": 0,
+      "ready": 14,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 5,
+          "via": [
+            16
+          ],
+          "epoch": 13
+        }
+      ]
+    },
+    {
+      "receiver": 4,
+      "from": 4,
+      "chunk": 0,
+      "ready": 14,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 7,
+          "via": [
+            16
+          ],
+          "epoch": 13
+        }
+      ]
+    },
+    {
+      "receiver": 5,
+      "from": 5,
+      "chunk": 0,
+      "ready": 14,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 6,
+          "via": [
+            16
+          ],
+          "epoch": 13
+        }
+      ]
+    },
+    {
+      "receiver": 6,
+      "from": 6,
+      "chunk": 0,
+      "ready": 14,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 2,
+          "via": [
+            16
+          ],
+          "epoch": 13
+        }
+      ]
+    },
+    {
+      "receiver": 7,
+      "from": 7,
+      "chunk": 0,
+      "ready": 14,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 0,
+          "via": [
+            16
+          ],
+          "epoch": 13
+        }
+      ]
+    },
+    {
+      "receiver": 8,
+      "from": 8,
+      "chunk": 0,
+      "ready": 14,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 11,
+          "via": [
+            17
+          ],
+          "epoch": 13
+        }
+      ]
+    },
+    {
+      "receiver": 9,
+      "from": 9,
+      "chunk": 0,
+      "ready": 14,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 12,
+          "via": [
+            17
+          ],
+          "epoch": 13
+        }
+      ]
+    },
+    {
+      "receiver": 10,
+      "from": 10,
+      "chunk": 0,
+      "ready": 14,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 13,
+          "via": [
+            17
+          ],
+          "epoch": 13
+        }
+      ]
+    },
+    {
+      "receiver": 12,
+      "from": 12,
+      "chunk": 0,
+      "ready": 14,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 15,
+          "via": [
+            17
+          ],
+          "epoch": 13
+        }
+      ]
+    },
+    {
+      "receiver": 13,
+      "from": 13,
+      "chunk": 0,
+      "ready": 14,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 14,
+          "via": [
+            17
+          ],
+          "epoch": 13
+        }
+      ]
+    },
+    {
+      "receiver": 14,
+      "from": 14,
+      "chunk": 0,
+      "ready": 14,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 10,
+          "via": [
+            17
+          ],
+          "epoch": 13
+        }
+      ]
+    },
+    {
+      "receiver": 15,
+      "from": 15,
+      "chunk": 0,
+      "ready": 14,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 8,
+          "via": [
+            17
+          ],
+          "epoch": 13
+        }
+      ]
+    },
+    {
+      "receiver": 2,
+      "from": 2,
+      "chunk": 0,
+      "ready": 15,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 3,
+          "via": [
+            16
+          ],
+          "epoch": 14
+        }
+      ]
+    },
+    {
+      "receiver": 3,
+      "from": 3,
+      "chunk": 0,
+      "ready": 15,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 5,
+          "via": [
+            16
+          ],
+          "epoch": 14
+        }
+      ]
+    },
+    {
+      "receiver": 4,
+      "from": 4,
+      "chunk": 0,
+      "ready": 15,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 6,
+          "via": [
+            16
+          ],
+          "epoch": 14
+        }
+      ]
+    },
+    {
+      "receiver": 5,
+      "from": 5,
+      "chunk": 0,
+      "ready": 15,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 7,
+          "via": [
+            16
+          ],
+          "epoch": 14
+        }
+      ]
+    },
+    {
+      "receiver": 6,
+      "from": 6,
+      "chunk": 0,
+      "ready": 15,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 1,
+          "via": [
+            16
+          ],
+          "epoch": 14
+        }
+      ]
+    },
+    {
+      "receiver": 10,
+      "from": 10,
+      "chunk": 0,
+      "ready": 15,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 11,
+          "via": [
+            17
+          ],
+          "epoch": 14
+        }
+      ]
+    },
+    {
+      "receiver": 11,
+      "from": 11,
+      "chunk": 0,
+      "ready": 15,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 13,
+          "via": [
+            17
+          ],
+          "epoch": 14
+        }
+      ]
+    },
+    {
+      "receiver": 12,
+      "from": 12,
+      "chunk": 0,
+      "ready": 15,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 14,
+          "via": [
+            17
+          ],
+          "epoch": 14
+        }
+      ]
+    },
+    {
+      "receiver": 13,
+      "from": 13,
+      "chunk": 0,
+      "ready": 15,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 15,
+          "via": [
+            17
+          ],
+          "epoch": 14
+        }
+      ]
+    },
+    {
+      "receiver": 14,
+      "from": 14,
+      "chunk": 0,
+      "ready": 15,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 9,
+          "via": [
+            17
+          ],
+          "epoch": 14
+        }
+      ]
+    },
+    {
+      "receiver": 0,
+      "from": 0,
+      "chunk": 0,
+      "ready": 16,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 1,
+          "via": [
+            16
+          ],
+          "epoch": 15
+        }
+      ]
+    },
+    {
+      "receiver": 4,
+      "from": 4,
+      "chunk": 0,
+      "ready": 16,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 5,
+          "via": [
+            16
+          ],
+          "epoch": 15
+        }
+      ]
+    },
+    {
+      "receiver": 6,
+      "from": 6,
+      "chunk": 0,
+      "ready": 16,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 0,
+          "via": [
+            16
+          ],
+          "epoch": 15
+        }
+      ]
+    },
+    {
+      "receiver": 8,
+      "from": 8,
+      "chunk": 0,
+      "ready": 16,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 9,
+          "via": [
+            17
+          ],
+          "epoch": 15
+        }
+      ]
+    },
+    {
+      "receiver": 12,
+      "from": 12,
+      "chunk": 0,
+      "ready": 16,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 13,
+          "via": [
+            17
+          ],
+          "epoch": 15
+        }
+      ]
+    },
+    {
+      "receiver": 14,
+      "from": 14,
+      "chunk": 0,
+      "ready": 16,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 8,
+          "via": [
+            17
+          ],
+          "epoch": 15
+        }
+      ]
+    },
+    {
+      "receiver": 6,
+      "from": 6,
+      "chunk": 0,
+      "ready": 17,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 7,
+          "via": [
+            16
+          ],
+          "epoch": 16
+        }
+      ]
+    },
+    {
+      "receiver": 14,
+      "from": 14,
+      "chunk": 0,
+      "ready": 17,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 15,
+          "via": [
+            17
+          ],
+          "epoch": 16
+        }
+      ]
+    },
+    {
+      "receiver": 5,
+      "from": 5,
+      "chunk": 0,
+      "ready": 33,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 4,
+          "via": [
+            16
+          ],
+          "epoch": 32
+        }
+      ]
+    },
+    {
+      "receiver": 13,
+      "from": 13,
+      "chunk": 0,
+      "ready": 33,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 12,
+          "via": [
+            17
+          ],
+          "epoch": 32
+        }
+      ]
+    },
+    {
+      "receiver": 3,
+      "from": 3,
+      "chunk": 0,
+      "ready": 34,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 0,
+          "via": [
+            16
+          ],
+          "epoch": 33
+        }
+      ]
+    },
+    {
+      "receiver": 11,
+      "from": 11,
+      "chunk": 0,
+      "ready": 34,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 8,
+          "via": [
+            17
+          ],
+          "epoch": 33
+        }
+      ]
+    },
+    {
+      "receiver": 1,
+      "from": 1,
+      "chunk": 0,
+      "ready": 35,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 2,
+          "via": [
+            16
+          ],
+          "epoch": 34
+        }
+      ]
+    },
+    {
+      "receiver": 7,
+      "from": 7,
+      "chunk": 0,
+      "ready": 35,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 6,
+          "via": [
+            16
+          ],
+          "epoch": 34
+        }
+      ]
+    },
+    {
+      "receiver": 9,
+      "from": 9,
+      "chunk": 0,
+      "ready": 35,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 10,
+          "via": [
+            17
+          ],
+          "epoch": 34
+        }
+      ]
+    },
+    {
+      "receiver": 15,
+      "from": 15,
+      "chunk": 0,
+      "ready": 35,
+      "span": 1,
+      "rate": null,
+      "volume": 1.0,
+      "legs": [
+        {
+          "from": 14,
+          "via": [
+            17
+          ],
+          "epoch": 34
+        }
+      ]
+    }
+  ],
+  "Left_Shift": "left shift: 212 of 240 sends start earlier (2396 epochs in total); makespan 36 -> 35, summed landing 4910 -> 2514",
+  "Solver_Time": 0.5649480819702148
+}

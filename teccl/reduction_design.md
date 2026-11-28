@@ -797,6 +797,46 @@ This covers single-leg records, i.e. every record when `reducing = ∅`.
 - **XML.** The `coll` attribute handles `reduce_scatter` already (:1387-1392). `reduce` has to be
   added.
 
+### 8.2.1 Implemented (2026-11-28, uncommitted)
+
+- `teccl_ncclize.parse_reduces` reads `"11-Reduces"` into parse_sends' tuple: each leg is a taccl
+  send of the shard's ADDRESS (ReduceScatter: owner rank * factor + label; Reduce: label) from the
+  contributor to the receiver; pacing windows (leg epoch, epoch + span); the data-held report uses
+  when the contributor's partial is complete. A multi-leg record (an in-switch merge) raises
+  NotImplementedError (8.3). Port-split links raise for reductions (the split reads "7-Flows").
+- `_build_collective` maps `reduce_scatter` / `reduce` to taccl's combining collectives, whose
+  union-based check_implements proves coverage. Partial participation raises.
+- `taccl_ncclize.ncclize`: a combining collective receives with `rrc`. **Same-step fan-in**: the
+  first partial of a shard in a step is received with `rrc` into the accumulator; every further
+  one is a plain `r` into a fresh scratch slot, followed in the same threadblock by a local `re`
+  (accumulator += slot) that waits for the previous reduction of that step. The receives all run
+  concurrently; only the local reductions are ordered. (A first version CHAINED the rrc ops
+  instead, because the simulator did not execute `re`; with the simulator's 2-op connection FIFO
+  credits (b7d2057) a chain holds the second sender, so `re` was added to the simulator.) The
+  pacing-gate index skips `re` (it is no reception); a send into scratch names the scratch slot,
+  so the FIFO check still pairs it with its receive.
+- Simulator (`~/Desktop/ns-3-alibabacloud`, master df6b107, uncommitted): `NonTransferHandler`
+  executes `MSCCL_REDUCE` (dst += every fused source, MSCCL's semantics), and the tester and
+  mini harness gain `--coll=reduce_scatter|reduce` (`--root`) with an exact-sum check
+  (`CollectiveTester::{Setup,Verify}{ReduceScatter,Reduce}`). Built locally (release,
+  `--enable-modules=distributed-ml`, macOS needs `-undefined dynamic_lookup` for shared libs and
+  Python <= 3.11 for `./ns3`). mini_1gpu_1nic ReduceScatter (8 rrc + 4 scratch r/re) and Reduce(0)
+  verify on real data; a broken XML (one rrc turned into r) reports incorrect.
+- A non-owner accumulates in its INPUT buffer (taccl's reduction layout maps every shard address
+  to the input; the owner's shard is copied to the output first). In-place; a runtime that needs
+  the input preserved would accumulate in scratch instead.
+- XML `coll="reduce"` added (`reduce_scatter` existed). `redop` stays "nop": the simulator always
+  sums.
+- `verify_ncclize`: `check_reduction` evaluates the XML symbolically (tokens per input slot,
+  snapshot sends, `r` overwrites, `rrc` adds, threadblock order + depid + FIFO matching) and
+  requires every owner's output to hold each GPU's contribution exactly once, and reports a
+  deadlock; `check_write_races` requires any two writes of one buffer slot on a GPU to be ordered
+  by threadblock order or depid chains.
+- Verified: mini_1gpu_1nic flat ReduceScatter (8 rrc, 4 scratch receives + re) and Reduce(0); hierarchical
+  ReduceScatter solves on mini_2gpu_2nic (MILP and LP levels) and hetero (MILP and LP) all pass
+  every check. Test: `teccl/ncclize/reduction_ncclize_test.py` (also mutates the XML to show
+  each check fires). Existing XML is byte-identical apart from flow ids, which now start at 1.
+
 ### 8.3 In-switch reduction lowering (multi-leg records)
 
 Designed now; implemented when a runtime or simulator exists.

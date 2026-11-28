@@ -1,0 +1,58 @@
+// ForestColl's 2-box NVIDIA DGX A100 testbed: 2 boxes x 8 GPUs = 16 GPUs on two IB switches. This
+// is the A100 hardware that ForestColl's schedules ran on (NSDI '26 §6.2.2, Figure 11: AllGather,
+// ReduceScatter and AllReduce on MSCCL, 1 MB to 1 GB).
+//
+// SOURCE:
+//   paper:  §6.2.2 "Each box has 8x NVIDIA A100 GPUs, interconnected by an NVSwitch with 300GB/s
+//           intra-box bandwidth per GPU. Additionally, every two GPUs are connected to two IB
+//           NICs via a PCIe switch. Each NIC offers 25GB/s inter-box bandwidth."
+//   code:   baselines/forestcoll/topologies.py a100_topology(2), NVLINK_BW = 300, A100_IB_BW = 25
+//           (GB/s, each way: every edge is added in both directions with the same capacity). The
+//           paper gives no wiring between boxes; this is the graph ForestColl generated on.
+//
+// BOX, per ForestColl: one NVSwitch node, one 300 GB/s link per GPU. GPU b has its own NIC
+// (mlx5 b) over a 25 GB/s link. The paper's PCIe switch (two GPUs and two NICs behind each) is
+// not in the code, so it is not here.
+//
+// BETWEEN BOXES, per ForestColl ("separate IBs for odd/even channel mlx5"): two IB switches.
+// Every even-numbered NIC of each box goes to ib0 and every odd-numbered NIC to ib1, each at
+// 25 GB/s. Its MSCCL lowering keeps them apart: a path through ib0 takes an even channel and one
+// through ib1 an odd one (the README's "odd/even channels for IB nics").
+//
+// DEPARTURES FROM THE SOURCE:
+//   - NIC folded into the GPU's uplink: GPU -> mlx5 (25 GB/s) -> IB (25 GB/s) is written as
+//     GPU -> IB at 25 GB/s. The NIC serves one GPU and both links run at the same rate, so the
+//     capacity is unchanged.
+//   - The PCIe switch is not modeled, as in ForestColl.
+//   - Latency: ForestColl models none (bandwidth only), so every link takes this repo's 700 ns.
+//
+// SIZE: fixed by the testbed (2 boxes).
+
+module server() {
+    node nvsw type=nvswitch;
+    for g in (0, 7) {
+        node gpu{g} type=gpu;
+        link gpu{g} nvsw bandwidth=300[GBps] latency=700[ns];
+    }
+}
+
+module main() {
+    rdma L2AckInterval=0 L2ChunkSize=4000 Mtu=4096 CcMode=12;
+
+    node ib0 type=switch;
+    node ib1 type=switch;
+
+    for s in (0, 1) {
+        use server() as srv{s} cell;
+        // Even GPUs -> ib0, odd GPUs -> ib1. A name's {...} suffix takes no arithmetic, so 2i
+        // and 2i+1 are bound by one-iteration loops, whose bounds are expressions.
+        for i in (0, 3) {
+            for g in ({i}*2, {i}*2) {
+                link srv{s}.gpu{g} ib0 bandwidth=25[GBps] latency=700[ns];
+            }
+            for g in ({i}*2+1, {i}*2+1) {
+                link srv{s}.gpu{g} ib1 bandwidth=25[GBps] latency=700[ns];
+            }
+        }
+    }
+}

@@ -1,0 +1,70 @@
+// SyCCL's 16-GPU A100 testbed: 2 hosts x 8 GPUs on one ToR switch, no spine. This is the real
+// hardware of SyCCL's Figure 14(a), (c), (d) (SIGCOMM '25 §7.2: AllGather, ReduceScatter and
+// Alltoall on 16 A100 GPUs, run on MSCCL) and Figure 21(a). It is two servers of the 32-GPU
+// testbed (syccl_a100_32gpu.topo, Figure 13(a)): "every two servers are connected to one ToR".
+//
+// SOURCE, as the solver reads it:
+//   SyCCL ships no config for it. Its harness builds it: baselines/syccl-grb/scripts/runexp.py
+//   "a100-2" -> run_a1002(nhosts=2, ngpus=8, nnics=4, nleaf=1) -> config_gen.py a100conf with
+//   clos_topo(1, 0): host, nic and one "pod" leaf layer. Built by
+//   baselines/syccl/src/PerfModel/PerfModel.cpp constructTopology().
+//
+// UNITS: SyCCL's bw_mbpus is MiB per microsecond, x bw_mbpus = x * 1048576 decimal MB/s (see
+// syccl_a100_32gpu.topo). Rates in MBps rounded to 1 MB/s.
+//   nvlink        0.3    -> 314573 MBps (314.57 GB/s)
+//   link_nic      0.0225 ->  23593 MBps  (23.59 GB/s)   latency 0
+//   netlink_leaf  0.0225 ->  23593 MBps  (23.59 GB/s)
+// LATENCIES: the harness switches link specs with the message size (a100_link_specs above a
+// 1 MiB per-GPU chunk, a100_link_specs_small at or below it). This file takes the large-message
+// values: NVLink 13.5 us, NIC-to-leaf 25.5 us. Small messages use 4.5 us and 3 us.
+//
+// HOST, per SyCCL ("nvswitch" host_links): one NVSwitch node, one 314.57 GB/s link per GPU.
+//
+// NICS, per SyCCL (connecte_gpu_to_nics): 4 per host, NIC k serves GPUs 2k and 2k+1, each over
+// its own 23.59 GB/s link, and the NIC's one 23.59 GB/s port is shared by the two. SyCCL models
+// the NIC as a hyperedge (nic_hyperedge: true) through which nothing is buffered, and it never
+// routes GPU -> NIC -> GPU. Here it is a self-routing (pcie) node outside the host cell, so each
+// GPU still owns its external link and the host stays foldable for a hierarchical solve.
+//
+// BETWEEN HOSTS, per SyCCL ("pod" leaf layer, connect_nic_to_switches): all 8 NICs of both hosts
+// go to the one leaf at 23.59 GB/s. No spine.
+//
+// DEPARTURES FROM THE SOURCE:
+//   - SyCCL's per-GPU local memcpy self-link (10 MiB/us) is not a topology link; not written.
+//   - SyCCL's ban on GPU -> NIC -> GPU can't be written: the pcie node allows that route.
+//   - The GPU-to-NIC latency of 0 is written as 0 ns.
+//
+// SIZE: fixed by the testbed.
+
+module server() {
+    node nvsw type=nvswitch;
+    for g in (0, 7) {
+        node gpu{g} type=gpu;
+        link gpu{g} nvsw bandwidth=314573[MBps] latency=13500[ns];
+    }
+}
+
+// A host's 4 NICs, kept out of the host's cell (see above).
+module host_nics() {
+    for k in (0, 3) {
+        node nic{k} type=pcie;
+    }
+}
+
+module main() {
+    rdma L2AckInterval=0 L2ChunkSize=4000 Mtu=4096 CcMode=12;
+
+    node leaf0 type=switch;
+
+    for s in (0, 1) {
+        use server() as srv{s} cell;
+        use host_nics() as nics{s};
+        // NIC k <- GPUs 2k and 2k+1, bound by one-iteration loops (no arithmetic in a name).
+        for k in (0, 3) {
+            for g in ({k}*2, {k}*2+1) {
+                link srv{s}.gpu{g} nics{s}.nic{k} bandwidth=23593[MBps] latency=0[ns];
+            }
+            link nics{s}.nic{k} leaf0 bandwidth=23593[MBps] latency=25500[ns];
+        }
+    }
+}

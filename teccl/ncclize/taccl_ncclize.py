@@ -599,6 +599,8 @@ def _realize_pacing_gates(gpus, pacing_gates):
     for gpu in gpus.values():
         for tb in gpu.threadblocks:
             for op in tb.steps:
+                if op.op_type == 're':
+                    continue      # a local reduction neither sends nor receives
                 index = send_ops if op.is_send else recv_ops
                 index[(op.step, op.gpu, op.peer, op.path_key)].append(op)
     # (notifier gpu, waiter gpu) -> {producer recv op: [consumer send ops]}, filled by the
@@ -940,9 +942,24 @@ def ncclize(algorithm, remap_scratch = None, channel_policy=ChannelPolicy.MatchT
     writers = defaultdict(list)
     # Track all the reads since the last write to each buffer index
     readers = defaultdict(list)
+    # A COMBINING collective (a reduction: several chunks share one address) receives with
+    # receive-reduce-copy: the arriving partial is added into the buffer holding the receiver's
+    # own partial. The schedules TE-CCL emits (teccl/reduction.py) are reductions at GPUs, so a
+    # node often receives several partials of one shard in the same step, one per peer, hence in
+    # different threadblocks: two rrc ops on one buffer index with no order between them would
+    # race on a read-modify-write, and ordering the rrc ops themselves would hold the second
+    # SENDER until the first reduction finished, once its connection FIFO fills. So only the
+    # first partial of a step is received with rrc; every further one is a plain recv into a
+    # fresh scratch slot, followed (in the same threadblock) by a local `re` that adds the slot
+    # into the accumulator. The receives all run concurrently; only the local reductions are
+    # ordered, each `re` after the previous reduction of that step (teccl/reduction_design.md,
+    # section 8.2).
+    reducing = getattr(algorithm.collective, 'is_combining', False)
     for step_idx, step in enumerate(algorithm.steps):
         new_writers = defaultdict(list)
         new_readers = defaultdict(list)
+        # (gpu, buf, off) -> the reductions (rrc / re) of THIS step writing it, for the fan-in above
+        step_reductions = defaultdict(list)
 
         # Group sent addresses by edge
         grouped_sends = defaultdict(set)
@@ -1048,12 +1065,40 @@ def ncclize(algorithm, remap_scratch = None, channel_policy=ChannelPolicy.MatchT
 
             send_op = _Op(src, dst, step_idx, True, 's', src_buf, src_off, dst_buf, dst_off, cnt, send_depends)
             recv_ops = []
+            local_ops = []
             writes = []
             for receiver, (r_buf, r_off) in targets:
                 write_keys = [(receiver, r_buf, r_off+i) for i in range(cnt)]
                 # A receive must wait for both the previous recv and any previous sends to finish
                 recv_depends = list(dict.fromkeys(d for deps in (readers, writers) for k in write_keys for d in deps[k]))
-                if redop is None:
+                if redop is None and reducing:
+                    prior = list(dict.fromkeys(d for k in write_keys for d in step_reductions[k]))
+                    if not prior:
+                        # The executor's rrc is dst = src + arrival with src a LOCAL buffer, so it
+                        # names its own accumulator: dst += arrival. (A plain recv's src fields are
+                        # the sender's and mean nothing; here they would overwrite the running sum.)
+                        recv_op = _Op(receiver, src, step_idx, False, 'rrc', r_buf, r_off, r_buf, r_off, cnt, recv_depends)
+                        writer = recv_op
+                    else:
+                        if instances > 1:
+                            raise NotImplementedError('fan-in reductions with instances > 1')
+                        gpu = gpus[receiver]
+                        s_off = gpu.scratch_size()
+                        for i in range(cnt):
+                            gpu.scratch[('fanin', step_idx, src, r_buf, r_off + i)] = s_off + i
+                        # The slot is fresh, so the recv waits for nothing; the send names where
+                        # its bytes land, as every send does.
+                        recv_op = _Op(receiver, src, step_idx, False, 'r', src_buf, src_off, 's', s_off, cnt, [])
+                        send_op.dst_buffer, send_op.dst_offset = 's', s_off
+                        writer = _Op(receiver, src, step_idx, False, 're', 's', s_off, r_buf, r_off, cnt,
+                                     list(dict.fromkeys([recv_op] + recv_depends + prior)))
+                        local_ops.append(writer)
+                    for k in write_keys:
+                        step_reductions[k].append(writer)
+                    recv_ops.append(recv_op)
+                    writes.append((write_keys, writer))
+                    continue
+                elif redop is None:
                     recv_op = _Op(receiver, src, step_idx, False, 'r', src_buf, src_off, r_buf, r_off, cnt, recv_depends)
                 else:
                     assert redop == 'rrc'
@@ -1074,6 +1119,10 @@ def ncclize(algorithm, remap_scratch = None, channel_policy=ChannelPolicy.MatchT
             for op in (send_op, *recv_ops):
                 op.path_key = path_key
                 op.piece_rate = rate
+            # A local reduction rides its receive's threadblock (same peer, same route, hence the
+            # same channel), unpaced: it moves no bytes on a link.
+            for op in local_ops:
+                op.path_key = path_key
 
             # send_op.step and recv_op.step are DELIBERATELY EQUAL (both step_idx). Threadblocks
             # are one per (gpu, direction, peer, channel) and their ops are sorted by .step, so
@@ -1128,7 +1177,8 @@ def ncclize(algorithm, remap_scratch = None, channel_policy=ChannelPolicy.MatchT
                 f"flow id is emitted for the whole route or not at all")
 
             if paced:
-                flow_id = route_flow_ids.setdefault(route, len(route_flow_ids))
+                # Ids start at 1, in first-use order of the routes.
+                flow_id = route_flow_ids.setdefault(route, len(route_flow_ids) + 1)
                 for op in (send_op, *recv_ops):
                     op.mscclflowid = flow_id
 
@@ -1143,8 +1193,8 @@ def ncclize(algorithm, remap_scratch = None, channel_policy=ChannelPolicy.MatchT
                     })
 
             # Record the send and its receive(s) as a set of operations that must happen on the
-            # same channel.
-            op_sets.append([send_op, *recv_ops])
+            # same channel; a local reduction follows its receive there.
+            op_sets.append([send_op, *recv_ops, *local_ops])
 
             # Mark writers and readers to be added for the next step
             for write_keys, recv_op in writes:
@@ -1389,6 +1439,9 @@ def ncclize(algorithm, remap_scratch = None, channel_policy=ChannelPolicy.MatchT
             algo_elem.set('inplace', "1")
         elif "ReduceScatter" in algorithm.name:
             algo_elem.set('coll', "reduce_scatter")
+            algo_elem.set('inplace', "1")
+        elif algorithm.name.startswith("Reduce("):
+            algo_elem.set('coll', "reduce")
             algo_elem.set('inplace', "1")
         algo_elem.set('outofplace', "0" if algo_elem.get('inplace') == "1" else "1")
         algo_elem.set('redop', "nop")
