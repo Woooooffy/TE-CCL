@@ -388,7 +388,8 @@ class InstanceParams:
     reduction_dual: bool = False
     # MILP only, under reduction_dual: flip the latency half of the last objective tier, so among
     # makespan-optimal duals the solver prefers reductions that release contributions EARLY
-    # (section 6.3). Off by default: the left shift already removes the idle head.
+    # (section 6.3). Off by default: the left shift already removes the idle head. The MILP's
+    # last tier no longer has a latency half (it is switch_chain alone), so setting this raises.
     reduction_release_tier: bool = False
     # theta in (0, 1]: the fraction of an epoch by which streams merging at a reducing switch may
     # be skewed; scales the state a merge holds (section 5.2). 1.0 is the worst case.

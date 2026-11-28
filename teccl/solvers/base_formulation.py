@@ -371,8 +371,8 @@ class BaseFormulation(ABC):
         A COST tier is one whose objective has no negative coefficient on a variable with a
         finite lower bound: every term only charges activity, so its floor -- the value with every
         variable at its lower bound -- is a true lower bound, and any schedule that reaches it is
-        optimal. The LP's host_relay and switch_chain are cost tiers (floor 0: no relay, no switch
-        hop); makespan, latency and the MILP's latency_chain are not -- they reward progress, and
+        optimal. The LP's host_relay and switch_chain and the MILP's switch_chain are cost tiers (floor
+        0: no relay, no switch hop); makespan and latency are not -- they reward progress, and
         their floor (everything met at epoch 0) is never feasible.
 
         A cost tier often reaches its floor: on rail_optimized_256gpu_dual_plane b4 host_relay
@@ -386,7 +386,7 @@ class BaseFormulation(ABC):
                                      nothing can be below it, and the next tier is then held to
                                      the same value a fully solved pass would hand it.
         If the search misses the floor the pass falls back to the root LP as before, and the budget
-        is the only cost. A tier that is not a cost tier (the MILP's latency_chain) simply starts
+        is the only cost. A tier that is not a cost tier (the LP's latency) simply starts
         its root from the searched schedule. The first tier is left alone: it has no previous
         solution to start from.
         The budget is COST_TIER_NOREL_SHARE_OF_LIMIT of the tier's time limit (`limits`, hours per
@@ -403,8 +403,8 @@ class BaseFormulation(ABC):
             budget = (size_budget if hours is None
                       else self.COST_TIER_NOREL_SHARE_OF_LIMIT * hours * 60 * 60)
             env = self.model.getMultiobjEnv(index)
-            # Every tier after the first gets the pre-root search, not only cost tiers: the MILP's
-            # latency_chain tier would otherwise start from the previous tier's arbitrary
+            # Every tier after the first gets the pre-root search, not only cost tiers: a tier that
+            # is not a cost tier would otherwise start from the previous tier's arbitrary
             # schedule. Only a cost tier has a floor to stop at.
             env.setParam("NoRelHeurTime", budget)
             if floor is None:

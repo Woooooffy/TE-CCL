@@ -1106,76 +1106,63 @@ class MILPFormulation(BaseFormulation):
 
     def hierarchical_objective_tiers(self) -> List[Tuple[str, gp.LinExpr, float]]:
         """
-        The tiers of ObjectiveType.LEXICOGRAPHIC (highest priority first), the MILP
-        counterpart of LPFormulation.hierarchical_objective_tiers -- same quantities, summed
-        over the extra chunk index this formulation carries:
+        The tiers of ObjectiveType.LEXICOGRAPHIC (highest priority first):
 
-          tier 0, makespan:      the epoch by which every demand is met (makespan_tier).
-          tier 1, latency+chain: latency + switch_chain at equal weight, where
-                                   latency      = -sum over (s, d, c, k) of total_demand_sat:
-                                                  every chunk pays one unit for every epoch it
-                                                  has not landed yet;
-                                   switch_chain = flow entering a switch, one unit per hop, so
-                                                  the length of the switch chain a unit
-                                                  traverses: 0 for a direct link, 1 for
-                                                  gpu->switch->gpu, 3 for leaf->spine->leaf.
+          tier 0, makespan:     the epoch by which every demand is met (makespan_tier).
+          tier 1, switch_chain: flow on switch -> switch links (leaf <-> spine and the like), one
+                                unit per such hop of every chunk.
+
+        Only switch -> switch hops are charged. A GPU's first hop onto its NIC or leaf, and its
+        hop off the last switch, are paid by every route that leaves the host, so charging them
+        (as the tier did before, on every link INTO a switch) adds nothing the routing can
+        change; between a direct GPU link and a one-switch path it was a tie-break, which the
+        makespan tier already settles whenever the faster link lands sooner, and inside an
+        NVSwitch host there is no direct path to prefer. There is no latency half either: the
+        schedule is re-timed afterwards (teccl/retime.py), which is what decides landing times.
+
+        Measured 2026-11-28 on SyCCL's 32-GPU A100 ReduceScatter (hierarchical MILP, holder): the
+        previous tier (latency + every hop into a switch) ran to its 2 h cap at a 30.6% gap; this
+        one gives the same schedule (85 fine epochs, 256 coarse switch -> switch hops, summed
+        landing 19207 against 19238) with its final incumbent found the moment the tier starts,
+        the gap at 22% within a minute and unchanged after. Makespan alone gives 312 hops and one
+        fine epoch more (experiment branches makespan-only-tier, switch-switch-tier,
+        switch-hops-only-tier).
 
         There is no host relay tier (the LP has one). A forward by a GPU that wants the chunk
-        replaces a send from its source one for one, so it costs no traffic, and exploiting it is
-        much of what a solve is for: charging it only pushes sends back onto the source, at the
-        cost of latency (measured 2026-11-28, Schedules/reduction_host_relay). What the tier was
+        replaces a send from its source one for one, so it costs no traffic; what that tier was
         guarding -- a cell forwarding in its arrival epoch with no time for the hop to another GPU
-        of the cell -- is a constraint here, forward_dwell_constraints; a GPU of a flat solve owns
-        both of its links, so it forwards from its buffer the epoch after a chunk lands.
+        of the cell -- is a constraint here, forward_dwell_constraints.
 
-        Latency and switch chain share one tier. As separate tiers (latency above chain, as the
-        LP still has them), latency pinned at its exact optimum
-        decides the routing alone: on rail_optimized_256gpu_dual_plane b4 that is every cell's
-        ingress saturated in every epoch, which costs switch_chain 119+ against the 64 of a leaf
-        broadcast, for 2.45% of summed completion epochs. One tier lets a switch hop be traded
-        against landing time. The weight is 1 because both terms count the same kind of event --
-        one chunk at one place for one epoch: a delivery that waits an epoch, or a copy that
-        enters a switch -- so a hop is worth taking exactly when it lands a chunk an epoch
-        earlier. On b4 the latency-saturating side still wins at weight 1 (break-even about 3.7
-        per hop: constructed chain design (-9152, 124) = -9028 against leaf broadcast
-        (-8928, 64) = -8864), and the merged tier reached the same flat finish as the four
-        separate tiers (611 flat epochs) in ~1050 s instead of 4588 s.
-
-        The latency_chain tier has negative coefficients, so it is not a cost tier (no floor stop),
-        but like every tier after the first it gets the pre-root NoRel search, and as the last tier
-        it stops at
+        switch_chain has no negative coefficient, so it is a COST tier: it stops at its floor and
+        gets the pre-root NoRel search, and as the last tier it stops at
         BaseFormulation.LAST_TIER_MIP_GAP (see _set_cost_tier_stops and _set_last_tier_gap).
 
         Only variables that were actually created are read; the sparse flow container returns
         0.0 for the (s, i, j, c, k) combinations initialize_variables skipped, which add into
-        a LinExpr as a constant exactly as the single-objective code above does.
+        a LinExpr as a constant.
         """
         instance = self.user_input.instance
+        if instance.reduction_dual and instance.reduction_release_tier:
+            raise ValueError(
+                "reduction_release_tier flips the latency half of the MILP's last tier, which no "
+                "longer has one (the last tier is switch_chain alone); unset it")
 
         demanded = [(s, d, c) for s, d, c in product(self.sources, self.nodes, self.chunks)
                     if self.demand[s][d][c]]
         makespan = self.makespan_tier(
             lambda k: (self.total_demand_sat[s][d][c][k] for s, d, c in demanded))
 
-        latency_chain = gp.LinExpr(0.0)
-        for s, d, c, k in product(self.sources, self.nodes, self.chunks, self.epochs):
-            if self.demand[s][d][c]:
-                latency_chain.add(self.total_demand_sat[s][d][c][k], -1.0)
-        for (i, j) in self.switch_ingress_links():
+        switch_chain = gp.LinExpr(0.0)
+        switches = sorted(self.topology.switch_indices)
+        for i, j in product(switches, switches):
+            if self.topology.capacity[i][j] <= 0:
+                continue
             for s, c, k in product(self.sources, self.chunks, self.epochs):
-                latency_chain.add(self.flow[s][i][j][c][k], 1.0)
+                switch_chain.add(self.flow[s][i][j][c][k], 1.0)
 
-        # The dual of a reduction (teccl/reduction_design.md, 6.3): the latency half of the last
-        # tier picks, mirrored, the reduction that releases contributions as LATE as possible;
-        # reduction_release_tier flips it to as EARLY as possible.
-        release = instance.reduction_dual and instance.reduction_release_tier
-        if release:
-            for s, d, c, k in product(self.sources, self.nodes, self.chunks, self.epochs):
-                if self.demand[s][d][c]:
-                    latency_chain.add(self.total_demand_sat[s][d][c][k], 2.0)
         return [
             ("makespan", makespan, instance.objective_makespan_rel_tol),
-            ("release_chain" if release else "latency_chain", latency_chain, 0.0),
+            ("switch_chain", switch_chain, 0.0),
         ]
 
     def encode_problem(self, use_one_less_epoch: bool = False) -> int:
