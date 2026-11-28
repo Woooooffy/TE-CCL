@@ -363,22 +363,31 @@ def _commit_send(send: Send, gpu: int, identity: Identity, mapping, fine_topolog
                        fine_topology, epoch_duration, egress_ledger, tol)
 
 
+# The kinds of landing, in the order lower_integral places them (see _place_column).
+TIGHT, SLACK, ORDINARY = 0, 1, 2
+
+
 def _place_column(d: Identity, holder: int, sends: Sequence[Send], gateways: Dict[Send, int],
                   targets, mapping: HierarchyMapping, fine_topology: Topology,
                   epoch_duration: float, ingress_ledger, egress_ledger, tol: float,
                   result: IdentityResolution, decided: Optional[Dict[tuple, int]] = None,
-                  emit: bool = True) -> None:
+                  phase: int = ORDINARY) -> None:
     """Lay one identity's column onto real GPUs, send by send in causal order, appending the fine
     sends and the intra-cell demands they create to `result`.
 
-    Called twice per column, every column's first call before any second one (`lower_integral`).
-    With `emit` False it places only what the column RELAYS -- each transit landing and each
-    forward's gateway -- and records them in `decided`, keyed (d, send, branch) and (d, send). With
-    `emit` True it reads those back, places the ordinary landings, and appends the output. A transit
-    landing needs ingress room on a GPU that also has egress room for the forward; an ordinary one
-    needs ingress room anywhere. Placed in one pass column by column, ordinary landings took the
-    GPUs later transits needed whenever most columns relay, as they do without the host_relay tier.
-    The defaults (one call, an empty `decided`, `emit` True) place a lone column in one pass.
+    Called once per `phase` per column, every column's phase before any column's next one
+    (`lower_integral`). A landing's kind orders it, tightest first:
+
+      TIGHT     the cell forwards `d` in the epoch it lands: it must land on a GPU with uplink
+                room then (co-located), as there is no time for a relay inside the cell;
+      SLACK     the cell forwards `d` later: co-location is preferred, a relay is allowed;
+      ORDINARY  the cell only keeps `d`: any GPU with downlink room.
+
+    Phase p places the landings of kind p, and each forward once its cell's landing is placed,
+    recording both in `decided`, keyed (d, send, branch) and (d, send); the ORDINARY phase also
+    appends the output. Placed column by column instead, a looser landing took the one GPU a later,
+    tighter one needed whenever most columns relay, as they do without the host_relay tier. One call
+    with the defaults (an empty `decided`, the ORDINARY phase) places a lone column in one pass.
 
     `at[cell]` is the GPU holding `d` in that cell and `ready[cell]` the epoch it holds it from. For
     each coarse send out of a cell:
@@ -395,6 +404,7 @@ def _place_column(d: Identity, holder: int, sends: Sequence[Send], gateways: Dic
     Each send is placed exactly once, so a switch copy is one fine send with one branch per cell.
     """
     decided = {} if decided is None else decided
+    emit = phase == ORDINARY
     first_cell = sends[0].sender if sends else None
     at: Dict[int, int] = {first_cell: holder}
     ready: Dict[int, Optional[int]] = {first_cell: None}
@@ -413,15 +423,22 @@ def _place_column(d: Identity, holder: int, sends: Sequence[Send], gateways: Dic
                                        allow_split=False)
         return landed
 
+    def kind(V, ready_epoch):
+        if not out_of[V]:
+            return ORDINARY
+        return TIGHT if min(T.epoch for T in out_of[V]) < ready_epoch + 1 else SLACK
+
     for S in sends:
         U = S.sender
         if U not in at:
-            raise AssertionError(f"identity {d}: cell {U} sends in epoch {S.epoch} before any send "
-                                 f"delivers to it")
-        if U == first_cell:
+            if emit:
+                raise AssertionError(f"identity {d}: cell {U} sends in epoch {S.epoch} before any "
+                                     f"send delivers to it")
+            g = None                        # U's landing belongs to a later phase
+        elif U == first_cell:
             g = gateways[S]                 # chosen, and already charged, by the assignment
         elif (d, S) in decided:
-            g = decided[(d, S)]             # placed by the first pass
+            g = decided[(d, S)]             # placed by an earlier phase
         else:
             if S.epoch < ready[U]:
                 raise AssertionError(f"identity {d}: cell {U} forwards in epoch {S.epoch} but holds "
@@ -447,7 +464,7 @@ def _place_column(d: Identity, holder: int, sends: Sequence[Send], gateways: Dic
                     f"-- was the level solved without CoarseTopology.forward_bridges?")
             _commit_send(S, g, d, mapping, fine_topology, epoch_duration, egress_ledger, tol)
             decided[(d, S)] = g
-        if emit and g != at[U]:
+        if emit and g != at[U]:   # emit implies every landing, so `at[U]`, is placed
             result.intra_demands.append(IntraCellDemand(
                 cell=U, kind="egress_stage", identity=d, src_gpu=at[U], dst_gpus=(g,), volume=1.0,
                 deadline_epoch=S.epoch, release_band=ready[U],
@@ -459,7 +476,10 @@ def _place_column(d: Identity, holder: int, sends: Sequence[Send], gateways: Dic
             candidates = list(_leg_ingress_candidates(leg, mapping))
             wanted = set(targets.get((d, V), ()))
             landed = decided.get((d, S, i))
-            if landed is None and out_of[V]:
+            k = kind(V, br.ready)
+            if landed is None and k > phase:
+                continue                    # a later phase places it
+            if landed is None and k != ORDINARY:
                 # V forwards d next: land where it can also send, on every one of V's sends, with
                 # uplink room for each -- chosen jointly, or the only way out is a relay the dwell
                 # may not allow.
@@ -476,9 +496,7 @@ def _place_column(d: Identity, holder: int, sends: Sequence[Send], gateways: Dic
                     landed = land(leg, candidates, wanted, "ingress")
                 decided[(d, S, i)] = landed
             elif landed is None:
-                if not emit:
-                    continue                # an ordinary landing: the second pass places it
-                landed = land(leg, candidates, wanted, "ingress")
+                landed = decided[(d, S, i)] = land(leg, candidates, wanted, "ingress")
             at[V], ready[V] = landed, br.ready
             if not emit:
                 continue
@@ -527,12 +545,12 @@ def lower_integral(columns: Columns, demand: PreservingDemand, mapping: Hierarch
                 for S, gw in gws.items():
                     _commit_send(S, gw, d, mapping, fine_topology, epoch_duration, egress_ledger,
                                  tol)
-    # Every column's relays first, then every column's ordinary landings (see _place_column).
+    # Every column's tight transit landings first, then slack ones, then ordinary (_place_column).
     decided: Dict[tuple, int] = {}
-    for emit in (False, True):
+    for phase in (TIGHT, SLACK, ORDINARY):
         for d, (g, c, gws) in chosen.items():
             holder = g.holders[d] if holder_of is not None else d[0]
             _place_column(d, holder, columns[(g.cell, c)], gws, targets, mapping, fine_topology,
-                          epoch_duration, ingress_ledger, egress_ledger, tol, result, decided, emit)
+                          epoch_duration, ingress_ledger, egress_ledger, tol, result, decided, phase)
     return finish_resolution(result, mapping, fine_demand, fine_topology, epoch_duration,
                              relabel=relabel)

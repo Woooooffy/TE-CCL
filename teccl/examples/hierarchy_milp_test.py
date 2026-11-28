@@ -393,6 +393,9 @@ def test_relays_everywhere():
     chunk through some host, and a host's two NICs see ordinary and transit landings in the same
     epoch. Placed column by column, an ordinary landing took the one GPU a later transit could
     forward from, and the transit was committed on top of it (25 GB/s on a 12.5 GB/s downlink).
+    The second setting's coarse solution (2026-11-28) has two transits land in one host in one
+    epoch: one forwarded at once (it must land on the one GPU with uplink room), one an epoch later
+    (it may relay inside the host). Placed in identity order, the later one took that GPU.
     """
     from teccl.hierarchy.solve import solve_hierarchical
     from teccl.topologies.dsl_topology import DslTopology
@@ -400,21 +403,25 @@ def test_relays_everywhere():
     topo = DslTopology(TopologyParams(
         name="Mini2GPU2NIC", chunk_size=1,
         topo_file="teccl/topologies/topology-dsl-frontend/examples/mini_2gpu_2nic.topo"))
-    try:
-        info, sol = solve_hierarchical(topo, _ui(Collective.ALLGATHER, "holder",
-                                                 reduction_dual=True), Collective.ALLGATHER, 1)
-    except Exception as e:
-        if "size-limited license" in str(e):
-            print("  [7] SKIPPED: model too large for this Gurobi license")
-            return
-        raise
-    res = sol.resolution
-    hosts = {g: g // 2 for g in range(8)}
-    forwarded = [p for p in res.pieces if hosts[p.sender] != hosts[p.identity[0]]]
-    assert len(forwarded) >= 4, f"expected relays through hosts, got {len(forwarded)}"
-    # finish_resolution ran _assert_rate_within_capacity; reaching here means every link fit.
-    print(f"  [7] mini_2gpu_2nic, every host relaying ({len(forwarded)} forwards): lowered within "
-          f"every fine link, finish {info['4-Collective_Finish_Time']:.4g}s")
+    for setting in ({}, {"switch_no_drop": True, "symmetry": False, "mip_focus": 1}):
+        ui = _ui(Collective.ALLGATHER, "holder", reduction_dual=True)
+        for k, v in setting.items():
+            setattr(ui.gurobi if k == "mip_focus" else ui.instance, k, v)
+        try:
+            info, sol = solve_hierarchical(topo, ui, Collective.ALLGATHER, 1)
+        except Exception as e:
+            if "size-limited license" in str(e):
+                print("  [7] SKIPPED: model too large for this Gurobi license")
+                return
+            raise
+        res = sol.resolution
+        hosts = {g: g // 2 for g in range(8)}
+        forwarded = [p for p in res.pieces if hosts[p.sender] != hosts[p.identity[0]]]
+        assert len(forwarded) >= 4, f"expected relays through hosts, got {len(forwarded)}"
+        # finish_resolution ran _assert_rate_within_capacity; reaching here means every link fit.
+        print(f"  [7] mini_2gpu_2nic {setting or 'defaults'}, every host relaying "
+              f"({len(forwarded)} forwards): lowered within every fine link, "
+              f"finish {info['4-Collective_Finish_Time']:.4g}s")
 
 
 if __name__ == "__main__":
