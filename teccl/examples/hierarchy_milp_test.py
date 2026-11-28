@@ -14,6 +14,8 @@ Gurobi-free:
 Gurobi (size-limited license is enough; SKIPPED if the model does not fit):
   [6] end to end on the bridged-islands pair, co-located and RELAYED transit, through ncclize's
       check_implements
+  [7] mini_2gpu_2nic with every chunk relayed through a host (the dual of a ReduceScatter: no
+      host_relay tier, no switch copy) lowers within every fine link
 
 Run from the repo root:
     PYTHONPATH=. conda run -n teccl python teccl/examples/hierarchy_milp_test.py
@@ -328,12 +330,13 @@ def test_level_policy():
     print("  [5] hierarchical default LP; per-level formulation / chunking lists resolve by depth")
 
 
-def _ui(coll, chunking, switch_copy=False):
+def _ui(coll, chunking, switch_copy=False, reduction_dual=False):
     ui = UserInputParams()
     ui.instance = InstanceParams(
         collective=coll, formulation=Formulation.MILP, num_chunks=1,
         epoch_type=EpochType.SLOWEST_LINK, objective_type=ObjectiveType.LEXICOGRAPHIC,
         solution_method=SolutionMethod.ONE_SHOT, switch_copy=switch_copy, milp_chunking=chunking,
+        reduction_dual=reduction_dual,
         schedule_output_file=os.path.join(tempfile.mkdtemp(), "coarse.json"))
     ui.gurobi.output_flag = 0
     return ui
@@ -383,6 +386,37 @@ def test_end_to_end():
               f"finish {info['4-Collective_Finish_Time']:.4g}s; ncclize {verdict}")
 
 
+def test_relays_everywhere():
+    """Regression for the hierarchical MILP ReduceScatter on mini_2gpu_2nic (2026-11-27).
+
+    The dual drops the host_relay tier and copies at no switch, so the coarse MILP relays every
+    chunk through some host, and a host's two NICs see ordinary and transit landings in the same
+    epoch. Placed column by column, an ordinary landing took the one GPU a later transit could
+    forward from, and the transit was committed on top of it (25 GB/s on a 12.5 GB/s downlink).
+    """
+    from teccl.hierarchy.solve import solve_hierarchical
+    from teccl.topologies.dsl_topology import DslTopology
+
+    topo = DslTopology(TopologyParams(
+        name="Mini2GPU2NIC", chunk_size=1,
+        topo_file="teccl/topologies/topology-dsl-frontend/examples/mini_2gpu_2nic.topo"))
+    try:
+        info, sol = solve_hierarchical(topo, _ui(Collective.ALLGATHER, "holder",
+                                                 reduction_dual=True), Collective.ALLGATHER, 1)
+    except Exception as e:
+        if "size-limited license" in str(e):
+            print("  [7] SKIPPED: model too large for this Gurobi license")
+            return
+        raise
+    res = sol.resolution
+    hosts = {g: g // 2 for g in range(8)}
+    forwarded = [p for p in res.pieces if hosts[p.sender] != hosts[p.identity[0]]]
+    assert len(forwarded) >= 4, f"expected relays through hosts, got {len(forwarded)}"
+    # finish_resolution ran _assert_rate_within_capacity; reaching here means every link fit.
+    print(f"  [7] mini_2gpu_2nic, every host relaying ({len(forwarded)} forwards): lowered within "
+          f"every fine link, finish {info['4-Collective_Finish_Time']:.4g}s")
+
+
 if __name__ == "__main__":
     print("hierarchical MILP tests")
     test_count_demand()
@@ -396,4 +430,5 @@ if __name__ == "__main__":
     test_level_policy()
     if "--no-gurobi" not in sys.argv:
         test_end_to_end()
+        test_relays_everywhere()
     print("hierarchical MILP tests OK")

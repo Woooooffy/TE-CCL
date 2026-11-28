@@ -366,9 +366,19 @@ def _commit_send(send: Send, gpu: int, identity: Identity, mapping, fine_topolog
 def _place_column(d: Identity, holder: int, sends: Sequence[Send], gateways: Dict[Send, int],
                   targets, mapping: HierarchyMapping, fine_topology: Topology,
                   epoch_duration: float, ingress_ledger, egress_ledger, tol: float,
-                  result: IdentityResolution) -> None:
+                  result: IdentityResolution, decided: Optional[Dict[tuple, int]] = None,
+                  emit: bool = True) -> None:
     """Lay one identity's column onto real GPUs, send by send in causal order, appending the fine
     sends and the intra-cell demands they create to `result`.
+
+    Called twice per column, every column's first call before any second one (`lower_integral`).
+    With `emit` False it places only what the column RELAYS -- each transit landing and each
+    forward's gateway -- and records them in `decided`, keyed (d, send, branch) and (d, send). With
+    `emit` True it reads those back, places the ordinary landings, and appends the output. A transit
+    landing needs ingress room on a GPU that also has egress room for the forward; an ordinary one
+    needs ingress room anywhere. Placed in one pass column by column, ordinary landings took the
+    GPUs later transits needed whenever most columns relay, as they do without the host_relay tier.
+    The defaults (one call, an empty `decided`, `emit` True) place a lone column in one pass.
 
     `at[cell]` is the GPU holding `d` in that cell and `ready[cell]` the epoch it holds it from. For
     each coarse send out of a cell:
@@ -384,6 +394,7 @@ def _place_column(d: Identity, holder: int, sends: Sequence[Send], gateways: Dic
 
     Each send is placed exactly once, so a switch copy is one fine send with one branch per cell.
     """
+    decided = {} if decided is None else decided
     first_cell = sends[0].sender if sends else None
     at: Dict[int, int] = {first_cell: holder}
     ready: Dict[int, Optional[int]] = {first_cell: None}
@@ -391,10 +402,15 @@ def _place_column(d: Identity, holder: int, sends: Sequence[Send], gateways: Dic
     for S in sends:
         out_of[S.sender].append(S)
 
-    def land(leg, candidates, preferred, what):
+    def land(leg, candidates, preferred, what, only=None):
+        # `only` restricts the choice through room_limit rather than by narrowing `candidates`:
+        # _pick_ingress commits a lone candidate without checking its room, which is right only
+        # when the coarse path really leaves one GPU.
         in_cap = _ingress_epoch_capacity(leg, candidates, mapping, fine_topology, epoch_duration)
+        limit = None if only is None else dict.fromkeys(only, float("inf"))
         [(landed, _v)] = _pick_ingress(leg, candidates, d, 1.0 / leg.occupancy, preferred, in_cap,
-                                       ingress_ledger, tol=tol, what=what, allow_split=False)
+                                       ingress_ledger, tol=tol, room_limit=limit, what=what,
+                                       allow_split=False)
         return landed
 
     for S in sends:
@@ -404,6 +420,8 @@ def _place_column(d: Identity, holder: int, sends: Sequence[Send], gateways: Dic
                                  f"delivers to it")
         if U == first_cell:
             g = gateways[S]                 # chosen, and already charged, by the assignment
+        elif (d, S) in decided:
+            g = decided[(d, S)]             # placed by the first pass
         else:
             if S.epoch < ready[U]:
                 raise AssertionError(f"identity {d}: cell {U} forwards in epoch {S.epoch} but holds "
@@ -428,18 +446,20 @@ def _place_column(d: Identity, holder: int, sends: Sequence[Send], gateways: Dic
                     f"second epoch, which the MILP's forward-dwell constraint should have charged "
                     f"-- was the level solved without CoarseTopology.forward_bridges?")
             _commit_send(S, g, d, mapping, fine_topology, epoch_duration, egress_ledger, tol)
-        if g != at[U]:
+            decided[(d, S)] = g
+        if emit and g != at[U]:
             result.intra_demands.append(IntraCellDemand(
                 cell=U, kind="egress_stage", identity=d, src_gpu=at[U], dst_gpus=(g,), volume=1.0,
                 deadline_epoch=S.epoch, release_band=ready[U],
                 hard=True if ready[U] is not None else None))
 
         branches = []
-        for br in S.fanout:
+        for i, br in enumerate(S.fanout):
             V, leg = br.receiver, _leg(S, br, mapping)
             candidates = list(_leg_ingress_candidates(leg, mapping))
-            landed = None
-            if out_of[V]:
+            wanted = set(targets.get((d, V), ()))
+            landed = decided.get((d, S, i))
+            if landed is None and out_of[V]:
                 # V forwards d next: land where it can also send, on every one of V's sends, with
                 # uplink room for each -- chosen jointly, or the only way out is a relay the dwell
                 # may not allow.
@@ -449,19 +469,27 @@ def _place_column(d: Identity, holder: int, sends: Sequence[Send], gateways: Dic
                                 for T in out_of[V])]
                 if joint:
                     try:
-                        landed = land(leg, joint, set(targets.get((d, V), ())), "transit")
+                        landed = land(leg, candidates, wanted, "transit", only=joint)
                     except RuntimeError:
                         landed = None       # no joint bridge has ingress room either
-            if landed is None:
-                landed = land(leg, candidates, set(targets.get((d, V), ())), "ingress")
+                if landed is None:
+                    landed = land(leg, candidates, wanted, "ingress")
+                decided[(d, S, i)] = landed
+            elif landed is None:
+                if not emit:
+                    continue                # an ordinary landing: the second pass places it
+                landed = land(leg, candidates, wanted, "ingress")
             at[V], ready[V] = landed, br.ready
+            if not emit:
+                continue
             branches.append(Branch(landed, leg.via_switches, br.ready))
             if targets.get((d, V)):
                 result.intra_demands.append(IntraCellDemand(
                     cell=V, kind="ingress_distribution", identity=d, src_gpu=landed,
                     dst_gpus=targets[(d, V)], volume=1.0, deadline_epoch=br.ready - 1))
-        result.pieces.append(Send(identity=d, sender=g, epoch=S.epoch, span=S.span,
-                                  fanout=tuple(branches)))
+        if emit:
+            result.pieces.append(Send(identity=d, sender=g, epoch=S.epoch, span=S.span,
+                                      fanout=tuple(branches)))
 
 
 def lower_integral(columns: Columns, demand: PreservingDemand, mapping: HierarchyMapping,
@@ -499,15 +527,12 @@ def lower_integral(columns: Columns, demand: PreservingDemand, mapping: Hierarch
                 for S, gw in gws.items():
                     _commit_send(S, gw, d, mapping, fine_topology, epoch_duration, egress_ledger,
                                  tol)
-    # Columns that FORWARD through a cell go first, for the reason _place_decisions gives the LP's
-    # transit routes: a forwarding cell needs ingress AND egress room on one GPU, and ordinary
-    # landings placed first fragment the two until no GPU has both.
-    order = sorted(chosen, key=lambda d: not any(S.sender != chosen[d][0].cell
-                                                 for S in columns[(chosen[d][0].cell, chosen[d][1])]))
-    for d in order:
-        g, c, gws = chosen[d]
-        holder = g.holders[d] if holder_of is not None else d[0]
-        _place_column(d, holder, columns[(g.cell, c)], gws, targets, mapping, fine_topology,
-                      epoch_duration, ingress_ledger, egress_ledger, tol, result)
+    # Every column's relays first, then every column's ordinary landings (see _place_column).
+    decided: Dict[tuple, int] = {}
+    for emit in (False, True):
+        for d, (g, c, gws) in chosen.items():
+            holder = g.holders[d] if holder_of is not None else d[0]
+            _place_column(d, holder, columns[(g.cell, c)], gws, targets, mapping, fine_topology,
+                          epoch_duration, ingress_ledger, egress_ledger, tol, result, decided, emit)
     return finish_resolution(result, mapping, fine_demand, fine_topology, epoch_duration,
                              relabel=relabel)
