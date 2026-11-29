@@ -1,0 +1,104 @@
+
+Gurobi 13.0.2 (linux64) logging started Sun Nov 29 13:08:33 2026
+
+Set parameter LogFile to value "Logs/Reduce_Scatter_MILP_RailOptimizedDualPlane_44-nodes_2-chunks_8-epochs_0.04-epochduration_ObjectiveType.LEXICOGRAPHIC_rail_optimized_256gpu_dual_plane_hierarchical_reduce_scatter_milp_b4_nows_inhops_norel.log"
+Set parameter LogToConsole to value 0
+Set parameter OutputFlag to value 1
+Set parameter TimeLimit to value 7200
+Set parameter FeasibilityTol to value 0.0001
+Set parameter IntFeasTol to value 0.0001
+Set parameter OptimalityTol to value 0.0001
+Set parameter MIPGap to value 0.0001
+Set parameter Crossover to value -1
+Set parameter MIPFocus to value 1
+Set parameter Method to value -1
+Set parameter Heuristics to value 0.05
+Set parameter Presolve to value -1
+Set parameter SolutionLimit to value 2000000
+Set parameter PreSOS1BigM to value 1000000
+objective 2 (switch_chain) is a cost tier: stop at its floor 0, 1517.0 s of pre-root NoRel search
+objective 2 (switch_chain) is the last tier: MIPGap 0.01, root LP Method 2
+Gurobi Optimizer version 13.0.2 build v13.0.2rc1 (linux64 - "Ubuntu 22.04.5 LTS")
+
+CPU model: Intel(R) Xeon(R) Platinum 8180 CPU @ 2.50GHz, instruction set [SSE2|AVX|AVX2|AVX512]
+Thread count: 112 physical cores, 224 logical processors, using up to 32 threads
+
+Non-default parameters:
+SolutionLimit  2000000
+TimeLimit  7200
+FeasibilityTol  0.0001
+IntFeasTol  0.0001
+OptimalityTol  0.0001
+MIPFocus  1
+LogToConsole  0
+PreSOS1BigM  1000000
+
+Academic license 2766017 - for non-commercial use only - registered to wa___@mit.edu
+Optimize a model with 308960 rows, 312840 columns and 1516992 nonzeros (Min)
+Model fingerprint: 0x374e0f04
+Model has 8 linear objective coefficients
+Variable types: 8 continuous, 312832 integer (0 binary)
+Coefficient statistics:
+  Matrix range     [1e+00, 3e+01]
+  Objective range  [1e+00, 1e+00]
+  Bounds range     [1e+00, 3e+01]
+  RHS range        [1e+00, 8e+00]
+
+
+---------------------------------------------------------------------------
+Multi-objectives: starting optimization (min) with 2 objectives... 
+---------------------------------------------------------------------------
+
+Multi-objectives: applying initial presolve...
+---------------------------------------------------------------------------
+
+Presolve removed 46464 rows and 40384 columns
+Presolve time: 2.54s
+Presolved: 262496 rows, 272456 columns, 1380672 nonzeros
+---------------------------------------------------------------------------
+
+Multi-objectives: optimize objective 1 (makespan) ...
+---------------------------------------------------------------------------
+
+Presolve removed 0 rows and 1 columns
+Presolve time: 3.12s
+Presolved: 262496 rows, 272455 columns, 1380672 nonzeros
+Variable types: 0 continuous, 272455 integer (256071 binary)
+
+Root simplex log...
+
+Iteration    Objective       Primal Inf.    Dual Inf.      Time
+       0   -7.0352903e+00   1.739204e+01   0.000000e+00      8s
+      21   -4.6129032e+00   0.000000e+00   0.000000e+00      8s
+      21   -4.6129032e+00   0.000000e+00   0.000000e+00      8s
+
+Use crossover to convert LP symmetric solution to basic solution...
+
+Root crossover log...
+
+       0 DPushes remaining with DInf 0.0000000e+00                10s
+
+  125460 PPushes remaining with PInf 0.0000000e+00                10s
+  124638 PPushes remaining with PInf 0.0000000e+00                10s
+   88147 PPushes remaining with PInf 0.0000000e+00                15s
+   59558 PPushes remaining with PInf 0.0000000e+00                20s
+   22857 PPushes remaining with PInf 0.0000000e+00                25s
+       0 PPushes remaining with PInf 0.0000000e+00                29s
+
+  Push phase complete: Pinf 0.0000000e+00, Dinf 2.8592375e-01     29s
+
+
+Root simplex log...
+
+Iteration    Objective       Primal Inf.    Dual Inf.      Time
+  128593   -4.6129032e+00   0.000000e+00   2.859238e-01     29s
+  128863   -4.6129032e+00   0.000000e+00   1.460921e+01     31s
+  128893   -4.6129032e+00   0.000000e+00   0.000000e+00     31s
+Crossover time: 22.97 seconds (41.76 work units)
+
+Root relaxation: objective -4.612903e+00, 128893 iterations, 23.93 seconds (42.38 work units)
+
+    Nodes    |    Current Node    |     Objective Bounds      |     Work
+ Expl Unexpl |  Obj  Depth IntInf | Incumbent    BestBd   Gap | It/Node Time
+
+     0     0   -4.61290    0 36935          -   -4.61290      -     -  456s
