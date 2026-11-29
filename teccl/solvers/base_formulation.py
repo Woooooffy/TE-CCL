@@ -363,6 +363,14 @@ class BaseFormulation(ABC):
     # (bound 64, against an optimum of at least 119) changed nothing. The rest stays with the root
     # LP, which still proves optimality where its bound meets the incumbent.
     COST_TIER_NOREL_SHARE_OF_LIMIT = 0.9
+    # The LAST tier's search, when it has no limit of its own: it hands nothing to a later tier, so
+    # it may take most of the run's time limit (COST_TIER_NOREL_SHARE_OF_LIMIT of it) instead of the
+    # 600 s cap, still scaled to the model so a small model whose search misses the floor does not
+    # sit in it. On rail_optimized_256gpu_dual_plane b4 (6.5M nonzeros, the cap) the into-switch
+    # switch_chain search took 1317 -> 267 in its 600 s and was still falling, then the root LP
+    # (bound 64, against a known feasible 153) and 6100 s of root cut loop changed nothing; on the
+    # SyCCL 32-GPU models (~0.1M nonzeros) this is ~100 s.
+    LAST_TIER_NOREL_SECONDS_PER_NZ = 1e-3
 
     def _set_cost_tier_stops(self, limits) -> None:
         """Pre-root NoRel search for every MIP tier after the first, and let a COST tier stop the
@@ -390,18 +398,29 @@ class BaseFormulation(ABC):
         its root from the searched schedule. The first tier is left alone: it has no previous
         solution to start from.
         The budget is COST_TIER_NOREL_SHARE_OF_LIMIT of the tier's time limit (`limits`, hours per
-        tier, objective_tier_time_limit) when it has one, else scaled to the model size.
+        tier, objective_tier_time_limit) when it has one, else scaled to the model size: capped at
+        COST_TIER_NOREL_MAX_SECONDS for a tier with tiers after it, and at
+        COST_TIER_NOREL_SHARE_OF_LIMIT of the run's TimeLimit for the last tier.
         """
         if not self.model.IsMIP:
             return
         size_budget = min(self.COST_TIER_NOREL_MAX_SECONDS,
                           self.COST_TIER_NOREL_SECONDS_PER_NZ * self.model.NumNZs)
+        last_budget = self.LAST_TIER_NOREL_SECONDS_PER_NZ * self.model.NumNZs
+        run_limit = self.model.Params.TimeLimit
+        last_budget = min(last_budget, self.COST_TIER_NOREL_SHARE_OF_LIMIT * run_limit
+                          if run_limit < GRB.INFINITY else self.COST_TIER_NOREL_MAX_SECONDS)
+        last_budget = max(last_budget, size_budget)
         names = getattr(self, "objective_tier_names", None) or [""] * self.model.NumObj
         for index in range(1, self.model.NumObj):
             floor = self._cost_floor(self.model.getObjective(index))
             hours = limits[index] if index < len(limits) else None
-            budget = (size_budget if hours is None
-                      else self.COST_TIER_NOREL_SHARE_OF_LIMIT * hours * 60 * 60)
+            if hours is not None:
+                budget = self.COST_TIER_NOREL_SHARE_OF_LIMIT * hours * 60 * 60
+            elif index == self.model.NumObj - 1:
+                budget = last_budget
+            else:
+                budget = size_budget
             env = self.model.getMultiobjEnv(index)
             # Every tier after the first gets the pre-root search, not only cost tiers: a tier that
             # is not a cost tier would otherwise start from the previous tier's arbitrary
