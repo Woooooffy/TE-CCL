@@ -1109,29 +1109,24 @@ class MILPFormulation(BaseFormulation):
         The tiers of ObjectiveType.LEXICOGRAPHIC (highest priority first):
 
           tier 0, makespan:     the epoch by which every demand is met (makespan_tier).
-          tier 1, switch_chain: flow on switch -> switch links (leaf <-> spine and the like), one
-                                unit per such hop of every chunk.
+          tier 1, switch_chain: flow on every link INTO a switch (switch_ingress_links), one unit
+                                per hop: 0 for a direct GPU link, 1 for gpu -> switch -> gpu, 3 for
+                                leaf -> spine -> leaf. The LP's switch_chain tier counts the same.
 
-        Only switch -> switch hops are charged. A GPU's first hop onto its NIC or leaf, and its
-        hop off the last switch, are paid by every route that leaves the host, so charging them
-        (as the tier did before, on every link INTO a switch) adds nothing the routing can
-        change; between a direct GPU link and a one-switch path it was a tie-break, which the
-        makespan tier already settles whenever the faster link lands sooner, and inside an
-        NVSwitch host there is no direct path to prefer. There is no latency half either: the
-        schedule is re-timed afterwards (teccl/retime.py), which is what decides landing times.
+        Charging the hop from a GPU into its first switch is what makes a copy worth having: one
+        send up to a leaf that copies it to many cells costs one hop, the same deliveries sent
+        separately cost one each. Charging only switch -> switch hops (2026-11-28, 69be1d0) lost
+        that: on rail_optimized_256gpu_dual_plane b4 AllGather the spine-free optimum is 0, the
+        tier took the first zero-spine schedule it found, with 10x the coarse sends of the
+        merged-tier one (1526 against 153, fan-out 4 against 25) and a flat finish 0.8% later.
 
-        Measured 2026-11-28 on SyCCL's 32-GPU A100 ReduceScatter (hierarchical MILP, holder): the
-        previous tier (latency + every hop into a switch) ran to its 2 h cap at a 30.6% gap; this
-        one gives the same schedule (85 fine epochs, 256 coarse switch -> switch hops, summed
-        landing 19207 against 19238) with its final incumbent found the moment the tier starts,
-        the gap at 22% within a minute and unchanged after. Makespan alone gives 312 hops and one
-        fine epoch more (experiment branches makespan-only-tier, switch-switch-tier,
-        switch-hops-only-tier).
-
-        There is no host relay tier (the LP has one). A forward by a GPU that wants the chunk
-        replaces a send from its source one for one, so it costs no traffic; what that tier was
-        guarding -- a cell forwarding in its arrival epoch with no time for the hop to another GPU
-        of the cell -- is a constraint here, forward_dwell_constraints.
+        There is no latency half: the left shift (teccl/retime.py) re-times the schedule
+        afterwards, and on SyCCL's 32-GPU ReduceScatter latency + hops ran to its 2 h cap at a
+        30.6% gap while hops alone gave the same schedule (85 fine epochs, 256 coarse
+        switch -> switch hops) at once. There is no host relay tier (the LP has one): a forward
+        by a GPU that wants the chunk replaces a send from its source one for one, and what that
+        tier was guarding -- a cell forwarding in its arrival epoch -- is a constraint,
+        forward_dwell_constraints.
 
         switch_chain has no negative coefficient, so it is a COST tier: it stops at its floor and
         gets the pre-root NoRel search, and as the last tier it stops at
@@ -1153,10 +1148,7 @@ class MILPFormulation(BaseFormulation):
             lambda k: (self.total_demand_sat[s][d][c][k] for s, d, c in demanded))
 
         switch_chain = gp.LinExpr(0.0)
-        switches = sorted(self.topology.switch_indices)
-        for i, j in product(switches, switches):
-            if self.topology.capacity[i][j] <= 0:
-                continue
+        for (i, j) in self.switch_ingress_links():
             for s, c, k in product(self.sources, self.chunks, self.epochs):
                 switch_chain.add(self.flow[s][i][j][c][k], 1.0)
 

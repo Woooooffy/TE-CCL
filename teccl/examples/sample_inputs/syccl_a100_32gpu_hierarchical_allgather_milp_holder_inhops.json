@@ -1,0 +1,45 @@
+{
+    "_comment": "Solved with the MILP's tiers makespan > switch_chain, where switch_chain is the flow on every link INTO a switch (the LP's definition) with no latency half (2026-11-28). Same model as syccl_a100_32gpu_hierarchical_allgather_milp_holder.json (on milp-tier-speedups): AllGather WITH switch copy at the programmable leaves and spine, which the ReduceScatter's dual does not have (no switch reduces there). Original comment: Hierarchical MILP AllGather on SyCCL's A100 testbed, 32 GPUs (4 hosts x 8, 4 shared NICs per host, 2 leaves + 1 spine; 23 coarse nodes). Mirrors rail_optimized_256gpu_dual_plane_hierarchical_allgather_milp_b4_nows_mergedlat.json: switch_copy [true, false] (only the programmable leaf/spine switches copy; the pcie NICs and the NVSwitches do not), switch_no_drop on, symmetry false (chunk_symmetry_breaking, on by default, is the exact form), LEXICOGRAPHIC tiers with the automatic cost-tier stops and the 1% last-tier gap. milp_chunking 'holder' (one MILP chunk per GPU identity, 32 chunks), not 4: with SLOWEST_LINK on the 23.593 GB/s NIC port, a 1 GB chunk gives a 0.0424 s epoch and the 0.2543 s ingress bound is exactly 6 epochs, while 4-identity chunks (0.17 s epochs, 1.5 -> 2 epochs) or 'cell' (0.34 s, 0.75 -> 1) lose 33% to quantization; and the model is tiny (32 chunks x 68 links x 8 epochs, ~17K flow binaries vs ~280K in the 256 b4 run). Coarse per-epoch capacities: NIC port 1 chunk, host-NIC 2 (two GPU links), leaf-spine 15 (377.487/23.593 = 15.99996, floored).",
+    "_expected": "Earlier, with makespan > host_relay > latency_chain: coarse 6 epochs (the bound) in 356 s, flat 0.2804 s, 932 sends, 36 paced (32 multicast).",
+    "TopologyParams": {
+        "topo_file": "teccl/topologies/syccl_a100_32gpu.topo",
+        "name": "SyCCLA100Clos32",
+        "chassis": 1,
+        "chunk_size": 1
+    },
+    "GurobiParams": {
+        "time_limit": 2,
+        "output_flag": 1,
+        "log_to_console": 0,
+        "log_file": "_syccl_a100_32gpu_hierarchical_allgather_milp_holder_inhops",
+        "mip_gap": 0.0001,
+        "mip_focus": 1,
+        "feasibility_tol": 0.0001,
+        "intfeas_tol": 0.0001,
+        "optimality_tol": 0.0001
+    },
+    "InstanceParams": {
+        "collective": 1,
+        "formulation": 1,
+        "num_chunks": 1,
+        "epoch_type": 2,
+        "epoch_multiplier": 1,
+        "epoch_duration": -1,
+        "num_epochs": 8,
+        "alpha_threshold": 0.1,
+        "switch_copy": [
+            true,
+            false
+        ],
+        "switch_pipeline": true,
+        "symmetry": false,
+        "switch_no_drop": true,
+        "objective_type": 6,
+        "solution_method": 1,
+        "hierarchical": true,
+        "hierarchy_prefix": "syccl_a100_32gpu_hierarchical_allgather_milp_holder_inhops",
+        "hierarchy_side_outputs": true,
+        "schedule_output_file": "Schedules/syccl_a100_32gpu_hierarchical_allgather_milp_holder_inhops_flat.json",
+        "milp_chunking": "holder"
+    }
+}

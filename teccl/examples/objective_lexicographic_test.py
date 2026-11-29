@@ -4,20 +4,18 @@ differ by formulation:
 
   LP    latency > host_relay > switch_chain    (LPFormulation.hierarchical_objective_tiers)
   MILP  makespan > switch_chain               (MILPFormulation.hierarchical_objective_tiers),
-        where the MILP's switch_chain charges switch -> switch hops only, and the MILP has no
-        relay or latency tier.
+        where switch_chain counts flow on every link into a switch, as the LP's does; the MILP
+        has no relay or latency tier.
 
-The probes below decide every case either by makespan or by a tie on it. On the MILP a route
-with no switch -> switch hop costs nothing in its last tier, so where two such routes tie on the
-makespan the MILP may take either; the probes say where that applies.
+The probes below decide every case either by makespan or by a tie on it, so the same routing
+assertions hold on both.
 
 Each test runs an AllGather between two GPUs on a tiny topology (teccl.topologies.
 objective_probes) that offers two routes, and asserts WHICH route the objective picks:
 
   [1] direct_vs_switch   equal-bandwidth direct link vs one-switch path.
-      Latency (and on the LP host relay) ties, so the LP's switch-chain term decides: take the
-      direct link, 0 switch hops. On the MILP neither route has a switch -> switch hop, so only
-      the finish is asserted.
+      Latency (and on the LP host relay) ties, so the switch-chain term decides: take the direct
+      link, 0 switch hops.
 
   [2] one_vs_two_switch  equal-bandwidth one-switch path vs two-switch path.
       Latency (and on the LP host relay) ties again, so the switch-chain term decides: take the shorter
@@ -83,11 +81,6 @@ def solve(topology, objective_type, formulation=Formulation.MILP,
         # The LP aggregates flow per source and has no notion of copy; AllGather on it is only
         # meaningful with switch replication off (see TECCLSolver.get_solver).
         switch_copy=(formulation != Formulation.LP),
-        # The MILP's switch_chain charges switch -> switch hops only, so a send into a switch that
-        # the switch then drops costs nothing there; switch_no_drop keeps such dead flow out of
-        # the model, as every hierarchical MILP sample input does, so the volumes read back are
-        # the routing. (The extracted schedule never has dead flow either way.)
-        switch_no_drop=(formulation == Formulation.MILP),
     )
     user_input.gurobi.output_flag = 0
     solver_cls = LPFormulation if formulation == Formulation.LP else MILPFormulation
@@ -156,8 +149,6 @@ def metrics(solver):
     volume = link_volume(solver)
     switches = set(solver.topology.switch_indices)
     switch_hops = sum(v for (i, j), v in volume.items() if j in switches)
-    # what the MILP's switch_chain charges
-    switch_switch_hops = sum(v for (i, j), v in volume.items() if i in switches and j in switches)
 
     relay = 0.0
     for n in solver.host_indices():
@@ -185,7 +176,6 @@ def metrics(solver):
         "formulation": Formulation.MILP if isinstance(solver, MILPFormulation) else Formulation.LP,
         "epochs": solver.find_demand_satisfied_k() + 1,
         "switch_hops": switch_hops,
-        "switch_switch_hops": switch_switch_hops,
         "host_relay": relay if relay > TOL else 0.0,
         "latency": latency,
         "volume": volume,
@@ -227,8 +217,7 @@ def assert_hierarchy_installed(m):
         f"Gurobi's host_relay tier ({by_name['host_relay']:g}) disagrees with the flows " \
         f"({m['host_relay']:g}) -- the tier is not measuring what the test measures"
     if "switch_chain" in by_name:
-        hops = m["switch_switch_hops"] if m["formulation"] == Formulation.MILP else m["switch_hops"]
-        assert abs(by_name["switch_chain"] - hops) <= TOL, \
+        assert abs(by_name["switch_chain"] - m["switch_hops"]) <= TOL, \
             f"Gurobi's switch_chain tier ({by_name['switch_chain']:g}) disagrees with the flows " \
             f"({m['switch_hops']:g})"
     if "latency_chain" in by_name:
@@ -253,15 +242,10 @@ def test_direct_vs_switch(formulation=Formulation.MILP):
     m = metrics(solve(topo, ObjectiveType.LEXICOGRAPHIC, formulation))
 
     assert_hierarchy_installed(m)
-    if formulation == Formulation.MILP:
-        # Neither route has a switch -> switch hop: a tie in every MILP tier, so only the finish
-        # is asserted (one epoch, either route).
-        assert m["epochs"] == 1, f"a one-epoch exchange took {m['epochs']}: {m['volume']}"
-    else:
-        assert m["switch_hops"] <= TOL, \
-            f"expected the direct link only, but {m['switch_hops']:g} chunk-hops entered the switch: {m['volume']}"
-        assert m["volume"].get((0, 1), 0) >= 1 - TOL and m["volume"].get((1, 0), 0) >= 1 - TOL, \
-            f"both directions should ride the direct link in full: {m['volume']}"
+    assert m["switch_hops"] <= TOL, \
+        f"expected the direct link only, but {m['switch_hops']:g} chunk-hops entered the switch: {m['volume']}"
+    assert m["volume"].get((0, 1), 0) >= 1 - TOL and m["volume"].get((1, 0), 0) >= 1 - TOL, \
+        f"both directions should ride the direct link in full: {m['volume']}"
     assert m["host_relay"] <= TOL, f"a 2-GPU direct exchange relays nothing: {m['volume']}"
     print(f"    [1] direct_vs_switch      OK  epochs={m['epochs']} switch_hops={m['switch_hops']:g} "
           f"tiers={_tier_str(m)} links={sorted(m['volume'])}")
