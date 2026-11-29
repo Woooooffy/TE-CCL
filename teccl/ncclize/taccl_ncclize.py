@@ -326,7 +326,8 @@ def _is_relay_link(topology, src, dst):
         return True
     return False
 
-def _allocate_channels_match_topology(op_sets, topology, instances, scale_remote, logging, max_channels=32):
+def _allocate_channels_match_topology(op_sets, topology, instances, scale_remote, logging, max_channels=32,
+                                      max_tbs_per_channel=None):
     '''
     Assign each op_set ([send_op, recv_op], or [send_op, recv_1..recv_N] for a multicast) a
     channel, round-robining within each
@@ -363,6 +364,18 @@ def _allocate_channels_match_topology(op_sets, topology, instances, scale_remote
     (MAXCHANNELS in NCCL/MSCCL, 32 as of the vendored msccl-executor-nccl fork) on the channel ids a
     single GPU's threadblocks may reference, so it's enforced here rather than left to fail
     confusingly downstream.
+
+    max_tbs_per_channel bounds the threadblocks one GPU puts on one channel in one direction
+    (MSCCL_MAX_NUM_THREAD_BLOCKS_PER_CHANNEL: 32 in the hardware executor, 128 in the ns-3
+    simulator). A threadblock is one (gpu, direction, peer, channel), so a GPU that talks to many
+    peers would otherwise put all of them on channel 0: channel numbers are chosen per edge, and
+    every edge's first route finds channel 0 free. With the bound, a route skips a channel on
+    which any GPU it touches is already full in that direction, and takes the next one. Which
+    channel a route lands on carries no ordering (each (channel, peer) is its own FIFO, and
+    different routes on one edge stay on different channels as above), so this only moves
+    connections between channels. A schedule whose unbounded numbering already stays within the
+    bound gets exactly that numbering (each route's first free channel is then never full); None
+    (the default) is no bound.
     '''
     if len(topology.switches) > 0 and logging:
         print('Warning: Switches in the topology are ignored for the channel policy MatchTopology.')
@@ -393,6 +406,16 @@ def _allocate_channels_match_topology(op_sets, topology, instances, scale_remote
     owned = defaultdict(set)      # (src, dst) edge -> channel ids some route holds on it
     route_chans = {}              # route -> its channel ids
     next_channel = defaultdict(lambda: 0)
+    # (gpu, is_send, channel) -> the peers it has a threadblock for there. Threadblocks are grouped
+    # by (op.gpu, op.is_send, op.peer, channel) in ncclize(), and a multicast send or an in-switch
+    # reduction's recv (a tuple peer) is one threadblock, so this counts what the runtime counts.
+    tb_peers = defaultdict(set)
+
+    def fits(c, tb_keys):
+        if max_tbs_per_channel is None:
+            return True
+        return all(peer in tb_peers[(g, s, c)] or len(tb_peers[(g, s, c)]) < max_tbs_per_channel
+                   for g, s, peer in tb_keys)
     for op_set in op_sets:
         send = op_set[0]
         assert send.op_type == 's'
@@ -411,20 +434,27 @@ def _allocate_channels_match_topology(op_sets, topology, instances, scale_remote
         if chans is None:
             link = min(replicas(*e) for e in edges)
             taken = set().union(*(owned[e] for e in edges))
+            tb_keys = {(op.gpu, op.is_send, op.peer) for op in op_set}
             chans, c = [], 0
-            while len(chans) < link:
-                if c not in taken:
+            while len(chans) < link and c < max_channels:
+                if c not in taken and fits(c, tb_keys):
                     chans.append(c)
                 c += 1
-            if chans[-1] >= max_channels:
+            if len(chans) < link:
+                full = '' if max_tbs_per_channel is None else (
+                    f', and channels where a GPU it touches already has max_tbs_per_channel='
+                    f'{max_tbs_per_channel} threadblocks in that direction are skipped')
                 raise ValueError(
-                    f'route {route} on edge(s) {edges} needs channel id {chans[-1]} '
-                    f'({len(taken)} channel(s) already held by other routes on those edges, '
-                    f'{link} replica(s)), exceeding max_channels={max_channels}. Reduce the '
-                    f'number of distinct switch paths routed over these edges, or raise '
-                    f'max_channels if the target NCCL/MSCCL build supports more channels.')
+                    f'route {route} on edge(s) {edges} needs {link} channel id(s) below '
+                    f'max_channels={max_channels} but finds {len(chans)} ({len(taken)} channel(s) '
+                    f'already held by other routes on those edges{full}). Reduce the number of '
+                    f'distinct switch paths routed over these edges, or raise max_channels (or '
+                    f'max_tbs_per_channel) if the target NCCL/MSCCL build supports more.')
             for e in edges:
                 owned[e].update(chans)
+            for ch in chans:
+                for g, s, peer in tb_keys:
+                    tb_peers[(g, s, ch)].add(peer)
             route_chans[route] = chans
         chan = chans[next_channel[route]]
         ops_by_channel[chan].extend(op_set)
@@ -779,7 +809,7 @@ def _assert_gates_acyclic(gpus):
                 path.pop()
 
 
-def ncclize(algorithm, remap_scratch = None, channel_policy=ChannelPolicy.MatchTopology, pretty_print = True, old_format=False, use_scratch=False, merge_contiguous=True, instances=1, scale_remote=1, combine_contig=False, aid_IB_contig=False, prefix="", logging=False, flow_path_keys=None, flow_manifest=None, piece_rate=None, send_epoch_manifest=None, pacing_gates=None, max_channels=32, fanin_chain_min_cnt=None):
+def ncclize(algorithm, remap_scratch = None, channel_policy=ChannelPolicy.MatchTopology, pretty_print = True, old_format=False, use_scratch=False, merge_contiguous=True, instances=1, scale_remote=1, combine_contig=False, aid_IB_contig=False, prefix="", logging=False, flow_path_keys=None, flow_manifest=None, piece_rate=None, send_epoch_manifest=None, pacing_gates=None, max_channels=32, fanin_chain_min_cnt=None, max_tbs_per_channel=None):
     '''
     Generate the XML format used by the NCCL SCCL backend.
 
@@ -804,6 +834,11 @@ def ncclize(algorithm, remap_scratch = None, channel_policy=ChannelPolicy.MatchT
     max_channels caps how many channel ids a single edge's path_key partitioning may use under channel_policy=
     MatchTopology (default 32, matching NCCL/MSCCL's MAXCHANNELS hardware limit); see
     _allocate_channels_match_topology().
+
+    max_tbs_per_channel caps the threadblocks one GPU puts on one channel in one direction under
+    channel_policy=MatchTopology (MSCCL_MAX_NUM_THREAD_BLOCKS_PER_CHANNEL of the target runtime);
+    routes that would overfill a channel move to the next one. None is no cap; a schedule under the
+    cap is numbered exactly as without one. See _allocate_channels_match_topology().
 
     piece_rate is the physical transmission rate (GB/s) of ONE piece; an op of cnt pieces emits cnt * piece_rate.
     It may be a scalar (pace every op identically -- the flat, single-level case) or a dict keyed like
@@ -1371,7 +1406,8 @@ def ncclize(algorithm, remap_scratch = None, channel_policy=ChannelPolicy.MatchT
     elif channel_policy == ChannelPolicy.MaxConcurrency:
         ops_by_channel = _allocate_channels_max_concurrency(op_sets, logging)
     elif channel_policy == ChannelPolicy.MatchTopology:
-        ops_by_channel = _allocate_channels_match_topology(op_sets, algorithm.topology, instances, scale_remote, logging, max_channels)
+        ops_by_channel = _allocate_channels_match_topology(op_sets, algorithm.topology, instances, scale_remote, logging, max_channels,
+                                                            max_tbs_per_channel)
     else:
         assert False, 'Unhandled channel policy'
 

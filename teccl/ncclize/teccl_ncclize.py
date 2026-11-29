@@ -2126,6 +2126,16 @@ def main():
                          'least --fanin-chain-min-bytes, else scratch')
     p.add_argument('--fanin-chain-min-bytes', type=float, default=FANIN_CHAIN_MIN_BYTES,
                     help=f'auto\'s threshold in bytes (default {FANIN_CHAIN_MIN_BYTES}, 256 KiB)')
+    p.add_argument('--max-channels', type=int, default=32,
+                    help='channel ids every threadblock must stay below (the target runtime\'s '
+                         'MAXCHANNELS: 32 in the hardware executor; see the ns-3 simulator\'s '
+                         'msccl.h for its own). A route that cannot fit is an error.')
+    p.add_argument('--max-tbs-per-channel', type=int, default=128,
+                    help='threadblocks one GPU may put on one channel in one direction '
+                         '(MSCCL_MAX_NUM_THREAD_BLOCKS_PER_CHANNEL: 128 in the ns-3 simulator, the '
+                         'default; 32 in the hardware executor). A GPU with more peers spreads them '
+                         'over further channels; a schedule within the cap is numbered as without '
+                         'one. 0 = no cap.')
     p.add_argument('--hierarchical', action='store_true',
                     help='this schedule came from the hierarchical (multi-level) solver, so the '
                          'flat-axis realizability feasibility check does not apply -- its epoch '
@@ -2183,6 +2193,8 @@ def main():
         pacing_gates=pacing_gates,
         logging=True,
         fanin_chain_min_cnt=fanin_chain_min_cnt(schedule, args.fanin, args.fanin_chain_min_bytes),
+        max_channels=args.max_channels,
+        max_tbs_per_channel=args.max_tbs_per_channel or None,
     )
 
     if args.no_rate:
