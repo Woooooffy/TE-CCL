@@ -1,0 +1,44 @@
+{
+    "_comment": "ReduceScatter counterpart of rail_optimized_256gpu_dual_plane_hierarchical_allgather_milp_b4_nows_inhops_norel.json (2026-11-29): same topology, chunking, horizon, tiers (makespan > switch_chain over every link into a switch) and last-tier NoRel budget; collective 5. Solved by time reversal as its AllGather dual on the transposed topology (the same graph here: every link is bidirectional at one rate) and mirrored. No switch reduces (the reducing set is GPU-only), so the dual may not copy at any switch: the coarse solve is an AllGather WITHOUT multicast, unlike the AllGather input, whose leaves and spines copy.",
+    "TopologyParams": {
+        "topo_file": "teccl/topologies/topology-dsl-frontend/examples/rail_optimized_256gpu_dual_plane.topo",
+        "name": "RailOptimizedDualPlane",
+        "chassis": 1,
+        "chunk_size": 1
+    },
+    "GurobiParams": {
+        "time_limit": 2,
+        "output_flag": 1,
+        "log_to_console": 0,
+        "log_file": "_rail_optimized_256gpu_dual_plane_hierarchical_reduce_scatter_milp_b4_nows_inhops_norel",
+        "mip_gap": 0.0001,
+        "mip_focus": 1,
+        "feasibility_tol": 0.0001,
+        "intfeas_tol": 0.0001,
+        "optimality_tol": 0.0001
+    },
+    "InstanceParams": {
+        "collective": 5,
+        "formulation": 1,
+        "num_chunks": 1,
+        "epoch_type": 2,
+        "epoch_multiplier": 1,
+        "epoch_duration": -1,
+        "num_epochs": 8,
+        "alpha_threshold": 0.1,
+        "switch_copy": [
+            true,
+            false
+        ],
+        "switch_pipeline": true,
+        "symmetry": false,
+        "switch_no_drop": true,
+        "objective_type": 6,
+        "solution_method": 1,
+        "hierarchical": true,
+        "hierarchy_prefix": "rail_optimized_256gpu_dual_plane_hierarchical_reduce_scatter_milp_b4_nows_inhops_norel",
+        "hierarchy_side_outputs": true,
+        "schedule_output_file": "Schedules/rail_optimized_256gpu_dual_plane_hierarchical_reduce_scatter_milp_b4_nows_inhops_norel_flat.json",
+        "milp_chunking": 4
+    }
+}
