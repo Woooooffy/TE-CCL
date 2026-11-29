@@ -26,7 +26,7 @@ import sys
 from lxml import etree as ET
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from teccl_ncclize import build_algorithm, load_topology
+from teccl_ncclize import build_algorithm, fanin_chain_min_cnt, load_topology
 import json
 
 
@@ -62,6 +62,7 @@ def generate_xml(schedule_path, hierarchical=False, topology=None):
         piece_rate=piece_rate,
         pacing_gates=pacing_gates,
         logging=False,
+        fanin_chain_min_cnt=fanin_chain_min_cnt(schedule),   # what the CLI emits by default
     )
 
 

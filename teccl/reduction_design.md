@@ -837,6 +837,40 @@ This covers single-leg records, i.e. every record when `reducing = ∅`.
   every check. Test: `teccl/ncclize/reduction_ncclize_test.py` (also mutates the XML to show
   each check fires). Existing XML is byte-identical apart from flow ids, which now start at 1.
 
+### 8.2.2 Fan-in lowering: chained rrc (2026-11-28)
+
+A further partial of a shard arriving in the same step now has two lowerings
+(`taccl_ncclize.ncclize(fanin_chain_min_cnt=...)`):
+- **scratch** (8.2.1): plain `r` into a fresh scratch slot, then a local `re` into the accumulator,
+  ordered after the previous reduction.
+- **chain**: an `rrc` straight into the accumulator (src = dst), ordered after the previous
+  reduction of that slot. No scratch, no `re`.
+
+Measured on the 3-node V100 testbed (msccl executor a84c69f6, in place, best of 4), by the
+experiments session on hand-edited variants of our XML. The separate `re` is the cost: dropping it
+(wrong data) brings ReduceScatter down to AllGather's time at every size, so scratch + `re` is
+10-17% slower than AllGather (+52 us at 1 MB, +1.8 ms at 64 MB). rrc vs r on the first partial
+makes no difference. The chain is correct, and 2-9% faster than scratch + `re` from 256 KB up
+(within 0.9% of AllGather at 64 MB). It is about 4 us slower at 16 KB, where the second reduction
+waiting for the first dominates. 64 KB was not measured.
+
+Hence the default policy (`teccl_ncclize.fanin_chain_min_cnt`, CLI `--fanin auto`): chain when the
+receive is at least `FANIN_CHAIN_MIN_BYTES` = 256 KiB (`--fanin-chain-min-bytes`), where one XML
+chunk is `9-Chunk_Size` GB. Below that it uses scratch + `re`. `--fanin chain|scratch` forces one
+or the other; `ncclize()` called directly keeps scratch unless it is given a threshold.
+`verify_ncclize.generate_xml` uses the CLI's default.
+
+The concern that retired the first chained version stays true in the simulator: with 2-op
+connection-FIFO credits a chain holds the second sender. It is just not what the hardware shows,
+since the sender's bytes fill the connection buffer while the previous rrc runs. The simulator
+charges no GPU-local work either, so it times all of these variants alike. A cost for `re` would be
+the targeted model change there.
+
+Verified: reduction_ncclize_test [5] (the chained form passes every check, and an rrc no longer
+ordered after its predecessor is a write race). The SyCCL 16/32-GPU and ForestColl hierarchical
+ReduceScatter schedules pass every check in all three policies. verify_ncclize's suite fails the
+same 2 of 34 as before.
+
 ### 8.3 In-switch reduction lowering (multi-leg records)
 
 Designed now; implemented when a runtime or simulator exists.
