@@ -1,0 +1,43 @@
+{
+    "_comment": "As mini_1gpu_1nic_reduce_scatter_milp, but every leaf and spine (4-7) reduces in the network (SHARP-like, no resource bound): the dual copies exactly there, so its makespan is the AllGather sample's with copy (3 epochs, 0.24 s), and a record with several legs merges at the switch where they meet. See teccl/reduction_design.md.",
+    "TopologyParams": {
+        "topo_file": "teccl/topologies/topology-dsl-frontend/examples/mini_1gpu_1nic.topo",
+        "name": "Mini1GPU1NIC",
+        "chassis": 1,
+        "chunk_size": 1,
+        "reducing_switch_indices": [
+            4,
+            5,
+            6,
+            7
+        ]
+    },
+    "GurobiParams": {
+        "time_limit": 1,
+        "output_flag": 1,
+        "log_to_console": 0,
+        "log_file": "_mini_1gpu_1nic_reduce_scatter_innetwork_milp",
+        "mip_gap": 0.0001,
+        "mip_focus": 0,
+        "feasibility_tol": 0.0001,
+        "intfeas_tol": 0.0001,
+        "optimality_tol": 0.0001
+    },
+    "InstanceParams": {
+        "collective": 5,
+        "formulation": 1,
+        "num_chunks": 1,
+        "epoch_type": 2,
+        "epoch_multiplier": 1,
+        "epoch_duration": 0.08,
+        "num_epochs": -1,
+        "alpha_threshold": 0.1,
+        "switch_copy": true,
+        "switch_pipeline": true,
+        "symmetry": true,
+        "objective_type": 6,
+        "solution_method": 1,
+        "hierarchical": false,
+        "schedule_output_file": "Schedules/mini_1gpu_1nic_reduce_scatter_innetwork_milp.json"
+    }
+}

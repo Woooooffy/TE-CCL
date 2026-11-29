@@ -1,4 +1,4 @@
-"""Forwarding dwell at a collapsed cell: AllGatherFormulation.forward_dwell_constraints.
+"""Forwarding dwell at a collapsed cell: MILPFormulation.forward_dwell_constraints.
 
 The bridged-islands pair is the minimal fixture. The only route from host A to host C is
 A -> T0 -> B -> T1 -> C, through cell B, and the two variants differ in one edge:

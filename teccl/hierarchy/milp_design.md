@@ -1,7 +1,7 @@
 # Hierarchical solver on the MILP formulation
 
 Plan for letting a hierarchy level be solved by the chunk-level MILP
-(`teccl/solvers/allgather.py`, `AllGatherFormulation`, which serves allgather and
+(`teccl/solvers/milp_formulation.py`, `MILPFormulation`, which serves allgather and
 alltoall) instead of the LP. Branch `hierarchical-milp`, cut from
 `cell-relay-transit` @ af74489.
 
@@ -30,7 +30,7 @@ alltoall) instead of the LP. Branch `hierarchical-milp`, cut from
 >   A/B on identical solves: flat output unchanged wherever no demand had been skipped.
 > * **Leg epochs are normalized.** The MILP's cut-through credits a switch→GPU hop in the epoch
 >   the chunk is already buffered, so `arrival_epoch = landing − 1`
->   (`AllGatherFormulation.hop_timing`). That is the LP's convention, so `send ≥ arrival + 1`
+>   (`MILPFormulation.hop_timing`). That is the LP's convention, so `send ≥ arrival + 1`
 >   (co-located) and `+ 2` (relayed) mean the same on both paths.
 > * **Tree placement is a separate function** (`reconstruct._place_tree_route`, chosen by
 >   `_place_decisions` when a `placed_legs` memo is passed), not a mode inside
@@ -109,7 +109,7 @@ It fails, at three independent points, and in this order:
 
 | # | where | what |
 | --- | --- | --- |
-| F1 | `solve.py:379` `coarsify_demand` | The coarse demand is a weighted single slot (values like 4 or 6). The MILP's `total_demand_sat` is a {0,1} var (`allgather.py:99`) pinned `== demand` (`:139`), so the model is **structurally infeasible**. It surfaces as "Unable to find a solution in the initial feasible search". Confirmed 2026-07-31 on HeteroTaperedCluster. |
+| F1 | `solve.py:379` `coarsify_demand` | The coarse demand is a weighted single slot (values like 4 or 6). The MILP's `total_demand_sat` is a {0,1} var (`milp_formulation.py:99`) pinned `== demand` (`:139`), so the model is **structurally infeasible**. It surfaces as "Unable to find a solution in the initial feasible search". Confirmed 2026-07-31 on HeteroTaperedCluster. |
 | F2 | `solve.py:288` `gurobi_level_solver` | Reads `best.per_chunk_flow_paths`, which is an LP attribute, and hard-codes `preserves_identity=False`. That routes MILP output into `assign_identities_free`, the LP's step A. |
 | F3 | `solve.py:476` `_lower` | The preserving branch asserts that the routing came from a memoized row (`_memoized_row(coarse)`). Nothing lets a *formulation* claim identity. |
 
@@ -258,7 +258,7 @@ Validation runs per tree. Fail loud on every one of these:
 * every destination cell of the chunk's class is reached.
 
 The last check matters because `dfs_remove_unnecessary_flows` **skips** a demand
-it cannot trace (`allgather.py:822`, a phantom same-epoch switch cycle) and only
+it cannot trace (`milp_formulation.py:822`, a phantom same-epoch switch cycle) and only
 logs a warning. That is tolerable for a flat run. In the hierarchy it is a
 silently missing delivery, so the adapter must turn it into an error.
 

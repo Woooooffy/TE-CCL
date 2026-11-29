@@ -1,0 +1,171 @@
+
+Gurobi 13.0.2 (mac64[arm]) logging started Sun Nov 29 16:35:09 2026
+
+Set parameter LogFile to value "Logs/Reduce_Scatter_MILP_SyCCLA100Clos16_11-nodes_8-chunks_4-epochs_0.042385453312423174-epochduration_ObjectiveType.LEXICOGRAPHIC_syccl_a100_16gpu_hierarchical_reduce_scatter_milp_holder_tierstop.log"
+Set parameter LogToConsole to value 0
+Set parameter OutputFlag to value 1
+Set parameter TimeLimit to value 7200
+Set parameter FeasibilityTol to value 0.0001
+Set parameter IntFeasTol to value 0.0001
+Set parameter OptimalityTol to value 0.0001
+Set parameter MIPGap to value 0.0001
+Set parameter Crossover to value -1
+Set parameter MIPFocus to value 1
+Set parameter Method to value -1
+Set parameter Heuristics to value 0.05
+Set parameter Presolve to value -1
+Set parameter SolutionLimit to value 2000000
+Set parameter PreSOS1BigM to value 1000000
+objective 2 (switch_chain) is a cost tier: stop at its floor 0, 7.6 s of pre-root NoRel search
+objective 2 (switch_chain) is the last tier: MIPGap 0.1, time limit 900 s, root LP Method 2
+Gurobi Optimizer version 13.0.2 build v13.0.2rc1 (mac64[arm] - Darwin 22.6.0 22G91)
+
+CPU model: Apple M2
+Thread count: 8 physical cores, 8 logical processors, using up to 8 threads
+
+Non-default parameters:
+SolutionLimit  2000000
+TimeLimit  7200
+FeasibilityTol  0.0001
+IntFeasTol  0.0001
+OptimalityTol  0.0001
+MIPFocus  1
+LogToConsole  0
+PreSOS1BigM  1000000
+
+Academic license 2766017 - for non-commercial use only - registered to wa___@mit.edu
+Optimize a model with 2270 rows, 2564 columns and 7648 nonzeros (Min)
+Model fingerprint: 0x1dc3117b
+Model has 4 linear objective coefficients
+Variable types: 4 continuous, 2560 integer (0 binary)
+Coefficient statistics:
+  Matrix range     [1e+00, 1e+00]
+  Objective range  [1e+00, 1e+00]
+  Bounds range     [1e+00, 1e+00]
+  RHS range        [1e+00, 2e+00]
+
+
+---------------------------------------------------------------------------
+Multi-objectives: starting optimization (min) with 2 objectives... 
+---------------------------------------------------------------------------
+
+Multi-objectives: applying initial presolve...
+---------------------------------------------------------------------------
+
+Presolve removed 1392 rows and 1104 columns
+Presolve time: 0.01s
+Presolved: 878 rows, 1460 columns, 4820 nonzeros
+---------------------------------------------------------------------------
+
+Multi-objectives: optimize objective 1 (makespan) ...
+---------------------------------------------------------------------------
+
+Presolve removed 0 rows and 321 columns
+Presolve time: 0.00s
+Presolved: 878 rows, 1139 columns, 4180 nonzeros
+Variable types: 0 continuous, 1139 integer (1139 binary)
+
+Root relaxation: objective -3.500000e+00, 225 iterations, 0.00 seconds (0.00 work units)
+
+    Nodes    |    Current Node    |     Objective Bounds      |     Work
+ Expl Unexpl |  Obj  Depth IntInf | Incumbent    BestBd   Gap | It/Node Time
+
+     0     0   -3.50000    0   81          -   -3.50000      -     -    0s
+H    0     0                      -2.0000000   -3.50000  75.0%     -    0s
+     0     0   -3.00000    0   59   -2.00000   -3.00000  50.0%     -    0s
+H    0     0                      -3.0000000   -3.00000  0.00%     -    0s
+     0     0   -3.00000    0   59   -3.00000   -3.00000  0.00%     -    0s
+
+Cutting planes:
+  Clique: 32
+  Relax-and-lift: 7
+
+Explored 1 nodes (613 simplex iterations) in 0.03 seconds (0.04 work units)
+Thread count was 8 (of 8 available processors)
+
+Solution count 2: -3 -2 
+No other solutions better than -3
+
+Optimal solution found (tolerance 1.00e-04)
+Best objective -3.000000000000e+00, best bound -3.000000000000e+00, gap 0.0000%
+---------------------------------------------------------------------------
+
+Multi-objectives: optimize objective 2 (switch_chain) ...
+---------------------------------------------------------------------------
+
+Loaded user MIP start with objective 48
+
+Presolve removed 561 rows and 996 columns
+Presolve time: 0.01s
+Presolved: 318 rows, 464 columns, 1532 nonzeros
+Variable types: 0 continuous, 464 integer (464 binary)
+Starting NoRel heuristic
+Elapsed time for NoRel heuristic: 5s (best bound 32)
+NoRel heuristic complete
+Root barrier log...
+
+Ordering time: 0.00s
+
+Barrier statistics:
+ AA' NZ     : 1.852e+03
+ Factor NZ  : 7.692e+03
+ Factor Ops : 2.048e+05 (less than 1 second per iteration)
+ Threads    : 1
+
+                  Objective                Residual
+Iter       Primal          Dual         Primal    Dual     Compl     Time
+   0   5.48491474e+02 -7.29264540e+01  1.70e+01 0.00e+00  1.14e+00     8s
+   1   9.23275469e+01 -5.38841253e+01  1.70e+00 9.99e-16  1.61e-01     8s
+   2   4.07677998e+01  6.12944148e+00  1.34e-01 6.66e-16  3.04e-02     8s
+   3   3.30650655e+01  2.55085268e+01  5.21e-03 4.44e-16  6.70e-03     8s
+   4   3.20232039e+01  3.19887194e+01  1.78e-15 5.55e-16  3.08e-05     8s
+   5   3.20000232e+01  3.19999887e+01  5.77e-15 8.88e-16  3.08e-08     8s
+   6   3.20000000e+01  3.20000000e+01  3.39e-15 6.66e-16  3.08e-11     8s
+
+Barrier solved model in 6 iterations and 7.81 seconds (6.97 work units)
+Optimal objective 3.20000000e+01
+
+
+Root crossover log...
+
+      34 DPushes remaining with DInf 0.0000000e+00                 8s
+       0 DPushes remaining with DInf 0.0000000e+00                 8s
+
+      84 PPushes remaining with PInf 0.0000000e+00                 8s
+       0 PPushes remaining with PInf 0.0000000e+00                 8s
+
+  Push phase complete: Pinf 0.0000000e+00, Dinf 0.0000000e+00      8s
+
+
+Root simplex log...
+
+Iteration    Objective       Primal Inf.    Dual Inf.      Time
+     121    3.2000000e+01   0.000000e+00   0.000000e+00      8s
+Crossover time: 0.00 seconds (0.00 work units)
+     121    3.2000000e+01   0.000000e+00   0.000000e+00      8s
+
+Root relaxation: objective 3.200000e+01, 121 iterations, 0.00 seconds (0.00 work units)
+
+    Nodes    |    Current Node    |     Objective Bounds      |     Work
+ Expl Unexpl |  Obj  Depth IntInf | Incumbent    BestBd   Gap | It/Node Time
+
+     0     0   32.00000    0   80   48.00000   32.00000  33.3%     -    7s
+     0     0          -    0        48.00000   44.00000  8.33%     -    7s
+
+Cutting planes:
+  Gomory: 16
+  Clique: 24
+  Zero half: 11
+  Relax-and-lift: 8
+
+Explored 1 nodes (225 simplex iterations) in 7.82 seconds (6.98 work units)
+Thread count was 8 (of 8 available processors)
+
+Solution count 1: 48 
+
+Optimal solution found (tolerance 1.00e-01)
+Best objective 4.800000000000e+01, best bound 4.400000000000e+01, gap 8.3333%
+
+---------------------------------------------------------------------------
+Multi-objectives: solved in 7.82 seconds (6.98 work units), solution count 2
+

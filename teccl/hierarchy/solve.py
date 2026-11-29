@@ -283,12 +283,18 @@ def cell_switch_copy(ctx: LevelContext, problem: "Subproblem") -> bool:
     """Whether a bottom cell's internal switch may multicast: the level copies
     (level_switch_copy) AND the switch is programmable. A copy is a forwarding decision -- the
     switch must be told to replicate -- so a self-routing NVSwitch cannot make one, which is the
-    same rule the MILP applies to network switches (AllGatherFormulation.copy_switches). Dropping
+    same rule the MILP applies to network switches (MILPFormulation.copy_switches). Dropping
     a requested copy is said once, so a per-level `switch_copy` list asking for NVSwitch multicast
     on a topology that declares its NVSwitches self-routing does not silently do something else."""
     if not level_switch_copy(ctx, problem.depth):
         return False
     topo = problem.topology
+    instance = getattr(getattr(ctx, "user_input", None), "instance", None)
+    if getattr(instance, "reduction_dual", False):
+        # The dual of a reduction: a cell switch's copy is, mirrored, an in-switch merge (NVLS
+        # reduce), so it may copy only if it can reduce (teccl/reduction_design.md, 5.1).
+        # Otherwise partials go unicast to a GPU and merge there.
+        return bool(getattr(topo, "reducing_switch_indices", ()))
     if set(getattr(topo, "programmable_switch_indices", topo.switch_indices)):
         return True
     if not getattr(ctx, "warned_switch_copy", False):
@@ -332,7 +338,13 @@ def gurobi_level_solver(problem: Subproblem, ctx: LevelContext, mapping, demand_
             "(milp_routing.coarsify_demand_preserving), not the LP's weighted slot")
         milp_demand, demand_tensor = demand_tensor, demand_tensor.tensor
     if demand_tensor is not None:
-        topo.demand_override = demand_tensor
+        # Tagged with what its entries are: an LP level's single weighted slot holds aggregate
+        # VOLUMES (so no per-identity question, e.g. "can copying help here", has an answer),
+        # a MILP level's preserving tensor holds identities (teccl/reduction_design.md, 3.2).
+        import numpy as np
+        from teccl.solvers.demand import Demand
+        topo.demand_override = Demand(np.asarray(demand_tensor),
+                                      volumes=(formulation == Formulation.LP))
     ui = copy.deepcopy(ctx.user_input)
     # Always a scalar, always explicit: a level must not fall through to the FLAT per-collective
     # default (TECCLSolver._resolve_formulation: ALLGATHER -> MILP), which is how a hierarchical
@@ -647,6 +659,8 @@ class _CellView:
         declared = getattr(parent, "programmable_switch_indices", None)
         self.programmable_switch_indices = [
             sw for sw in self.switch_indices if declared is None or sw in set(declared)]
+        reducing = set(getattr(parent, "reducing_switch_indices", ()) or ())
+        self.reducing_switch_indices = [sw for sw in self.switch_indices if sw in reducing]
         self.passive_indices = [i for i in range(n) if i not in members]
         self.chunk_size = parent.chunk_size
         self.cells = []
@@ -694,7 +708,8 @@ def solve_hierarchical(topology: Topology, user_input, collective, num_chunks: i
                        prefix: str = "hierarchical", fine_demand=None,
                        solve_flat_hook=None, debug: bool = False,
                        report=None, level_chunk: Optional[int] = None,
-                       write_outputs: bool = False) -> Tuple[Dict, LevelSolution]:
+                       write_outputs: bool = False,
+                       left_shift: bool = False) -> Tuple[Dict, LevelSolution]:
     """Solve `topology` hierarchically and return `(flat schedule dict, LevelSolution)`.
 
     The returned schedule is an ORDINARY flat schedule on the fine topology -- ncclize consumes it
@@ -708,6 +723,9 @@ def solve_hierarchical(topology: Topology, user_input, collective, num_chunks: i
     solve_flat_hook: how to reach a real formulation. Defaults to `gurobi_level_solver`; pass a stub
                      to keep a run Gurobi-free.
     report:          optional callback(res, flows, fine, coarse_epoch) for the drivers' narration.
+    left_shift:      re-time the stitched schedule before it is serialized (teccl/retime.py; see
+                     flat_schedule.build_flat_schedule). Applies to the final schedule only -- the
+                     levels' own timing is what the stitch lays out.
     """
     assert topology.cells, (
         "topology declares no cells, so there is no hierarchy to solve. Override "
@@ -744,7 +762,7 @@ def solve_hierarchical(topology: Topology, user_input, collective, num_chunks: i
     info, _records = build_flat_schedule(
         res, solution.flows, topology, fine_demand, coarse_epoch,
         getattr(collective, "name", str(collective)).lower(),
-        grid=(solution.delta, solution.rounds_per_epoch))
+        grid=(solution.delta, solution.rounds_per_epoch), left_shift=left_shift)
     if write_outputs:
         from teccl.sends import schedule_json
         with open(f"Schedules/{prefix}_flat.json", "w") as f:

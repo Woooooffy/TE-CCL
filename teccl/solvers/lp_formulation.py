@@ -376,7 +376,7 @@ class LPFormulation(BaseFormulation):
         equalize flow at full per-source / per-neighbor / per-epoch granularity. Enforcing
         it on consecutive pairs (a, b) of a group makes the whole group equal.
 
-        This is the LP analog of allgather.py::add_symmetry_constraints, but strictly
+        This is the LP analog of milp_formulation.py::add_symmetry_constraints, but strictly
         stronger: summing these per-neighbor equalities over neighbors and sources recovers
         that method's aggregate Sigma flow_i == Sigma flow_j, so it preserves exactly what
         the original constraint enforced and adds the resolution that actually pins the
@@ -1156,9 +1156,9 @@ class LPFormulation(BaseFormulation):
         # build the right collective instead of assuming alltoall.
         collective = self.user_input.instance.collective
         flow_str_info["0-Collective"] = collective.name.lower()
-        if collective in (Collective.GATHER, Collective.BROADCAST):
+        if self.demand_spec.root is not None:
             # Rooted collectives need the root GPU index to reconstruct the collective.
-            flow_str_info["0-Root"] = self.user_input.instance.root
+            flow_str_info["0-Root"] = self.demand_spec.root
         flow_str_info["1-Epoch_Duration"] = self.epoch_duration
         flow_str_info["2-Expected_Epoch_Duration"] = self.expected_epoch_duration
         flow_str_info["3-Epochs_Required"] = self.find_demand_satisfied_k() + 1

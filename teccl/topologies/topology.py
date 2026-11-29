@@ -74,6 +74,16 @@ class Topology(ABC):
             else self.default_programmable_switch_indices())
         assert set(self.programmable_switch_indices) <= set(self.switch_indices), \
             "programmable_switch_indices must be a subset of switch_indices"
+        # Switches that can reduce in the network, and what a reduction may use there
+        # (TopologyParams.reducing_switch_indices; teccl/reduction_design.md, section 5). A
+        # reduction is a forwarding decision too, so reducing switches are programmable ones.
+        self.reducing_switch_indices: List[int] = sorted(
+            getattr(topo_input, "reducing_switch_indices", None) or ())
+        assert set(self.reducing_switch_indices) <= set(self.programmable_switch_indices), \
+            "reducing_switch_indices must be a subset of programmable_switch_indices"
+        self.reduce_state_gb = getattr(topo_input, "reduce_state_gb", None)
+        self.reduce_max_fanin = getattr(topo_input, "reduce_max_fanin", None)
+        self.reduce_throughput = getattr(topo_input, "reduce_throughput", None)
         self._build_port_map()
         self.build_hierarchy()
 

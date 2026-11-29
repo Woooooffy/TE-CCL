@@ -1,0 +1,41 @@
+{
+    "_comment": "Hierarchical ReduceScatter on ForestColl's 2-box DGX A100 testbed (2 x 8 GPUs, each GPU with its own 25 GB/s IB uplink, even NICs on ib0 and odd on ib1), the testbed of ForestColl's Figure 11 ReduceScatter, with an LP coarse level (the MILP coarse level cannot be lowered here yet; see forestcoll_a100_16gpu_hierarchical_reduce_scatter_milp_holder.json). Solved as its dual on the transposed (= the same, symmetric) topology, mirrored and left-shifted into \"11-Reduces\" (teccl/reduction.py). No switch reduces (switch_copy false: the LP cannot copy), so partials merge at GPUs.",
+    "_expected": "8 merged partials per box over its 8 x 25 GB/s IB uplinks: 0.04 s at the network level, plus the NVLink aggregation inside each box. num_epochs -1: the LP sizes its own horizon.",
+    "TopologyParams": {
+        "topo_file": "teccl/topologies/forestcoll_a100_16gpu.topo",
+        "name": "ForestCollA100x2",
+        "chassis": 1,
+        "chunk_size": 1
+    },
+    "GurobiParams": {
+        "time_limit": 2,
+        "output_flag": 1,
+        "log_to_console": 0,
+        "log_file": "_forestcoll_a100_16gpu_hierarchical_reduce_scatter_lp",
+        "mip_gap": 0.0001,
+        "mip_focus": 1,
+        "feasibility_tol": 0.0001,
+        "intfeas_tol": 0.0001,
+        "optimality_tol": 0.0001
+    },
+    "InstanceParams": {
+        "collective": 5,
+        "formulation": 2,
+        "num_chunks": 1,
+        "epoch_type": 2,
+        "epoch_multiplier": 1,
+        "epoch_duration": -1,
+        "num_epochs": -1,
+        "alpha_threshold": 0.1,
+        "switch_copy": false,
+        "switch_pipeline": true,
+        "symmetry": false,
+        "switch_no_drop": true,
+        "objective_type": 6,
+        "solution_method": 1,
+        "hierarchical": true,
+        "hierarchy_prefix": "forestcoll_a100_16gpu_hierarchical_reduce_scatter_lp",
+        "hierarchy_side_outputs": true,
+        "schedule_output_file": "Schedules/forestcoll_a100_16gpu_hierarchical_reduce_scatter_lp_flat.json"
+    }
+}

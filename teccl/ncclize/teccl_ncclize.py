@@ -53,11 +53,12 @@ REMOTE_PACING_GATES = os.environ.get('TECCL_REMOTE_PACING_GATES', '1').lower() n
 
 try:                                  # sibling modules; this file runs both as a script
     from port_split import unqualify_path_key                            # noqa: E402
-    from routes import Tree, first_hop, is_tree, last_hop, receivers_of, route_links  # noqa: E402
+    from routes import (ReduceTree, Tree, first_hop, is_reduce_tree, is_tree,  # noqa: E402
+                        last_hop, receivers_of, route_links)
 except ImportError:                   # ... and as part of the teccl package
     from teccl.ncclize.port_split import unqualify_path_key
-    from teccl.ncclize.routes import (Tree, first_hop, is_tree, last_hop, receivers_of,
-                                      route_links)
+    from teccl.ncclize.routes import (ReduceTree, Tree, first_hop, is_reduce_tree, is_tree,
+                                      last_hop, receivers_of, route_links)
 
 FLOW_RE = re.compile(
     r'Chunk (\d+) from (\d+) traveled over (\d+)->(\d+)'
@@ -145,7 +146,7 @@ def parse_flows(schedule, collective_name='allgather', port_qualify=None, gpu_ra
     - flow_completion_epochs maps (step_idx, global_chunk_id, src, dst) -> the
       raw epoch by which dst actually holds the chunk. For a flow relayed through
       switches, "in epoch N" in a 7-Flows line is only the *start* epoch (see
-      chunk_flow_path_to_string() in teccl/solvers/allgather.py), so a relayed
+      _segment() in teccl/solvers/milp_formulation.py), so a relayed
       flow's true completion can be several epochs later; it is read from the
       "8-Chunk paths" section's "met by epoch E" rather than assumed to be one
       epoch per hop, which only holds at zero link latency. Used to place a recv
@@ -322,7 +323,7 @@ def _segment_volume(match):
 
 def detect_collective(schedule):
     """Return the collective a schedule solves: 'alltoall', 'allgather',
-    'gather' or 'broadcast'.
+    'gather', 'broadcast', 'reduce_scatter' or 'reduce'.
 
     This is the collective *identity* (which pre/postconditions and chunk
     addressing apply), independent of the *format* the schedule is written in
@@ -431,7 +432,7 @@ def _send_uplink(key):
     split uplink would collapse to one None and the pool would over-serialize.
     """
     _step, src, _dst, path_key = key
-    first_switch, first_cable = first_hop(path_key)
+    first_switch, first_cable = first_hop(path_key, sender=src)
     return (src, first_switch, first_cable)
 
 
@@ -669,6 +670,12 @@ def unpinned_sends(paced_sends, gates):
 
     Returns a sorted list of (gpu, start_epoch) for the sends nothing pins.
     """
+    return sorted({(key[1], paced_sends[key][0]) for key in unpinned_keys(paced_sends, gates)})
+
+
+def unpinned_keys(paced_sends, gates):
+    """The send keys behind `unpinned_sends`: every paced send with start > 0 that no emitted
+    gate's producer lands exactly at."""
     landing = {}
     for key, (_start, finish) in paced_sends.items():
         step, src, dst, path_key = key
@@ -682,8 +689,29 @@ def unpinned_sends(paced_sends, gates):
         if at is not None and at == paced_sends[consumer][0]:
             pinned.add(consumer)
 
-    return sorted({(key[1], start) for key, (start, _f) in paced_sends.items()
-                   if start > 0 and key not in pinned})
+    return {key for key, (start, _f) in paced_sends.items() if start > 0 and key not in pinned}
+
+
+def split_data_held(paced_sends, gates, data_ready):
+    """`unpinned_sends`, split by whether the send is still held by its DATA.
+
+    A paced send no gate pins has no paced clock at its start. If its data reaches its sender
+    exactly at that start, though, it is not free to fire early: its data dependency (the recv of
+    that data) holds it, and it fires when the data lands -- on schedule, as long as the hop that
+    delivers the data runs on schedule. That hop is UNPACED (a paced delivery landing at the start
+    would have pinned the send already, P3), typically an intra-cell staging transfer, so the send
+    is held by ordering rather than by a clock: the right thing to report separately, not as a
+    send that fires early.
+
+    `data_ready` maps a send key to the set of epochs its data reaches its sender (one per record
+    behind the key; a key is held only if every record behind it is). Returns
+    (early, held): sorted (gpu, start) pairs for the sends nothing holds, and for the ones only
+    their data holds.
+    """
+    unpinned = unpinned_keys(paced_sends, gates)
+    held = {k for k in unpinned if data_ready.get(k) == {paced_sends[k][0]}}
+    view = lambda keys: sorted({(k[1], paced_sends[k][0]) for k in keys})
+    return view(unpinned - held), view(held)
 
 
 def parse_flows_lp(schedule, collective_name, port_qualify=None, gpu_ranks=None):
@@ -1067,9 +1095,17 @@ def parse_sends(schedule, collective_name, port_qualify=None, gpu_ranks=None, mu
     # epoch -> {(chunk_id, src, dst): None}, insertion-ordered: records are written in first-use
     # order, so a schedule without copy reproduces parse_flows_lp()'s order and hence its XML.
     by_epoch = defaultdict(dict)
-    entries = []   # (epoch, chunk_id, src, dst, route, completion, rate, peer, span)
+    entries = []   # (epoch, chunk_id, src, dst, route, completion, rate, peer, span, data_ready)
+    # (origin, label, gpu) -> the first epoch that gpu holds the data, over every record (paced
+    # or not): when a send's data reaches its sender, for the pacing report's data-held split.
+    lands = {}
+    for rec in records:
+        for b in rec['branches']:
+            k = (rec['from'], rec['chunk'], b['to'])
+            lands[k] = min(lands.get(k, b['ready']), b['ready'])
     for rec in records:
         sender, epoch, label, origin = rec['sender'], rec['epoch'], rec['chunk'], rec['from']
+        data_ready = 0 if sender == origin else lands.get((origin, label, sender))
         src = rank_map[sender]
         branches = rec['branches']
         if multicast and len(branches) > 1:
@@ -1091,7 +1127,7 @@ def parse_sends(schedule, collective_name, port_qualify=None, gpu_ranks=None, mu
             chunk_id = chunk_id_of(label, origin)
             by_epoch[epoch][(chunk_id, src, dst)] = None
             entries.append((epoch, chunk_id, src, dst, route, b['ready'], rec['rate'],
-                            dst if peer is None else peer, rec['span']))
+                            dst if peer is None else peer, rec['span'], data_ready))
 
     sorted_epochs = sorted(by_epoch)
     steps_in_order = [list(by_epoch[epoch]) for epoch in sorted_epochs]
@@ -1100,8 +1136,9 @@ def parse_sends(schedule, collective_name, port_qualify=None, gpu_ranks=None, mu
     flow_path_keys, flow_completion_epochs, flow_rates, paced_sends = {}, {}, {}, {}
     # As in parse_flows_lp(): a schedule with no rate anywhere is a flat one, still paced, at one
     # epoch per send; in a schedule that HAS rates, a send without one is deliberately unpaced.
-    flat = all(rate is None for *_, rate, _peer, _span in entries)
-    for epoch, chunk_id, src, dst, route, ready, rate, peer, span in entries:
+    flat = all(rate is None for *_, rate, _peer, _span, _data in entries)
+    send_data = defaultdict(set)   # paced send key -> when its data reaches its sender
+    for epoch, chunk_id, src, dst, route, ready, rate, peer, span, data_ready in entries:
         step_idx = epoch_to_step_idx[epoch]
         key = (step_idx, chunk_id, src, dst)
         flow_path_keys[key] = route
@@ -1112,27 +1149,224 @@ def parse_sends(schedule, collective_name, port_qualify=None, gpu_ranks=None, mu
                 raise ValueError(f'Flow {src}->{dst} chunk {chunk_id} at step {step_idx} carries '
                                  f'two different rates ({prev} and {rate}).')
             paced_sends[(step_idx, src, peer, route)] = (epoch, epoch + span)
+            send_data[(step_idx, src, peer, route)].add(data_ready)
         elif flat:
             paced_sends[(step_idx, src, peer, route)] = (epoch, epoch + 1)
+            send_data[(step_idx, src, peer, route)].add(data_ready)
 
     # Remote (P4) gates follow the legacy parser of the same format: parse_flows_lp() derives them,
     # the flat MILP path (parse_flows) never did. Kept so each format's XML is unchanged.
     remote = REMOTE_PACING_GATES and schedule.get('0-Formulation') != 'MILP'
     pacing_gates = _finish_before_start_gates(paced_sends, remote_gates=remote)
-    early = unpinned_sends(paced_sends, pacing_gates)
+    early, held = split_data_held(paced_sends, pacing_gates, send_data)
     if early:
         print(f'[ncclize] pacing: {len(early)} of {len(paced_sends)} paced sends are not pinned to '
               f'their epoch by any gate -- they will fire early [(gpu, epoch)]: {early[:8]}')
-    elif not paced_sends:
+    if held:
+        print(f'[ncclize] pacing: {len(held)} of {len(paced_sends)} paced sends have no gate but '
+              f'start exactly when their data lands over an unpaced hop -- held by that data '
+              f'dependency, on time as long as the hop is [(gpu, epoch)]: {held[:8]}')
+    if not paced_sends:
         print('[ncclize] pacing: no paced sends, so no gates -- every send fires as soon as its '
               'data dependency allows')
-    else:
+    elif not early and not held:
         print(f'[ncclize] pacing: all {len(paced_sends)} paced sends are pinned to their epoch by '
               f'a gate landing exactly at their start')
 
     return (num_nodes, factor, steps_in_order, flow_path_keys, switch_rank_map,
             sorted_epochs, flow_completion_epochs, flow_rates, root_dense,
             pacing_gates, rank_map, participants)
+
+
+REDUCING_COLLECTIVES = ('reduce_scatter', 'reduce')
+
+
+def parse_reduces(schedule, collective_name, port_qualify=None, gpu_ranks=None, merge=True):
+    """Parse a reduction's "11-Reduces" section (teccl/reduction.py) into parse_sends()'s tuple.
+
+    A record is {chunk, from, receiver, ready, span, rate, volume, legs: [{from, via, epoch}]}:
+    the shard is (`from` = its owner, `chunk` = its label), each leg is one contributor streaming
+    its current partial sum toward `receiver`, which holds the merged partial from `ready`. The
+    schedule's times are already forward (the mirror happened in the solver's output step).
+
+    Every leg becomes one taccl send of the shard's ADDRESS from the contributor to the receiver
+    (taccl_collectives.reduce_scatter / reduce: a shard is one address, each GPU's contribution
+    one chunk at it, and check_implements' union proves every contribution reaches its owner).
+
+    A record with several legs is an IN-SWITCH reduction: the legs meet at reducing switches,
+    which sum them, and the receiver takes ONE merged stream (teccl/reduction_design.md 8.3).
+    Every leg of it gets the record's `routes.ReduceTree` as its path key, which ncclize turns
+    into one send per contributor and ONE receive at the receiver whose peer is the contributor
+    tuple (`recv="c1,c2"` in the XML). `merge=False` gives each leg its own unicast key instead:
+    the receiver then takes every partial itself (same-step fan-in at the GPU), which any runtime
+    can execute but which carries the legs' partials separately over the links after the merge
+    point -- the reduction counterpart of --no-multicast.
+
+    Addresses: ReduceScatter's shard of owner rank r, label j is r * factor + j; Reduce has one
+    owner (the root), so the label alone. Pacing windows are (leg epoch, leg epoch + span), the
+    occupancy of the leg's first link, exactly as parse_sends reads a send's.
+    """
+    if collective_name not in REDUCING_COLLECTIVES:
+        raise ValueError(f'"11-Reduces" in a {collective_name!r} schedule')
+    records = schedule['11-Reduces']
+    raw_ids, switch_raw_ids, owners, contributors = set(), set(), set(), set()
+    for rec in records:
+        if len({leg['epoch'] for leg in rec['legs']}) > 1:
+            raise ValueError(f'reduce record {rec} has legs in different epochs; the legs of a '
+                             f'merge stream together (the mirror of one multicast send)')
+        if abs(rec['volume'] - 1.0) > 1e-9:
+            raise ValueError(f'"11-Reduces" record {rec} carries volume {rec["volume"]}; the '
+                             f'section is only defined for whole (sub-)chunk reductions')
+        owners.add(rec['from'])
+        raw_ids.update((rec['from'], rec['receiver']))
+        for leg in rec['legs']:
+            raw_ids.add(leg['from'])
+            contributors.add(leg['from'])
+            switch_raw_ids.update(leg['via'])
+
+    rank_map, num_nodes = _rank_space(raw_ids, gpu_ranks, 'parse_reduces')
+    switch_rank_map = {raw: idx for idx, raw in enumerate(sorted(switch_raw_ids))}
+    participants = sorted(owners | contributors)
+    root_dense = None
+    if collective_name == 'reduce':
+        root_raw = schedule.get('0-Root')
+        if root_raw is None or root_raw not in rank_map:
+            raise ValueError(f"reduce schedule has no usable '0-Root' ({root_raw})")
+        root_dense = rank_map[root_raw]
+    factor = max(rec['chunk'] for rec in records) + 1 if records else 1
+
+    def address(owner_raw, label):
+        if collective_name == 'reduce':
+            return label
+        return rank_map[owner_raw] * factor + label
+
+    def route_key(sender, receiver, via, origin, label, epoch):
+        key = tuple(via) if via else None
+        if port_qualify is not None:
+            key = port_qualify(sender, receiver, key, origin, label, epoch)
+        return key
+
+    # When a contributor's partial is complete: the last landing of a partial addressed to it.
+    complete = defaultdict(int)
+    for rec in records:
+        k = (rec['from'], rec['chunk'], rec['receiver'])
+        complete[k] = max(complete[k], rec['ready'])
+
+    by_epoch = defaultdict(dict)
+    entries = []   # (epoch, addr, src, dst, route, completion, rate, span, data_ready)
+    for rec in records:
+        owner, label, legs = rec['from'], rec['chunk'], rec['legs']
+        dst = rank_map[rec['receiver']]
+        addr = address(owner, label)
+        if merge and len(legs) > 1:
+            if port_qualify is not None and any(
+                    route_key(leg['from'], rec['receiver'], leg['via'], owner, label, leg['epoch'])
+                    != (tuple(leg['via']) or None) for leg in legs):
+                raise NotImplementedError(
+                    f'in-switch reduction {rec} crosses a port-split link; splitting a merge '
+                    f'across cables is not supported (teccl/reduction_design.md 8.3)')
+            tree = ReduceTree(tuple(sorted((rank_map[leg['from']], tuple(leg['via']))
+                                           for leg in legs)))
+            routes = [tree] * len(legs)
+        else:
+            routes = [route_key(leg['from'], rec['receiver'], leg['via'], owner, label,
+                                leg['epoch']) for leg in legs]
+        for leg, route in zip(legs, routes):
+            sender, epoch = leg['from'], leg['epoch']
+            src = rank_map[sender]
+            by_epoch[epoch][(addr, src, dst)] = None
+            entries.append((epoch, addr, src, dst, route, rec['ready'], rec['rate'], rec['span'],
+                            complete.get((owner, label, sender), 0)))
+
+    sorted_epochs = sorted(by_epoch)
+    steps_in_order = [list(by_epoch[epoch]) for epoch in sorted_epochs]
+    epoch_to_step_idx = {epoch: idx for idx, epoch in enumerate(sorted_epochs)}
+
+    flow_path_keys, flow_completion_epochs, flow_rates, paced_sends = {}, {}, {}, {}
+    flat = all(rate is None for *_, rate, _span, _data in entries)
+    send_data = defaultdict(set)
+    for epoch, addr, src, dst, route, ready, rate, span, data_ready in entries:
+        step_idx = epoch_to_step_idx[epoch]
+        key = (step_idx, addr, src, dst)
+        if key in flow_path_keys:
+            raise ValueError(f'two reductions of address {addr} from {src} to {dst} in one '
+                             f'epoch {epoch}; a node streams its partial of a shard once')
+        flow_path_keys[key] = route
+        flow_completion_epochs[key] = ready
+        if rate is not None:
+            flow_rates[key] = rate
+            paced_sends[(step_idx, src, dst, route)] = (epoch, epoch + span)
+            send_data[(step_idx, src, dst, route)].add(data_ready)
+        elif flat:
+            paced_sends[(step_idx, src, dst, route)] = (epoch, epoch + 1)
+            send_data[(step_idx, src, dst, route)].add(data_ready)
+
+    # Each leg of a merge is a send of its own (one entry in the SEND pool, finishing at
+    # epoch + span) and one arrival at the receiver, whose single merged recv is indexed under
+    # every leg's mirror key (taccl_ncclize._realize_pacing_gates).
+    remote = REMOTE_PACING_GATES and schedule.get('0-Formulation') != 'MILP'
+    pacing_gates = _finish_before_start_gates(paced_sends, remote_gates=remote)
+    early, held = split_data_held(paced_sends, pacing_gates, send_data)
+    if early:
+        print(f'[ncclize] pacing: {len(early)} of {len(paced_sends)} paced reductions are not '
+              f'pinned to their epoch by any gate -- they will fire early [(gpu, epoch)]: '
+              f'{early[:8]}')
+    if held:
+        print(f'[ncclize] pacing: {len(held)} of {len(paced_sends)} paced reductions are held '
+              f'only by their data [(gpu, epoch)]: {held[:8]}')
+    if paced_sends and not early and not held:
+        print(f'[ncclize] pacing: all {len(paced_sends)} paced reductions are pinned to their '
+              f'epoch by a gate landing exactly at their start')
+
+    return (num_nodes, factor, steps_in_order, flow_path_keys, switch_rank_map,
+            sorted_epochs, flow_completion_epochs, flow_rates, root_dense,
+            pacing_gates, rank_map, participants)
+
+
+def _reduce_tree_entries(flow_id, dst, tree, rank_map, entries, physical_port, raw_gpu,
+                         topology):
+    """build_switch_routes for one in-switch reduction: fill `entries` (switch -> flow -> entry)
+    and return the flow's `flows` record. Every programmed switch on the tree forwards to its one
+    next programmed switch (or the receiver); one where streams meet also gets a 'reduce' block.
+    A predecessor is the previous PROGRAMMED switch or the contributor GPU, chained past
+    self-routing switches as for a send; its in-port is the raw wire it arrives on, which faces
+    the node just before this switch on the raw path."""
+    raw_dst = None if raw_gpu is None else raw_gpu.get(dst)
+    for sw in tree.merges():
+        if sw not in rank_map:
+            raise ValueError(f'flow {flow_id} (in-switch reduction into gpu {dst}) merges at '
+                             f'switch {sw}, which takes no forwarding program; it cannot be told '
+                             f'to reduce')
+    for contributor, raw_key in tree.legs:
+        kept = [(i, rank_map[s]) for i, s in enumerate(raw_key) if s in rank_map]
+        raw_src = None if raw_gpu is None else raw_gpu.get(contributor)
+        prev = ('gpu', contributor)
+        for n, (orig_idx, switch) in enumerate(kept):
+            entry = entries[switch][flow_id]
+            is_last = n == len(kept) - 1
+            entry['next_hops'].add(('gpu', dst) if is_last else ('switch', kept[n + 1][1]))
+            red = entry.setdefault('reduce', {'from': set(), 'in_ports': set()})
+            red['from'].add(prev)
+            if physical_port is not None and raw_dst is not None and raw_src is not None:
+                raw_path = (raw_src, *raw_key, raw_dst)
+                here = orig_idx + 1                       # this switch's index in raw_path
+                out_port = physical_port(raw_key[orig_idx], raw_path[here + 1], 0)
+                in_port = physical_port(raw_key[orig_idx], raw_path[here - 1], 0)
+                if out_port is not None:
+                    entry['ports'].add(out_port)
+                if in_port is not None:
+                    red['in_ports'].add(in_port)
+            prev = ('switch', switch)
+    # Only a switch where streams MEET reduces; elsewhere the stream just passes.
+    for switch in {rank_map[s] for _c, legs in tree.legs for s in legs if s in rank_map}:
+        entry = entries[switch][flow_id]
+        if len(entry['reduce']['from']) < 2:
+            del entry['reduce']
+        elif len(entry['next_hops']) != 1:
+            raise AssertionError(f'flow {flow_id}: merged stream at switch {switch} leaves toward '
+                                 f'{sorted(entry["next_hops"])}')
+    return {'dst_gpu': dst, 'legs': [{'src_gpu': c, 'switches': list(sw)}
+                                     for c, sw in tree.legs]}
 
 
 def build_switch_routes(flow_manifest, switch_rank_map, programmable_switches=None,
@@ -1164,10 +1398,20 @@ def build_switch_routes(flow_manifest, switch_rank_map, programmable_switches=No
     where each copy goes, in the dense numbering used elsewhere ({'type': 'gpu'|'switch', 'id'});
     it is debug, a reader can check any port against it.
 
+    An IN-SWITCH REDUCTION (a routes.ReduceTree, teccl/reduction_design.md 8.3) is a flow too:
+    its `flows` entry is {'dst_gpu', 'legs': [{'src_gpu', 'switches'}]}, the switch path from every
+    contributor, and every switch on it forwards the (merged) stream to its one next hop. A switch
+    where two or more of the tree's streams meet also carries
+    'reduce': {'expected': n, 'from': [the n predecessors], 'in_ports': [their ports]}: it sums
+    the n streams arriving on those ports and forwards ONE on 'ports'. 'in_ports' is load-bearing
+    like 'ports' (and omitted with it); 'from' is debug. A merge at a switch that takes no
+    program is refused, as a multicast branching at one is.
+
     Returns {'format': 2,
              'switch_id_map': {switch_id_str: raw_node_id},
-             'flows': {flow_id_str: {'src_gpu', 'branches': [{'dst_gpu', 'switches'[, 'cables']}]}},
-             'switches': {switch_id_str: {flow_id_str: {'ports', 'next_hops'}}}}.
+             'flows': {flow_id_str: {'src_gpu', 'branches': [{'dst_gpu', 'switches'[, 'cables']}]}
+                                  | {'dst_gpu', 'legs': [{'src_gpu', 'switches'}]}},
+             'switches': {switch_id_str: {flow_id_str: {'ports', 'next_hops'[, 'reduce']}}}}.
     """
     # Rank over the switches this table actually covers, so its ids stay dense 0..k-1 rather than
     # inheriting holes where a filtered-out switch sat.
@@ -1184,7 +1428,10 @@ def build_switch_routes(flow_manifest, switch_rank_map, programmable_switches=No
     entries = defaultdict(lambda: defaultdict(lambda: {'ports': set(), 'next_hops': set()}))
     for record in flow_manifest:
         flow_id, src, path_key = record['flow_id'], record['src'], record['path_key']
-        route = (src, path_key) if is_tree(path_key) else (src, record['dst'], path_key)
+        if is_reduce_tree(path_key):
+            route = (record['dst'], path_key)
+        else:
+            route = (src, path_key) if is_tree(path_key) else (src, record['dst'], path_key)
         # The bijection, both directions: one route per id, one id per route.
         if route_of_id.setdefault(flow_id, route) != route:
             raise AssertionError(f'flow id {flow_id} names two routes: {route_of_id[flow_id]} '
@@ -1194,6 +1441,12 @@ def build_switch_routes(flow_manifest, switch_rank_map, programmable_switches=No
                                  f'{flow_id}')
         if flow_id in flows:
             continue            # the same route in another epoch/chunk: identical forwarding
+
+        if is_reduce_tree(path_key):
+            flows[flow_id] = _reduce_tree_entries(
+                flow_id, record['dst'], path_key, rank_map, entries, physical_port, raw_gpu,
+                topology)
+            continue
 
         if is_tree(path_key):
             branches = [(receiver, switches, None) for receiver, switches in path_key.branches]
@@ -1279,6 +1532,12 @@ def build_switch_routes(flow_manifest, switch_rank_map, programmable_switches=No
         if entry['ports']:
             out['ports'] = sorted(entry['ports'])
         out['next_hops'] = [{'type': t, 'id': i} for t, i in sorted(entry['next_hops'])]
+        if 'reduce' in entry:
+            red = entry['reduce']
+            out['reduce'] = dict({'expected': len(red['from']),
+                                  'from': [{'type': t, 'id': i} for t, i in sorted(red['from'])]},
+                                 **({'in_ports': sorted(red['in_ports'])}
+                                    if red['in_ports'] else {}))
         return out
 
     return {
@@ -1302,6 +1561,9 @@ def check_switch_routes(routes):
     dense_of = {raw: d for d, raw in raw_of.items()}
     table = routes['switches']
     for fid, flow in routes['flows'].items():
+        if 'legs' in flow:
+            _check_reduce_flow(fid, flow, dense_of, table)
+            continue
         want_gpus, want_switches = set(), set()
         firsts = set()
         for b in flow['branches']:
@@ -1334,6 +1596,55 @@ def check_switch_routes(routes):
                 f'flow {fid}: the table reaches gpus {sorted(got_gpus)} via switches '
                 f'{sorted(got_switches)}, but the route is gpus {sorted(want_gpus)} via switches '
                 f'{sorted(want_switches)}')
+
+
+def _check_reduce_flow(fid, flow, dense_of, table):
+    """check_switch_routes for an in-switch reduction: from every contributor, following the one
+    next hop per switch reaches the receiver through exactly the leg's programmed switches; a
+    switch reduces exactly where the legs meet, expecting one stream per distinct predecessor,
+    and with as many in_ports as streams when ports are present."""
+    preds = defaultdict(set)
+    for leg in flow['legs']:
+        kept = [dense_of[s] for s in leg['switches'] if s in dense_of]
+        prev = ('gpu', leg['src_gpu'])
+        for sw in kept:
+            preds[sw].add(prev)
+            prev = ('switch', sw)
+        walked, sw = [], kept[0] if kept else None
+        while sw is not None:
+            walked.append(sw)
+            entry = table.get(str(sw), {}).get(fid)
+            if entry is None:
+                raise AssertionError(f'flow {fid} reaches switch {sw}, which has no entry for it')
+            if len(entry['next_hops']) != 1:
+                raise AssertionError(f'flow {fid} (a reduction) leaves switch {sw} toward '
+                                     f'{entry["next_hops"]}; a merged stream has one next hop')
+            hop = entry['next_hops'][0]
+            if hop['type'] == 'gpu':
+                if hop['id'] != flow['dst_gpu']:
+                    raise AssertionError(f'flow {fid} lands on gpu {hop["id"]}, not its receiver '
+                                         f'{flow["dst_gpu"]}')
+                sw = None
+            else:
+                sw = hop['id']
+            if len(walked) > len(table) + 1:
+                raise AssertionError(f'flow {fid} loops through switches {walked}')
+        if walked != kept:
+            raise AssertionError(f'flow {fid}: contributor {leg["src_gpu"]} follows switches '
+                                 f'{walked} through the table, but its leg is {kept}')
+    for sw, p in preds.items():
+        entry = table[str(sw)][fid]
+        red = entry.get('reduce')
+        if len(p) < 2:
+            if red is not None:
+                raise AssertionError(f'flow {fid} reduces at switch {sw}, where one stream passes')
+            continue
+        if red is None or red['expected'] != len(p):
+            raise AssertionError(f'flow {fid} at switch {sw}: {len(p)} streams meet, but the entry '
+                                 f'expects {None if red is None else red["expected"]}')
+        if 'in_ports' in red and len(red['in_ports']) != len(p):
+            raise AssertionError(f'flow {fid} at switch {sw}: {len(red["in_ports"])} in_ports for '
+                                 f'{len(p)} streams')
 
 
 class TeCCLTopology:
@@ -1444,7 +1755,7 @@ def _build_collective(collective_name, num_nodes, root_dense, participants=None)
     plain collective, so the ordinary full-participation path is unchanged.
     """
     from taccl_collectives import (allgather, allgather_subset, alltoall, alltoall_subset,
-                                   broadcast, gather)
+                                   broadcast, gather, reduce, reduce_scatter)
 
     partial = participants is not None and len(participants) < num_nodes
     if partial and collective_name not in ('alltoall', 'allgather'):
@@ -1457,12 +1768,14 @@ def _build_collective(collective_name, num_nodes, root_dense, participants=None)
         return alltoall_subset(num_nodes, participants) if partial else alltoall(num_nodes)
     if collective_name == 'allgather':
         return allgather_subset(num_nodes, participants) if partial else allgather(num_nodes)
-    if collective_name in ('gather', 'broadcast'):
+    if collective_name in ('gather', 'broadcast', 'reduce'):
         if root_dense is None:
             raise ValueError(
                 f"{collective_name} needs a root; the schedule has no '0-Root' field.")
-        ctor = gather if collective_name == 'gather' else broadcast
+        ctor = {'gather': gather, 'broadcast': broadcast, 'reduce': reduce}[collective_name]
         return ctor(num_nodes, root_dense)
+    if collective_name == 'reduce_scatter':
+        return reduce_scatter(num_nodes)
     raise NotImplementedError(
         f"No taccl collective mapping for {collective_name!r}")
 
@@ -1537,7 +1850,9 @@ def build_algorithm(schedule, name='teccl', topology=None, multicast=True):
     transmission records by parse_sends(); one without it by the legacy string parsers.
     `multicast=False` emits each receiver of a multicast send as its own unicast send -- the
     pre-multicast output, for a runtime that cannot replicate (it oversubscribes the sender's
-    uplink by the fan-out, which is why it is opt-in).
+    uplink by the fan-out, which is why it is opt-in). In a reduction it likewise emits every leg
+    of an in-switch merge as its own unicast partial, summed at the receiving GPU instead of the
+    switch (parse_reduces' `merge`).
     """
     from taccl_algorithm import Algorithm, Step
     from taccl_instance import Instance
@@ -1549,7 +1864,13 @@ def build_algorithm(schedule, name='teccl', topology=None, multicast=True):
     # own flat format.
     collective_name = detect_collective(schedule)
     lp_format = is_lp_format(schedule)
-    port_qualify, _port_assignment = _build_port_qualifier(schedule, topology, lp_format)
+    if '11-Reduces' in schedule:
+        # The port split is computed from "7-Flows", which a reduction does not have.
+        if topology is not None and getattr(topology, 'ports', None):
+            raise NotImplementedError('port-split links are not supported for reductions yet')
+        port_qualify = None
+    else:
+        port_qualify, _port_assignment = _build_port_qualifier(schedule, topology, lp_format)
 
     # With a real topology in hand, keep the GPUs' ORIGINAL indices as rank ids instead of
     # densifying over the ids the schedule happens to mention. That matters as soon as some GPUs
@@ -1566,7 +1887,13 @@ def build_algorithm(schedule, name='teccl', topology=None, multicast=True):
         if gpus == list(range(len(gpus))):
             gpu_ranks = len(gpus)
 
-    if '10-Sends' in schedule:
+    if '11-Reduces' in schedule:
+        (num_nodes, factor, steps_in_order, flow_path_keys, switch_rank_map,
+         sorted_epochs, flow_completion_epochs, flow_rates, root_dense,
+         pacing_gates, gpu_rank_map, participants) = parse_reduces(
+            schedule, collective_name, port_qualify, gpu_ranks, merge=multicast)
+        collective = _build_collective(collective_name, num_nodes, root_dense, participants)
+    elif '10-Sends' in schedule:
         (num_nodes, factor, steps_in_order, flow_path_keys, switch_rank_map,
          sorted_epochs, flow_completion_epochs, flow_rates, root_dense,
          pacing_gates, gpu_rank_map, participants) = parse_sends(
@@ -1669,6 +1996,34 @@ def build_algorithm(schedule, name='teccl', topology=None, multicast=True):
             pacing_gates, gpu_rank_map)
 
 
+# A same-step fan-in partial at least this large (bytes) is reduced by a chained rrc instead of
+# scratch + `re` (taccl_ncclize.ncclize, teccl/reduction_design.md section 8.2.2). Measured on
+# the 3-node V100 testbed, 2026-11-28: the chain wins from 256 KB up and loses ~4 us at 16 KB;
+# 64 KB was not measured, so the crossover is somewhere in (16 KB, 256 KB].
+FANIN_CHAIN_MIN_BYTES = 256 * 1024
+FANIN_POLICIES = ('auto', 'chain', 'scratch')
+
+
+def fanin_chain_min_cnt(schedule, policy='auto', min_bytes=FANIN_CHAIN_MIN_BYTES):
+    """taccl_ncclize.ncclize's `fanin_chain_min_cnt` for this schedule: the smallest receive, in
+    XML chunks, whose same-step fan-in partials are chained rrc ops (None: never, 0: always).
+
+    `auto` chains a partial of at least `min_bytes`. One XML chunk of a reduction is one
+    "11-Reduces" record's (sub-)chunk, "9-Chunk_Size" GB (the solvers' decimal GB; the
+    hierarchical stitch writes its refined chunk), so a receive of cnt chunks is
+    cnt * 9-Chunk_Size * 1e9 bytes. Only reductions have fan-in partials; for anything else
+    the value is unused."""
+    if policy not in FANIN_POLICIES:
+        raise ValueError(f'fan-in policy {policy!r}; one of {FANIN_POLICIES}')
+    if policy == 'chain':
+        return 0
+    if policy == 'scratch' or '11-Reduces' not in schedule:
+        return None
+    chunk_bytes = schedule.get('9-Chunk_Size', 1.0) * 1e9
+    # A float hair under the threshold (e.g. 256 KiB written as 0.000262144 GB) still chains.
+    return max(1, math.ceil(min_bytes / chunk_bytes - 1e-9))
+
+
 def load_topology(name, chunk_size=1.0):
     """Construct a real fine Topology by class name or `.topo` DSL file path, for --topology.
 
@@ -1761,8 +2116,26 @@ def main():
                          'against outputs that predate the rate field.')
     p.add_argument('--no-multicast', action='store_true',
                     help='emit every receiver of a multicast (switch-copy) send as its own unicast '
-                         'send, with its own flow id -- the pre-multicast output, for a runtime that '
+                         'send, and every leg of an in-switch reduction as its own partial summed '
+                         'at the receiving GPU, each with its own flow id -- for a runtime that '
                          'cannot replicate. It oversubscribes the sender\'s uplink by the fan-out.')
+    p.add_argument('--fanin', choices=FANIN_POLICIES, default='auto',
+                    help='how a reduction lowers a further partial of one shard arriving in the '
+                         'same step: chain = an rrc after the previous one; scratch = a recv into '
+                         'scratch plus a local re; auto (default) = chain when the receive is at '
+                         'least --fanin-chain-min-bytes, else scratch')
+    p.add_argument('--fanin-chain-min-bytes', type=float, default=FANIN_CHAIN_MIN_BYTES,
+                    help=f'auto\'s threshold in bytes (default {FANIN_CHAIN_MIN_BYTES}, 256 KiB)')
+    p.add_argument('--max-channels', type=int, default=32,
+                    help='channel ids every threadblock must stay below (the target runtime\'s '
+                         'MAXCHANNELS: 32 in the hardware executor; see the ns-3 simulator\'s '
+                         'msccl.h for its own). A route that cannot fit is an error.')
+    p.add_argument('--max-tbs-per-channel', type=int, default=128,
+                    help='threadblocks one GPU may put on one channel in one direction '
+                         '(MSCCL_MAX_NUM_THREAD_BLOCKS_PER_CHANNEL: 128 in the ns-3 simulator, the '
+                         'default; 32 in the hardware executor). A GPU with more peers spreads them '
+                         'over further channels; a schedule within the cap is numbered as without '
+                         'one. 0 = no cap.')
     p.add_argument('--hierarchical', action='store_true',
                     help='this schedule came from the hierarchical (multi-level) solver, so the '
                          'flat-axis realizability feasibility check does not apply -- its epoch '
@@ -1819,6 +2192,9 @@ def main():
         piece_rate=piece_rate,
         pacing_gates=pacing_gates,
         logging=True,
+        fanin_chain_min_cnt=fanin_chain_min_cnt(schedule, args.fanin, args.fanin_chain_min_bytes),
+        max_channels=args.max_channels,
+        max_tbs_per_channel=args.max_tbs_per_channel or None,
     )
 
     if args.no_rate:

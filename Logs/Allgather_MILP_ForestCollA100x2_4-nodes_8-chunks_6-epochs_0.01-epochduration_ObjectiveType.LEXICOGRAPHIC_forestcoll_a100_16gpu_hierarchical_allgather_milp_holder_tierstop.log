@@ -1,0 +1,105 @@
+
+Gurobi 13.0.2 (mac64[arm]) logging started Sun Nov 29 16:35:07 2026
+
+Set parameter LogFile to value "Logs/Allgather_MILP_ForestCollA100x2_4-nodes_8-chunks_6-epochs_0.01-epochduration_ObjectiveType.LEXICOGRAPHIC_forestcoll_a100_16gpu_hierarchical_allgather_milp_holder_tierstop.log"
+Set parameter LogToConsole to value 0
+Set parameter OutputFlag to value 1
+Set parameter TimeLimit to value 7200
+Set parameter FeasibilityTol to value 0.0001
+Set parameter IntFeasTol to value 0.0001
+Set parameter OptimalityTol to value 0.0001
+Set parameter MIPGap to value 0.0001
+Set parameter Crossover to value -1
+Set parameter MIPFocus to value 1
+Set parameter Method to value -1
+Set parameter Heuristics to value 0.05
+Set parameter Presolve to value -1
+Set parameter SolutionLimit to value 2000000
+Set parameter PreSOS1BigM to value 1000000
+objective 2 (switch_chain) is a cost tier: stop at its floor 0, 4.7 s of pre-root NoRel search
+objective 2 (switch_chain) is the last tier: MIPGap 0.1, time limit 900 s, root LP Method 2
+Gurobi Optimizer version 13.0.2 build v13.0.2rc1 (mac64[arm] - Darwin 22.6.0 22G91)
+
+CPU model: Apple M2
+Thread count: 8 physical cores, 8 logical processors, using up to 8 threads
+
+Non-default parameters:
+SolutionLimit  2000000
+TimeLimit  7200
+FeasibilityTol  0.0001
+IntFeasTol  0.0001
+OptimalityTol  0.0001
+MIPFocus  1
+LogToConsole  0
+PreSOS1BigM  1000000
+
+Academic license 2766017 - for non-commercial use only - registered to wa___@mit.edu
+Optimize a model with 1774 rows, 1062 columns and 4664 nonzeros (Min)
+Model fingerprint: 0x18f04d3b
+Model has 6 linear objective coefficients
+Variable types: 6 continuous, 1056 integer (0 binary)
+Coefficient statistics:
+  Matrix range     [1e+00, 1e+00]
+  Objective range  [1e+00, 1e+00]
+  Bounds range     [1e+00, 1e+00]
+  RHS range        [1e+00, 1e+00]
+
+
+---------------------------------------------------------------------------
+Multi-objectives: starting optimization (min) with 2 objectives... 
+---------------------------------------------------------------------------
+
+Multi-objectives: applying initial presolve...
+---------------------------------------------------------------------------
+
+Presolve removed 1690 rows and 951 columns
+Presolve time: 0.00s
+Presolved: 84 rows, 111 columns, 324 nonzeros
+---------------------------------------------------------------------------
+
+Multi-objectives: optimize objective 1 (makespan) ...
+---------------------------------------------------------------------------
+
+Found heuristic solution: objective -1.0000000
+Presolve removed 34 rows and 39 columns
+Presolve time: 0.00s
+Presolved: 50 rows, 72 columns, 216 nonzeros
+Variable types: 0 continuous, 72 integer (72 binary)
+
+Root relaxation: objective -3.000000e+00, 43 iterations, 0.00 seconds (0.00 work units)
+
+    Nodes    |    Current Node    |     Objective Bounds      |     Work
+ Expl Unexpl |  Obj  Depth IntInf | Incumbent    BestBd   Gap | It/Node Time
+
+*    0     0               0      -3.0000000   -3.00000  0.00%     -    0s
+
+Explored 1 nodes (43 simplex iterations) in 0.01 seconds (0.01 work units)
+Thread count was 8 (of 8 available processors)
+
+Solution count 2: -3 -1 
+No other solutions better than -3
+
+Optimal solution found (tolerance 1.00e-04)
+Best objective -3.000000000000e+00, best bound -3.000000000000e+00, gap 0.0000%
+---------------------------------------------------------------------------
+
+Multi-objectives: optimize objective 2 (switch_chain) ...
+---------------------------------------------------------------------------
+
+Loaded user MIP start with objective 16
+
+Presolve removed 85 rows and 111 columns
+Presolve time: 0.00s
+Presolve: All rows and columns removed
+
+Explored 0 nodes (0 simplex iterations) in 0.01 seconds (0.01 work units)
+Thread count was 1 (of 8 available processors)
+
+Solution count 1: 16 
+
+Optimal solution found (tolerance 1.00e-01)
+Best objective 1.600000000000e+01, best bound 1.600000000000e+01, gap 0.0000%
+
+---------------------------------------------------------------------------
+Multi-objectives: solved in 0.01 seconds (0.01 work units), solution count 3
+

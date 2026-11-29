@@ -1,0 +1,2492 @@
+{
+  "format": 2,
+  "switch_id_map": {
+    "0": 52,
+    "1": 53,
+    "2": 54
+  },
+  "flows": {
+    "1": {
+      "src_gpu": 9,
+      "branches": [
+        {
+          "dst_gpu": 4,
+          "switches": [
+            38,
+            52,
+            35
+          ]
+        }
+      ]
+    },
+    "2": {
+      "src_gpu": 14,
+      "branches": [
+        {
+          "dst_gpu": 6,
+          "switches": [
+            41,
+            52,
+            36
+          ]
+        },
+        {
+          "dst_gpu": 16,
+          "switches": [
+            41,
+            52,
+            54,
+            53,
+            43
+          ]
+        },
+        {
+          "dst_gpu": 26,
+          "switches": [
+            41,
+            52,
+            54,
+            53,
+            49
+          ]
+        }
+      ]
+    },
+    "3": {
+      "src_gpu": 21,
+      "branches": [
+        {
+          "dst_gpu": 0,
+          "switches": [
+            45,
+            53,
+            54,
+            52,
+            33
+          ]
+        },
+        {
+          "dst_gpu": 14,
+          "switches": [
+            45,
+            53,
+            54,
+            52,
+            41
+          ]
+        },
+        {
+          "dst_gpu": 28,
+          "switches": [
+            45,
+            53,
+            50
+          ]
+        }
+      ]
+    },
+    "4": {
+      "src_gpu": 29,
+      "branches": [
+        {
+          "dst_gpu": 2,
+          "switches": [
+            50,
+            53,
+            54,
+            52,
+            34
+          ]
+        },
+        {
+          "dst_gpu": 8,
+          "switches": [
+            50,
+            53,
+            54,
+            52,
+            38
+          ]
+        },
+        {
+          "dst_gpu": 22,
+          "switches": [
+            50,
+            53,
+            46
+          ]
+        }
+      ]
+    },
+    "5": {
+      "src_gpu": 2,
+      "branches": [
+        {
+          "dst_gpu": 10,
+          "switches": [
+            34,
+            52,
+            39
+          ]
+        },
+        {
+          "dst_gpu": 18,
+          "switches": [
+            34,
+            52,
+            54,
+            53,
+            44
+          ]
+        },
+        {
+          "dst_gpu": 24,
+          "switches": [
+            34,
+            52,
+            54,
+            53,
+            48
+          ]
+        }
+      ]
+    },
+    "6": {
+      "src_gpu": 4,
+      "branches": [
+        {
+          "dst_gpu": 12,
+          "switches": [
+            35,
+            52,
+            40
+          ]
+        },
+        {
+          "dst_gpu": 20,
+          "switches": [
+            35,
+            52,
+            54,
+            53,
+            45
+          ]
+        },
+        {
+          "dst_gpu": 30,
+          "switches": [
+            35,
+            52,
+            54,
+            53,
+            51
+          ]
+        }
+      ]
+    },
+    "7": {
+      "src_gpu": 8,
+      "branches": [
+        {
+          "dst_gpu": 0,
+          "switches": [
+            38,
+            52,
+            33
+          ]
+        },
+        {
+          "dst_gpu": 22,
+          "switches": [
+            38,
+            52,
+            54,
+            53,
+            46
+          ]
+        },
+        {
+          "dst_gpu": 28,
+          "switches": [
+            38,
+            52,
+            54,
+            53,
+            50
+          ]
+        }
+      ]
+    },
+    "8": {
+      "src_gpu": 11,
+      "branches": [
+        {
+          "dst_gpu": 2,
+          "switches": [
+            39,
+            52,
+            34
+          ]
+        },
+        {
+          "dst_gpu": 20,
+          "switches": [
+            39,
+            52,
+            54,
+            53,
+            45
+          ]
+        },
+        {
+          "dst_gpu": 30,
+          "switches": [
+            39,
+            52,
+            54,
+            53,
+            51
+          ]
+        }
+      ]
+    },
+    "9": {
+      "src_gpu": 24,
+      "branches": [
+        {
+          "dst_gpu": 4,
+          "switches": [
+            48,
+            53,
+            54,
+            52,
+            35
+          ]
+        },
+        {
+          "dst_gpu": 8,
+          "switches": [
+            48,
+            53,
+            54,
+            52,
+            38
+          ]
+        }
+      ]
+    },
+    "10": {
+      "src_gpu": 28,
+      "branches": [
+        {
+          "dst_gpu": 6,
+          "switches": [
+            50,
+            53,
+            54,
+            52,
+            36
+          ]
+        },
+        {
+          "dst_gpu": 14,
+          "switches": [
+            50,
+            53,
+            54,
+            52,
+            41
+          ]
+        },
+        {
+          "dst_gpu": 18,
+          "switches": [
+            50,
+            53,
+            44
+          ]
+        }
+      ]
+    },
+    "11": {
+      "src_gpu": 0,
+      "branches": [
+        {
+          "dst_gpu": 10,
+          "switches": [
+            33,
+            52,
+            39
+          ]
+        },
+        {
+          "dst_gpu": 16,
+          "switches": [
+            33,
+            52,
+            54,
+            53,
+            43
+          ]
+        },
+        {
+          "dst_gpu": 24,
+          "switches": [
+            33,
+            52,
+            54,
+            53,
+            48
+          ]
+        }
+      ]
+    },
+    "12": {
+      "src_gpu": 6,
+      "branches": [
+        {
+          "dst_gpu": 12,
+          "switches": [
+            36,
+            52,
+            40
+          ]
+        },
+        {
+          "dst_gpu": 26,
+          "switches": [
+            36,
+            52,
+            54,
+            53,
+            49
+          ]
+        }
+      ]
+    },
+    "13": {
+      "src_gpu": 17,
+      "branches": [
+        {
+          "dst_gpu": 6,
+          "switches": [
+            43,
+            53,
+            54,
+            52,
+            36
+          ]
+        },
+        {
+          "dst_gpu": 8,
+          "switches": [
+            43,
+            53,
+            54,
+            52,
+            38
+          ]
+        },
+        {
+          "dst_gpu": 26,
+          "switches": [
+            43,
+            53,
+            49
+          ]
+        }
+      ]
+    },
+    "14": {
+      "src_gpu": 22,
+      "branches": [
+        {
+          "dst_gpu": 2,
+          "switches": [
+            46,
+            53,
+            54,
+            52,
+            34
+          ]
+        },
+        {
+          "dst_gpu": 10,
+          "switches": [
+            46,
+            53,
+            54,
+            52,
+            39
+          ]
+        },
+        {
+          "dst_gpu": 28,
+          "switches": [
+            46,
+            53,
+            50
+          ]
+        }
+      ]
+    },
+    "15": {
+      "src_gpu": 26,
+      "branches": [
+        {
+          "dst_gpu": 4,
+          "switches": [
+            49,
+            53,
+            54,
+            52,
+            35
+          ]
+        },
+        {
+          "dst_gpu": 12,
+          "switches": [
+            49,
+            53,
+            54,
+            52,
+            40
+          ]
+        },
+        {
+          "dst_gpu": 16,
+          "switches": [
+            49,
+            53,
+            43
+          ]
+        }
+      ]
+    },
+    "16": {
+      "src_gpu": 30,
+      "branches": [
+        {
+          "dst_gpu": 0,
+          "switches": [
+            51,
+            53,
+            54,
+            52,
+            33
+          ]
+        },
+        {
+          "dst_gpu": 14,
+          "switches": [
+            51,
+            53,
+            54,
+            52,
+            41
+          ]
+        },
+        {
+          "dst_gpu": 18,
+          "switches": [
+            51,
+            53,
+            44
+          ]
+        }
+      ]
+    },
+    "17": {
+      "src_gpu": 12,
+      "branches": [
+        {
+          "dst_gpu": 22,
+          "switches": [
+            40,
+            52,
+            54,
+            53,
+            46
+          ]
+        },
+        {
+          "dst_gpu": 30,
+          "switches": [
+            40,
+            52,
+            54,
+            53,
+            51
+          ]
+        }
+      ]
+    },
+    "18": {
+      "src_gpu": 10,
+      "branches": [
+        {
+          "dst_gpu": 20,
+          "switches": [
+            39,
+            52,
+            54,
+            53,
+            45
+          ]
+        },
+        {
+          "dst_gpu": 24,
+          "switches": [
+            39,
+            52,
+            54,
+            53,
+            48
+          ]
+        }
+      ]
+    },
+    "19": {
+      "src_gpu": 13,
+      "branches": [
+        {
+          "dst_gpu": 4,
+          "switches": [
+            40,
+            52,
+            35
+          ]
+        },
+        {
+          "dst_gpu": 18,
+          "switches": [
+            40,
+            52,
+            54,
+            53,
+            44
+          ]
+        },
+        {
+          "dst_gpu": 28,
+          "switches": [
+            40,
+            52,
+            54,
+            53,
+            50
+          ]
+        }
+      ]
+    },
+    "20": {
+      "src_gpu": 16,
+      "branches": [
+        {
+          "dst_gpu": 6,
+          "switches": [
+            43,
+            53,
+            54,
+            52,
+            36
+          ]
+        },
+        {
+          "dst_gpu": 12,
+          "switches": [
+            43,
+            53,
+            54,
+            52,
+            40
+          ]
+        },
+        {
+          "dst_gpu": 26,
+          "switches": [
+            43,
+            53,
+            49
+          ]
+        }
+      ]
+    },
+    "21": {
+      "src_gpu": 18,
+      "branches": [
+        {
+          "dst_gpu": 0,
+          "switches": [
+            44,
+            53,
+            54,
+            52,
+            33
+          ]
+        },
+        {
+          "dst_gpu": 10,
+          "switches": [
+            44,
+            53,
+            54,
+            52,
+            39
+          ]
+        },
+        {
+          "dst_gpu": 30,
+          "switches": [
+            44,
+            53,
+            51
+          ]
+        }
+      ]
+    },
+    "22": {
+      "src_gpu": 29,
+      "branches": [
+        {
+          "dst_gpu": 2,
+          "switches": [
+            50,
+            53,
+            54,
+            52,
+            34
+          ]
+        },
+        {
+          "dst_gpu": 14,
+          "switches": [
+            50,
+            53,
+            54,
+            52,
+            41
+          ]
+        },
+        {
+          "dst_gpu": 20,
+          "switches": [
+            50,
+            53,
+            45
+          ]
+        }
+      ]
+    },
+    "23": {
+      "src_gpu": 5,
+      "branches": [
+        {
+          "dst_gpu": 8,
+          "switches": [
+            35,
+            52,
+            38
+          ]
+        },
+        {
+          "dst_gpu": 22,
+          "switches": [
+            35,
+            52,
+            54,
+            53,
+            46
+          ]
+        },
+        {
+          "dst_gpu": 24,
+          "switches": [
+            35,
+            52,
+            54,
+            53,
+            48
+          ]
+        }
+      ]
+    },
+    "24": {
+      "src_gpu": 30,
+      "branches": [
+        {
+          "dst_gpu": 16,
+          "switches": [
+            51,
+            53,
+            43
+          ]
+        }
+      ]
+    },
+    "25": {
+      "src_gpu": 15,
+      "branches": [
+        {
+          "dst_gpu": 4,
+          "switches": [
+            41,
+            52,
+            35
+          ]
+        },
+        {
+          "dst_gpu": 16,
+          "switches": [
+            41,
+            52,
+            54,
+            53,
+            43
+          ]
+        },
+        {
+          "dst_gpu": 26,
+          "switches": [
+            41,
+            52,
+            54,
+            53,
+            49
+          ]
+        }
+      ]
+    },
+    "26": {
+      "src_gpu": 17,
+      "branches": [
+        {
+          "dst_gpu": 2,
+          "switches": [
+            43,
+            53,
+            54,
+            52,
+            34
+          ]
+        },
+        {
+          "dst_gpu": 8,
+          "switches": [
+            43,
+            53,
+            54,
+            52,
+            38
+          ]
+        },
+        {
+          "dst_gpu": 24,
+          "switches": [
+            43,
+            53,
+            48
+          ]
+        }
+      ]
+    },
+    "27": {
+      "src_gpu": 23,
+      "branches": [
+        {
+          "dst_gpu": 6,
+          "switches": [
+            46,
+            53,
+            54,
+            52,
+            36
+          ]
+        },
+        {
+          "dst_gpu": 12,
+          "switches": [
+            46,
+            53,
+            54,
+            52,
+            40
+          ]
+        },
+        {
+          "dst_gpu": 28,
+          "switches": [
+            46,
+            53,
+            50
+          ]
+        }
+      ]
+    },
+    "28": {
+      "src_gpu": 31,
+      "branches": [
+        {
+          "dst_gpu": 0,
+          "switches": [
+            51,
+            53,
+            54,
+            52,
+            33
+          ]
+        },
+        {
+          "dst_gpu": 14,
+          "switches": [
+            51,
+            53,
+            54,
+            52,
+            41
+          ]
+        },
+        {
+          "dst_gpu": 18,
+          "switches": [
+            51,
+            53,
+            44
+          ]
+        }
+      ]
+    },
+    "29": {
+      "src_gpu": 5,
+      "branches": [
+        {
+          "dst_gpu": 10,
+          "switches": [
+            35,
+            52,
+            39
+          ]
+        },
+        {
+          "dst_gpu": 20,
+          "switches": [
+            35,
+            52,
+            54,
+            53,
+            45
+          ]
+        },
+        {
+          "dst_gpu": 30,
+          "switches": [
+            35,
+            52,
+            54,
+            53,
+            51
+          ]
+        }
+      ]
+    },
+    "30": {
+      "src_gpu": 24,
+      "branches": [
+        {
+          "dst_gpu": 22,
+          "switches": [
+            48,
+            53,
+            46
+          ]
+        }
+      ]
+    },
+    "31": {
+      "src_gpu": 10,
+      "branches": [
+        {
+          "dst_gpu": 4,
+          "switches": [
+            39,
+            52,
+            35
+          ]
+        }
+      ]
+    },
+    "32": {
+      "src_gpu": 15,
+      "branches": [
+        {
+          "dst_gpu": 2,
+          "switches": [
+            41,
+            52,
+            34
+          ]
+        },
+        {
+          "dst_gpu": 18,
+          "switches": [
+            41,
+            52,
+            54,
+            53,
+            44
+          ]
+        },
+        {
+          "dst_gpu": 30,
+          "switches": [
+            41,
+            52,
+            54,
+            53,
+            51
+          ]
+        }
+      ]
+    },
+    "33": {
+      "src_gpu": 23,
+      "branches": [
+        {
+          "dst_gpu": 0,
+          "switches": [
+            46,
+            53,
+            54,
+            52,
+            33
+          ]
+        },
+        {
+          "dst_gpu": 12,
+          "switches": [
+            46,
+            53,
+            54,
+            52,
+            40
+          ]
+        },
+        {
+          "dst_gpu": 24,
+          "switches": [
+            46,
+            53,
+            48
+          ]
+        }
+      ]
+    },
+    "34": {
+      "src_gpu": 25,
+      "branches": [
+        {
+          "dst_gpu": 6,
+          "switches": [
+            48,
+            53,
+            54,
+            52,
+            36
+          ]
+        },
+        {
+          "dst_gpu": 8,
+          "switches": [
+            48,
+            53,
+            54,
+            52,
+            38
+          ]
+        },
+        {
+          "dst_gpu": 16,
+          "switches": [
+            48,
+            53,
+            43
+          ]
+        }
+      ]
+    },
+    "35": {
+      "src_gpu": 3,
+      "branches": [
+        {
+          "dst_gpu": 10,
+          "switches": [
+            34,
+            52,
+            39
+          ]
+        },
+        {
+          "dst_gpu": 22,
+          "switches": [
+            34,
+            52,
+            54,
+            53,
+            46
+          ]
+        },
+        {
+          "dst_gpu": 26,
+          "switches": [
+            34,
+            52,
+            54,
+            53,
+            49
+          ]
+        }
+      ]
+    },
+    "36": {
+      "src_gpu": 7,
+      "branches": [
+        {
+          "dst_gpu": 14,
+          "switches": [
+            36,
+            52,
+            41
+          ]
+        },
+        {
+          "dst_gpu": 20,
+          "switches": [
+            36,
+            52,
+            54,
+            53,
+            45
+          ]
+        },
+        {
+          "dst_gpu": 28,
+          "switches": [
+            36,
+            52,
+            54,
+            53,
+            50
+          ]
+        }
+      ]
+    }
+  },
+  "switches": {
+    "0": {
+      "1": {
+        "ports": [
+          2
+        ],
+        "next_hops": [
+          {
+            "type": "gpu",
+            "id": 4
+          }
+        ]
+      },
+      "2": {
+        "ports": [
+          3,
+          8
+        ],
+        "next_hops": [
+          {
+            "type": "gpu",
+            "id": 6
+          },
+          {
+            "type": "switch",
+            "id": 2
+          }
+        ]
+      },
+      "3": {
+        "ports": [
+          0,
+          7
+        ],
+        "next_hops": [
+          {
+            "type": "gpu",
+            "id": 0
+          },
+          {
+            "type": "gpu",
+            "id": 14
+          }
+        ]
+      },
+      "4": {
+        "ports": [
+          1,
+          4
+        ],
+        "next_hops": [
+          {
+            "type": "gpu",
+            "id": 2
+          },
+          {
+            "type": "gpu",
+            "id": 8
+          }
+        ]
+      },
+      "5": {
+        "ports": [
+          5,
+          8
+        ],
+        "next_hops": [
+          {
+            "type": "gpu",
+            "id": 10
+          },
+          {
+            "type": "switch",
+            "id": 2
+          }
+        ]
+      },
+      "6": {
+        "ports": [
+          6,
+          8
+        ],
+        "next_hops": [
+          {
+            "type": "gpu",
+            "id": 12
+          },
+          {
+            "type": "switch",
+            "id": 2
+          }
+        ]
+      },
+      "7": {
+        "ports": [
+          0,
+          8
+        ],
+        "next_hops": [
+          {
+            "type": "gpu",
+            "id": 0
+          },
+          {
+            "type": "switch",
+            "id": 2
+          }
+        ]
+      },
+      "8": {
+        "ports": [
+          1,
+          8
+        ],
+        "next_hops": [
+          {
+            "type": "gpu",
+            "id": 2
+          },
+          {
+            "type": "switch",
+            "id": 2
+          }
+        ]
+      },
+      "9": {
+        "ports": [
+          2,
+          4
+        ],
+        "next_hops": [
+          {
+            "type": "gpu",
+            "id": 4
+          },
+          {
+            "type": "gpu",
+            "id": 8
+          }
+        ]
+      },
+      "10": {
+        "ports": [
+          3,
+          7
+        ],
+        "next_hops": [
+          {
+            "type": "gpu",
+            "id": 6
+          },
+          {
+            "type": "gpu",
+            "id": 14
+          }
+        ]
+      },
+      "11": {
+        "ports": [
+          5,
+          8
+        ],
+        "next_hops": [
+          {
+            "type": "gpu",
+            "id": 10
+          },
+          {
+            "type": "switch",
+            "id": 2
+          }
+        ]
+      },
+      "12": {
+        "ports": [
+          6,
+          8
+        ],
+        "next_hops": [
+          {
+            "type": "gpu",
+            "id": 12
+          },
+          {
+            "type": "switch",
+            "id": 2
+          }
+        ]
+      },
+      "13": {
+        "ports": [
+          3,
+          4
+        ],
+        "next_hops": [
+          {
+            "type": "gpu",
+            "id": 6
+          },
+          {
+            "type": "gpu",
+            "id": 8
+          }
+        ]
+      },
+      "14": {
+        "ports": [
+          1,
+          5
+        ],
+        "next_hops": [
+          {
+            "type": "gpu",
+            "id": 2
+          },
+          {
+            "type": "gpu",
+            "id": 10
+          }
+        ]
+      },
+      "15": {
+        "ports": [
+          2,
+          6
+        ],
+        "next_hops": [
+          {
+            "type": "gpu",
+            "id": 4
+          },
+          {
+            "type": "gpu",
+            "id": 12
+          }
+        ]
+      },
+      "16": {
+        "ports": [
+          0,
+          7
+        ],
+        "next_hops": [
+          {
+            "type": "gpu",
+            "id": 0
+          },
+          {
+            "type": "gpu",
+            "id": 14
+          }
+        ]
+      },
+      "17": {
+        "ports": [
+          8
+        ],
+        "next_hops": [
+          {
+            "type": "switch",
+            "id": 2
+          }
+        ]
+      },
+      "18": {
+        "ports": [
+          8
+        ],
+        "next_hops": [
+          {
+            "type": "switch",
+            "id": 2
+          }
+        ]
+      },
+      "19": {
+        "ports": [
+          2,
+          8
+        ],
+        "next_hops": [
+          {
+            "type": "gpu",
+            "id": 4
+          },
+          {
+            "type": "switch",
+            "id": 2
+          }
+        ]
+      },
+      "20": {
+        "ports": [
+          3,
+          6
+        ],
+        "next_hops": [
+          {
+            "type": "gpu",
+            "id": 6
+          },
+          {
+            "type": "gpu",
+            "id": 12
+          }
+        ]
+      },
+      "21": {
+        "ports": [
+          0,
+          5
+        ],
+        "next_hops": [
+          {
+            "type": "gpu",
+            "id": 0
+          },
+          {
+            "type": "gpu",
+            "id": 10
+          }
+        ]
+      },
+      "22": {
+        "ports": [
+          1,
+          7
+        ],
+        "next_hops": [
+          {
+            "type": "gpu",
+            "id": 2
+          },
+          {
+            "type": "gpu",
+            "id": 14
+          }
+        ]
+      },
+      "23": {
+        "ports": [
+          4,
+          8
+        ],
+        "next_hops": [
+          {
+            "type": "gpu",
+            "id": 8
+          },
+          {
+            "type": "switch",
+            "id": 2
+          }
+        ]
+      },
+      "25": {
+        "ports": [
+          2,
+          8
+        ],
+        "next_hops": [
+          {
+            "type": "gpu",
+            "id": 4
+          },
+          {
+            "type": "switch",
+            "id": 2
+          }
+        ]
+      },
+      "26": {
+        "ports": [
+          1,
+          4
+        ],
+        "next_hops": [
+          {
+            "type": "gpu",
+            "id": 2
+          },
+          {
+            "type": "gpu",
+            "id": 8
+          }
+        ]
+      },
+      "27": {
+        "ports": [
+          3,
+          6
+        ],
+        "next_hops": [
+          {
+            "type": "gpu",
+            "id": 6
+          },
+          {
+            "type": "gpu",
+            "id": 12
+          }
+        ]
+      },
+      "28": {
+        "ports": [
+          0,
+          7
+        ],
+        "next_hops": [
+          {
+            "type": "gpu",
+            "id": 0
+          },
+          {
+            "type": "gpu",
+            "id": 14
+          }
+        ]
+      },
+      "29": {
+        "ports": [
+          5,
+          8
+        ],
+        "next_hops": [
+          {
+            "type": "gpu",
+            "id": 10
+          },
+          {
+            "type": "switch",
+            "id": 2
+          }
+        ]
+      },
+      "31": {
+        "ports": [
+          2
+        ],
+        "next_hops": [
+          {
+            "type": "gpu",
+            "id": 4
+          }
+        ]
+      },
+      "32": {
+        "ports": [
+          1,
+          8
+        ],
+        "next_hops": [
+          {
+            "type": "gpu",
+            "id": 2
+          },
+          {
+            "type": "switch",
+            "id": 2
+          }
+        ]
+      },
+      "33": {
+        "ports": [
+          0,
+          6
+        ],
+        "next_hops": [
+          {
+            "type": "gpu",
+            "id": 0
+          },
+          {
+            "type": "gpu",
+            "id": 12
+          }
+        ]
+      },
+      "34": {
+        "ports": [
+          3,
+          4
+        ],
+        "next_hops": [
+          {
+            "type": "gpu",
+            "id": 6
+          },
+          {
+            "type": "gpu",
+            "id": 8
+          }
+        ]
+      },
+      "35": {
+        "ports": [
+          5,
+          8
+        ],
+        "next_hops": [
+          {
+            "type": "gpu",
+            "id": 10
+          },
+          {
+            "type": "switch",
+            "id": 2
+          }
+        ]
+      },
+      "36": {
+        "ports": [
+          7,
+          8
+        ],
+        "next_hops": [
+          {
+            "type": "gpu",
+            "id": 14
+          },
+          {
+            "type": "switch",
+            "id": 2
+          }
+        ]
+      }
+    },
+    "1": {
+      "2": {
+        "ports": [
+          0,
+          5
+        ],
+        "next_hops": [
+          {
+            "type": "gpu",
+            "id": 16
+          },
+          {
+            "type": "gpu",
+            "id": 26
+          }
+        ]
+      },
+      "3": {
+        "ports": [
+          6,
+          8
+        ],
+        "next_hops": [
+          {
+            "type": "gpu",
+            "id": 28
+          },
+          {
+            "type": "switch",
+            "id": 2
+          }
+        ]
+      },
+      "4": {
+        "ports": [
+          3,
+          8
+        ],
+        "next_hops": [
+          {
+            "type": "gpu",
+            "id": 22
+          },
+          {
+            "type": "switch",
+            "id": 2
+          }
+        ]
+      },
+      "5": {
+        "ports": [
+          1,
+          4
+        ],
+        "next_hops": [
+          {
+            "type": "gpu",
+            "id": 18
+          },
+          {
+            "type": "gpu",
+            "id": 24
+          }
+        ]
+      },
+      "6": {
+        "ports": [
+          2,
+          7
+        ],
+        "next_hops": [
+          {
+            "type": "gpu",
+            "id": 20
+          },
+          {
+            "type": "gpu",
+            "id": 30
+          }
+        ]
+      },
+      "7": {
+        "ports": [
+          3,
+          6
+        ],
+        "next_hops": [
+          {
+            "type": "gpu",
+            "id": 22
+          },
+          {
+            "type": "gpu",
+            "id": 28
+          }
+        ]
+      },
+      "8": {
+        "ports": [
+          2,
+          7
+        ],
+        "next_hops": [
+          {
+            "type": "gpu",
+            "id": 20
+          },
+          {
+            "type": "gpu",
+            "id": 30
+          }
+        ]
+      },
+      "9": {
+        "ports": [
+          8
+        ],
+        "next_hops": [
+          {
+            "type": "switch",
+            "id": 2
+          }
+        ]
+      },
+      "10": {
+        "ports": [
+          1,
+          8
+        ],
+        "next_hops": [
+          {
+            "type": "gpu",
+            "id": 18
+          },
+          {
+            "type": "switch",
+            "id": 2
+          }
+        ]
+      },
+      "11": {
+        "ports": [
+          0,
+          4
+        ],
+        "next_hops": [
+          {
+            "type": "gpu",
+            "id": 16
+          },
+          {
+            "type": "gpu",
+            "id": 24
+          }
+        ]
+      },
+      "12": {
+        "ports": [
+          5
+        ],
+        "next_hops": [
+          {
+            "type": "gpu",
+            "id": 26
+          }
+        ]
+      },
+      "13": {
+        "ports": [
+          5,
+          8
+        ],
+        "next_hops": [
+          {
+            "type": "gpu",
+            "id": 26
+          },
+          {
+            "type": "switch",
+            "id": 2
+          }
+        ]
+      },
+      "14": {
+        "ports": [
+          6,
+          8
+        ],
+        "next_hops": [
+          {
+            "type": "gpu",
+            "id": 28
+          },
+          {
+            "type": "switch",
+            "id": 2
+          }
+        ]
+      },
+      "15": {
+        "ports": [
+          0,
+          8
+        ],
+        "next_hops": [
+          {
+            "type": "gpu",
+            "id": 16
+          },
+          {
+            "type": "switch",
+            "id": 2
+          }
+        ]
+      },
+      "16": {
+        "ports": [
+          1,
+          8
+        ],
+        "next_hops": [
+          {
+            "type": "gpu",
+            "id": 18
+          },
+          {
+            "type": "switch",
+            "id": 2
+          }
+        ]
+      },
+      "17": {
+        "ports": [
+          3,
+          7
+        ],
+        "next_hops": [
+          {
+            "type": "gpu",
+            "id": 22
+          },
+          {
+            "type": "gpu",
+            "id": 30
+          }
+        ]
+      },
+      "18": {
+        "ports": [
+          2,
+          4
+        ],
+        "next_hops": [
+          {
+            "type": "gpu",
+            "id": 20
+          },
+          {
+            "type": "gpu",
+            "id": 24
+          }
+        ]
+      },
+      "19": {
+        "ports": [
+          1,
+          6
+        ],
+        "next_hops": [
+          {
+            "type": "gpu",
+            "id": 18
+          },
+          {
+            "type": "gpu",
+            "id": 28
+          }
+        ]
+      },
+      "20": {
+        "ports": [
+          5,
+          8
+        ],
+        "next_hops": [
+          {
+            "type": "gpu",
+            "id": 26
+          },
+          {
+            "type": "switch",
+            "id": 2
+          }
+        ]
+      },
+      "21": {
+        "ports": [
+          7,
+          8
+        ],
+        "next_hops": [
+          {
+            "type": "gpu",
+            "id": 30
+          },
+          {
+            "type": "switch",
+            "id": 2
+          }
+        ]
+      },
+      "22": {
+        "ports": [
+          2,
+          8
+        ],
+        "next_hops": [
+          {
+            "type": "gpu",
+            "id": 20
+          },
+          {
+            "type": "switch",
+            "id": 2
+          }
+        ]
+      },
+      "23": {
+        "ports": [
+          3,
+          4
+        ],
+        "next_hops": [
+          {
+            "type": "gpu",
+            "id": 22
+          },
+          {
+            "type": "gpu",
+            "id": 24
+          }
+        ]
+      },
+      "24": {
+        "ports": [
+          0
+        ],
+        "next_hops": [
+          {
+            "type": "gpu",
+            "id": 16
+          }
+        ]
+      },
+      "25": {
+        "ports": [
+          0,
+          5
+        ],
+        "next_hops": [
+          {
+            "type": "gpu",
+            "id": 16
+          },
+          {
+            "type": "gpu",
+            "id": 26
+          }
+        ]
+      },
+      "26": {
+        "ports": [
+          4,
+          8
+        ],
+        "next_hops": [
+          {
+            "type": "gpu",
+            "id": 24
+          },
+          {
+            "type": "switch",
+            "id": 2
+          }
+        ]
+      },
+      "27": {
+        "ports": [
+          6,
+          8
+        ],
+        "next_hops": [
+          {
+            "type": "gpu",
+            "id": 28
+          },
+          {
+            "type": "switch",
+            "id": 2
+          }
+        ]
+      },
+      "28": {
+        "ports": [
+          1,
+          8
+        ],
+        "next_hops": [
+          {
+            "type": "gpu",
+            "id": 18
+          },
+          {
+            "type": "switch",
+            "id": 2
+          }
+        ]
+      },
+      "29": {
+        "ports": [
+          2,
+          7
+        ],
+        "next_hops": [
+          {
+            "type": "gpu",
+            "id": 20
+          },
+          {
+            "type": "gpu",
+            "id": 30
+          }
+        ]
+      },
+      "30": {
+        "ports": [
+          3
+        ],
+        "next_hops": [
+          {
+            "type": "gpu",
+            "id": 22
+          }
+        ]
+      },
+      "32": {
+        "ports": [
+          1,
+          7
+        ],
+        "next_hops": [
+          {
+            "type": "gpu",
+            "id": 18
+          },
+          {
+            "type": "gpu",
+            "id": 30
+          }
+        ]
+      },
+      "33": {
+        "ports": [
+          4,
+          8
+        ],
+        "next_hops": [
+          {
+            "type": "gpu",
+            "id": 24
+          },
+          {
+            "type": "switch",
+            "id": 2
+          }
+        ]
+      },
+      "34": {
+        "ports": [
+          0,
+          8
+        ],
+        "next_hops": [
+          {
+            "type": "gpu",
+            "id": 16
+          },
+          {
+            "type": "switch",
+            "id": 2
+          }
+        ]
+      },
+      "35": {
+        "ports": [
+          3,
+          5
+        ],
+        "next_hops": [
+          {
+            "type": "gpu",
+            "id": 22
+          },
+          {
+            "type": "gpu",
+            "id": 26
+          }
+        ]
+      },
+      "36": {
+        "ports": [
+          2,
+          6
+        ],
+        "next_hops": [
+          {
+            "type": "gpu",
+            "id": 20
+          },
+          {
+            "type": "gpu",
+            "id": 28
+          }
+        ]
+      }
+    },
+    "2": {
+      "2": {
+        "ports": [
+          1
+        ],
+        "next_hops": [
+          {
+            "type": "switch",
+            "id": 1
+          }
+        ]
+      },
+      "3": {
+        "ports": [
+          0
+        ],
+        "next_hops": [
+          {
+            "type": "switch",
+            "id": 0
+          }
+        ]
+      },
+      "4": {
+        "ports": [
+          0
+        ],
+        "next_hops": [
+          {
+            "type": "switch",
+            "id": 0
+          }
+        ]
+      },
+      "5": {
+        "ports": [
+          1
+        ],
+        "next_hops": [
+          {
+            "type": "switch",
+            "id": 1
+          }
+        ]
+      },
+      "6": {
+        "ports": [
+          1
+        ],
+        "next_hops": [
+          {
+            "type": "switch",
+            "id": 1
+          }
+        ]
+      },
+      "7": {
+        "ports": [
+          1
+        ],
+        "next_hops": [
+          {
+            "type": "switch",
+            "id": 1
+          }
+        ]
+      },
+      "8": {
+        "ports": [
+          1
+        ],
+        "next_hops": [
+          {
+            "type": "switch",
+            "id": 1
+          }
+        ]
+      },
+      "9": {
+        "ports": [
+          0
+        ],
+        "next_hops": [
+          {
+            "type": "switch",
+            "id": 0
+          }
+        ]
+      },
+      "10": {
+        "ports": [
+          0
+        ],
+        "next_hops": [
+          {
+            "type": "switch",
+            "id": 0
+          }
+        ]
+      },
+      "11": {
+        "ports": [
+          1
+        ],
+        "next_hops": [
+          {
+            "type": "switch",
+            "id": 1
+          }
+        ]
+      },
+      "12": {
+        "ports": [
+          1
+        ],
+        "next_hops": [
+          {
+            "type": "switch",
+            "id": 1
+          }
+        ]
+      },
+      "13": {
+        "ports": [
+          0
+        ],
+        "next_hops": [
+          {
+            "type": "switch",
+            "id": 0
+          }
+        ]
+      },
+      "14": {
+        "ports": [
+          0
+        ],
+        "next_hops": [
+          {
+            "type": "switch",
+            "id": 0
+          }
+        ]
+      },
+      "15": {
+        "ports": [
+          0
+        ],
+        "next_hops": [
+          {
+            "type": "switch",
+            "id": 0
+          }
+        ]
+      },
+      "16": {
+        "ports": [
+          0
+        ],
+        "next_hops": [
+          {
+            "type": "switch",
+            "id": 0
+          }
+        ]
+      },
+      "17": {
+        "ports": [
+          1
+        ],
+        "next_hops": [
+          {
+            "type": "switch",
+            "id": 1
+          }
+        ]
+      },
+      "18": {
+        "ports": [
+          1
+        ],
+        "next_hops": [
+          {
+            "type": "switch",
+            "id": 1
+          }
+        ]
+      },
+      "19": {
+        "ports": [
+          1
+        ],
+        "next_hops": [
+          {
+            "type": "switch",
+            "id": 1
+          }
+        ]
+      },
+      "20": {
+        "ports": [
+          0
+        ],
+        "next_hops": [
+          {
+            "type": "switch",
+            "id": 0
+          }
+        ]
+      },
+      "21": {
+        "ports": [
+          0
+        ],
+        "next_hops": [
+          {
+            "type": "switch",
+            "id": 0
+          }
+        ]
+      },
+      "22": {
+        "ports": [
+          0
+        ],
+        "next_hops": [
+          {
+            "type": "switch",
+            "id": 0
+          }
+        ]
+      },
+      "23": {
+        "ports": [
+          1
+        ],
+        "next_hops": [
+          {
+            "type": "switch",
+            "id": 1
+          }
+        ]
+      },
+      "25": {
+        "ports": [
+          1
+        ],
+        "next_hops": [
+          {
+            "type": "switch",
+            "id": 1
+          }
+        ]
+      },
+      "26": {
+        "ports": [
+          0
+        ],
+        "next_hops": [
+          {
+            "type": "switch",
+            "id": 0
+          }
+        ]
+      },
+      "27": {
+        "ports": [
+          0
+        ],
+        "next_hops": [
+          {
+            "type": "switch",
+            "id": 0
+          }
+        ]
+      },
+      "28": {
+        "ports": [
+          0
+        ],
+        "next_hops": [
+          {
+            "type": "switch",
+            "id": 0
+          }
+        ]
+      },
+      "29": {
+        "ports": [
+          1
+        ],
+        "next_hops": [
+          {
+            "type": "switch",
+            "id": 1
+          }
+        ]
+      },
+      "32": {
+        "ports": [
+          1
+        ],
+        "next_hops": [
+          {
+            "type": "switch",
+            "id": 1
+          }
+        ]
+      },
+      "33": {
+        "ports": [
+          0
+        ],
+        "next_hops": [
+          {
+            "type": "switch",
+            "id": 0
+          }
+        ]
+      },
+      "34": {
+        "ports": [
+          0
+        ],
+        "next_hops": [
+          {
+            "type": "switch",
+            "id": 0
+          }
+        ]
+      },
+      "35": {
+        "ports": [
+          1
+        ],
+        "next_hops": [
+          {
+            "type": "switch",
+            "id": 1
+          }
+        ]
+      },
+      "36": {
+        "ports": [
+          1
+        ],
+        "next_hops": [
+          {
+            "type": "switch",
+            "id": 1
+          }
+        ]
+      }
+    }
+  }
+}

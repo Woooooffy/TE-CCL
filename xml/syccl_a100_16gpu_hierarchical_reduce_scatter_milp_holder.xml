@@ -1,0 +1,1047 @@
+<algo name="taccl" nchannels="1" nchunksperloop="16" proto="Simple" maxBytes="9223372036854775807" minBytes="0" coll="reduce_scatter" inplace="1" outofplace="0" redop="nop" ngpus="16">
+  <gpu id="0" i_chunks="16" o_chunks="1" s_chunks="0">
+    <copy i_off="0" o_off="0"/>
+    <tb id="0" send="-1" recv="1" chan="0">
+      <step s="0" type="rrc" srcbuf="i" srcoff="8" dstbuf="i" dstoff="8" cnt="1" depid="1" deps="0" hasdep="1"/>
+      <step s="1" type="rrc" srcbuf="i" srcoff="9" dstbuf="i" dstoff="9" cnt="1" depid="1" deps="2" hasdep="1"/>
+      <step s="2" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="2" deps="0" hasdep="1"/>
+    </tb>
+    <tb id="1" send="-1" recv="2" chan="0">
+      <step s="0" type="rrc" srcbuf="i" srcoff="8" dstbuf="i" dstoff="8" cnt="1" depid="3" deps="0" hasdep="1"/>
+      <step s="1" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="5" deps="0" hasdep="1"/>
+      <step s="2" type="rrc" srcbuf="i" srcoff="9" dstbuf="i" dstoff="9" cnt="1" depid="3" deps="1" hasdep="1"/>
+    </tb>
+    <tb id="2" send="-1" recv="3" chan="0">
+      <step s="0" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="4" deps="0" hasdep="1"/>
+    </tb>
+    <tb id="3" send="-1" recv="4" chan="0">
+      <step s="0" type="rrc" srcbuf="i" srcoff="8" dstbuf="i" dstoff="8" cnt="1" depid="-1" deps="-1" hasdep="1"/>
+      <step s="1" type="rrc" srcbuf="i" srcoff="9" dstbuf="i" dstoff="9" cnt="1" depid="-1" deps="-1" hasdep="1"/>
+      <step s="2" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="6" deps="0" hasdep="1"/>
+    </tb>
+    <tb id="4" send="-1" recv="5" chan="0">
+      <step s="0" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="3" deps="2" hasdep="1"/>
+    </tb>
+    <tb id="5" send="-1" recv="6" chan="0">
+      <step s="0" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="1"/>
+    </tb>
+    <tb id="6" send="-1" recv="7" chan="0">
+      <step s="0" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="1" deps="1" hasdep="1"/>
+    </tb>
+    <tb id="7" send="-1" recv="8" chan="0">
+      <step s="0" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="0" deps="2" hasdep="0" mscclflowid="11" rate="23.593"/>
+    </tb>
+    <tb id="8" send="1" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="1" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="9" send="2" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="2" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="10" send="3" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="14" dstbuf="i" dstoff="14" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+      <step s="1" type="s" srcbuf="i" srcoff="13" dstbuf="i" dstoff="13" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+      <step s="2" type="s" srcbuf="i" srcoff="3" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="11" send="4" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="4" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="12" send="5" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="12" dstbuf="i" dstoff="12" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+      <step s="1" type="s" srcbuf="i" srcoff="15" dstbuf="i" dstoff="15" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+      <step s="2" type="s" srcbuf="i" srcoff="5" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="13" send="6" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="11" dstbuf="i" dstoff="11" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+      <step s="1" type="s" srcbuf="i" srcoff="10" dstbuf="i" dstoff="10" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+      <step s="2" type="s" srcbuf="i" srcoff="6" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="14" send="7" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="7" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="15" send="8" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="8" dstbuf="o" dstoff="0" cnt="1" depid="0" deps="0" hasdep="0" mscclflowid="3" rate="23.593"/>
+    </tb>
+    <tb id="16" send="9" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="9" dstbuf="o" dstoff="0" cnt="1" depid="0" deps="1" netdepid="15" netdeps="0" hasdep="0" mscclflowid="10" rate="23.593"/>
+    </tb>
+  </gpu>
+  <gpu id="1" i_chunks="16" o_chunks="1" s_chunks="1">
+    <copy i_off="1" o_off="0"/>
+    <tb id="0" send="-1" recv="0" chan="0">
+      <step s="0" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="1"/>
+    </tb>
+    <tb id="1" send="-1" recv="2" chan="0">
+      <step s="0" type="rrc" srcbuf="i" srcoff="15" dstbuf="i" dstoff="15" cnt="1" depid="-1" deps="-1" hasdep="1"/>
+      <step s="1" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="5" deps="0" hasdep="1"/>
+    </tb>
+    <tb id="2" send="-1" recv="3" chan="0">
+      <step s="0" type="rrc" srcbuf="i" srcoff="8" dstbuf="i" dstoff="8" cnt="1" depid="4" deps="0" hasdep="1"/>
+      <step s="1" type="rrc" srcbuf="i" srcoff="9" dstbuf="i" dstoff="9" cnt="1" depid="4" deps="1" hasdep="1"/>
+      <step s="2" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="4" deps="2" hasdep="0"/>
+    </tb>
+    <tb id="3" send="-1" recv="4" chan="0">
+      <step s="0" type="rrc" srcbuf="i" srcoff="14" dstbuf="i" dstoff="14" cnt="1" depid="-1" deps="-1" hasdep="1"/>
+      <step s="1" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="6" deps="1" hasdep="1"/>
+    </tb>
+    <tb id="4" send="-1" recv="5" chan="0">
+      <step s="0" type="rrc" srcbuf="i" srcoff="8" dstbuf="i" dstoff="8" cnt="1" depid="-1" deps="-1" hasdep="1"/>
+      <step s="1" type="rrc" srcbuf="i" srcoff="9" dstbuf="i" dstoff="9" cnt="1" depid="-1" deps="-1" hasdep="1"/>
+      <step s="2" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="1" deps="1" hasdep="1"/>
+    </tb>
+    <tb id="5" send="-1" recv="6" chan="0">
+      <step s="0" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="3" deps="1" hasdep="1"/>
+    </tb>
+    <tb id="6" send="-1" recv="7" chan="0">
+      <step s="0" type="nop" srcbuf="i" srcoff="-1" dstbuf="o" dstoff="-1" cnt="0" depid="7" deps="1" hasdep="0"/>
+      <step s="1" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="0" deps="0" hasdep="1"/>
+    </tb>
+    <tb id="7" send="-1" recv="10" chan="0">
+      <step s="0" type="r" srcbuf="i" srcoff="1" dstbuf="s" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0" mscclflowid="1" rate="23.593"/>
+      <step s="1" type="re" srcbuf="s" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="0" deps="0" hasdep="1"/>
+    </tb>
+    <tb id="8" send="0" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="8" dstbuf="i" dstoff="8" cnt="1" depid="2" deps="0" hasdep="0"/>
+      <step s="1" type="s" srcbuf="i" srcoff="9" dstbuf="i" dstoff="9" cnt="1" depid="2" deps="1" hasdep="0"/>
+      <step s="2" type="s" srcbuf="i" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="9" send="2" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="2" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="10" send="3" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="14" dstbuf="i" dstoff="14" cnt="1" depid="3" deps="0" hasdep="0"/>
+      <step s="1" type="s" srcbuf="i" srcoff="3" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="11" send="4" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="4" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="12" send="5" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="11" dstbuf="i" dstoff="11" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+      <step s="1" type="s" srcbuf="i" srcoff="15" dstbuf="i" dstoff="15" cnt="1" depid="1" deps="0" hasdep="0"/>
+      <step s="2" type="s" srcbuf="i" srcoff="10" dstbuf="i" dstoff="10" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+      <step s="3" type="s" srcbuf="i" srcoff="5" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="13" send="6" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="13" dstbuf="i" dstoff="13" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+      <step s="1" type="s" srcbuf="i" srcoff="6" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="14" send="7" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="12" dstbuf="i" dstoff="12" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+      <step s="1" type="s" srcbuf="i" srcoff="7" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+  </gpu>
+  <gpu id="2" i_chunks="16" o_chunks="1" s_chunks="0">
+    <copy i_off="2" o_off="0"/>
+    <tb id="0" send="-1" recv="0" chan="0">
+      <step s="0" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="1" deps="0" hasdep="1"/>
+    </tb>
+    <tb id="1" send="-1" recv="1" chan="0">
+      <step s="0" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="2" deps="0" hasdep="1"/>
+    </tb>
+    <tb id="2" send="-1" recv="3" chan="0">
+      <step s="0" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="1"/>
+    </tb>
+    <tb id="3" send="-1" recv="4" chan="0">
+      <step s="0" type="rrc" srcbuf="i" srcoff="11" dstbuf="i" dstoff="11" cnt="1" depid="4" deps="0" hasdep="1"/>
+      <step s="1" type="rrc" srcbuf="i" srcoff="10" dstbuf="i" dstoff="10" cnt="1" depid="4" deps="1" hasdep="1"/>
+      <step s="2" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="4" deps="2" hasdep="1"/>
+    </tb>
+    <tb id="4" send="-1" recv="5" chan="0">
+      <step s="0" type="rrc" srcbuf="i" srcoff="11" dstbuf="i" dstoff="11" cnt="1" depid="6" deps="0" hasdep="1"/>
+      <step s="1" type="rrc" srcbuf="i" srcoff="10" dstbuf="i" dstoff="10" cnt="1" depid="6" deps="1" hasdep="1"/>
+      <step s="2" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="5" deps="2" hasdep="1"/>
+    </tb>
+    <tb id="5" send="-1" recv="6" chan="0">
+      <step s="0" type="rrc" srcbuf="i" srcoff="8" dstbuf="i" dstoff="8" cnt="1" depid="-1" deps="-1" hasdep="1"/>
+      <step s="1" type="rrc" srcbuf="i" srcoff="9" dstbuf="i" dstoff="9" cnt="1" depid="-1" deps="-1" hasdep="1"/>
+      <step s="2" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="6" deps="2" hasdep="1"/>
+    </tb>
+    <tb id="6" send="-1" recv="7" chan="0">
+      <step s="0" type="rrc" srcbuf="i" srcoff="11" dstbuf="i" dstoff="11" cnt="1" depid="-1" deps="-1" hasdep="1"/>
+      <step s="1" type="rrc" srcbuf="i" srcoff="10" dstbuf="i" dstoff="10" cnt="1" depid="-1" deps="-1" hasdep="1"/>
+      <step s="2" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="0" deps="0" hasdep="1"/>
+    </tb>
+    <tb id="7" send="-1" recv="14" chan="0">
+      <step s="0" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="3" deps="2" hasdep="0" mscclflowid="12" rate="23.593"/>
+    </tb>
+    <tb id="8" send="0" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="8" dstbuf="i" dstoff="8" cnt="1" depid="5" deps="0" hasdep="0"/>
+      <step s="1" type="s" srcbuf="i" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+      <step s="2" type="s" srcbuf="i" srcoff="9" dstbuf="i" dstoff="9" cnt="1" depid="5" deps="1" hasdep="0"/>
+    </tb>
+    <tb id="9" send="1" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="15" dstbuf="i" dstoff="15" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+      <step s="1" type="s" srcbuf="i" srcoff="1" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="10" send="3" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="3" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="11" send="4" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="4" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="12" send="5" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="13" dstbuf="i" dstoff="13" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+      <step s="1" type="s" srcbuf="i" srcoff="5" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="13" send="6" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="12" dstbuf="i" dstoff="12" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+      <step s="1" type="s" srcbuf="i" srcoff="6" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="14" send="7" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="14" dstbuf="i" dstoff="14" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+      <step s="1" type="s" srcbuf="i" srcoff="7" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="15" send="10" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="10" dstbuf="o" dstoff="0" cnt="1" depid="3" deps="1" netdepid="16" netdeps="0" hasdep="0" mscclflowid="14" rate="23.593"/>
+    </tb>
+    <tb id="16" send="11" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="11" dstbuf="o" dstoff="0" cnt="1" depid="3" deps="0" hasdep="0" mscclflowid="7" rate="23.593"/>
+    </tb>
+  </gpu>
+  <gpu id="3" i_chunks="16" o_chunks="1" s_chunks="1">
+    <copy i_off="3" o_off="0"/>
+    <tb id="0" send="-1" recv="0" chan="0">
+      <step s="0" type="rrc" srcbuf="i" srcoff="14" dstbuf="i" dstoff="14" cnt="1" depid="-1" deps="-1" hasdep="1"/>
+      <step s="1" type="rrc" srcbuf="i" srcoff="13" dstbuf="i" dstoff="13" cnt="1" depid="-1" deps="-1" hasdep="1"/>
+      <step s="2" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="5" deps="1" hasdep="1"/>
+    </tb>
+    <tb id="1" send="-1" recv="1" chan="0">
+      <step s="0" type="rrc" srcbuf="i" srcoff="14" dstbuf="i" dstoff="14" cnt="1" depid="0" deps="0" hasdep="1"/>
+      <step s="1" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="0" deps="2" hasdep="1"/>
+    </tb>
+    <tb id="2" send="-1" recv="2" chan="0">
+      <step s="0" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="3" deps="0" hasdep="1"/>
+    </tb>
+    <tb id="3" send="-1" recv="4" chan="0">
+      <step s="0" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="1"/>
+    </tb>
+    <tb id="4" send="-1" recv="5" chan="0">
+      <step s="0" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="6" deps="2" hasdep="0"/>
+    </tb>
+    <tb id="5" send="-1" recv="6" chan="0">
+      <step s="0" type="nop" srcbuf="i" srcoff="-1" dstbuf="o" dstoff="-1" cnt="0" depid="7" deps="2" hasdep="0"/>
+      <step s="1" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="2" deps="0" hasdep="1"/>
+    </tb>
+    <tb id="6" send="-1" recv="7" chan="0">
+      <step s="0" type="rrc" srcbuf="i" srcoff="8" dstbuf="i" dstoff="8" cnt="1" depid="-1" deps="-1" hasdep="1"/>
+      <step s="1" type="rrc" srcbuf="i" srcoff="9" dstbuf="i" dstoff="9" cnt="1" depid="-1" deps="-1" hasdep="1"/>
+      <step s="2" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="1" deps="1" hasdep="1"/>
+    </tb>
+    <tb id="7" send="-1" recv="8" chan="0">
+      <step s="0" type="r" srcbuf="i" srcoff="3" dstbuf="s" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0" mscclflowid="5" rate="23.593"/>
+      <step s="1" type="nop" srcbuf="i" srcoff="-1" dstbuf="o" dstoff="-1" cnt="0" depid="2" deps="0" hasdep="0"/>
+      <step s="2" type="re" srcbuf="s" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="3" deps="0" hasdep="1"/>
+    </tb>
+    <tb id="8" send="0" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="9" send="1" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="8" dstbuf="i" dstoff="8" cnt="1" depid="6" deps="0" hasdep="0"/>
+      <step s="1" type="s" srcbuf="i" srcoff="9" dstbuf="i" dstoff="9" cnt="1" depid="6" deps="1" hasdep="0"/>
+      <step s="2" type="s" srcbuf="i" srcoff="1" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="10" send="2" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="2" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="11" send="4" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="12" dstbuf="i" dstoff="12" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+      <step s="1" type="s" srcbuf="i" srcoff="11" dstbuf="i" dstoff="11" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+      <step s="2" type="s" srcbuf="i" srcoff="15" dstbuf="i" dstoff="15" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+      <step s="3" type="s" srcbuf="i" srcoff="10" dstbuf="i" dstoff="10" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+      <step s="4" type="s" srcbuf="i" srcoff="4" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="12" send="5" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="5" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="13" send="6" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="14" dstbuf="i" dstoff="14" cnt="1" depid="1" deps="0" hasdep="0"/>
+      <step s="1" type="s" srcbuf="i" srcoff="13" dstbuf="i" dstoff="13" cnt="1" depid="0" deps="1" hasdep="0"/>
+      <step s="2" type="s" srcbuf="i" srcoff="6" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="14" send="7" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="7" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+  </gpu>
+  <gpu id="4" i_chunks="16" o_chunks="1" s_chunks="0">
+    <copy i_off="4" o_off="0"/>
+    <tb id="0" send="-1" recv="0" chan="0">
+      <step s="0" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="1"/>
+    </tb>
+    <tb id="1" send="-1" recv="1" chan="0">
+      <step s="0" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="2" deps="0" hasdep="1"/>
+    </tb>
+    <tb id="2" send="-1" recv="2" chan="0">
+      <step s="0" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="3" deps="4" hasdep="1"/>
+    </tb>
+    <tb id="3" send="-1" recv="3" chan="0">
+      <step s="0" type="rrc" srcbuf="i" srcoff="12" dstbuf="i" dstoff="12" cnt="1" depid="-1" deps="-1" hasdep="1"/>
+      <step s="1" type="rrc" srcbuf="i" srcoff="11" dstbuf="i" dstoff="11" cnt="1" depid="-1" deps="-1" hasdep="1"/>
+      <step s="2" type="rrc" srcbuf="i" srcoff="15" dstbuf="i" dstoff="15" cnt="1" depid="-1" deps="-1" hasdep="1"/>
+      <step s="3" type="rrc" srcbuf="i" srcoff="10" dstbuf="i" dstoff="10" cnt="1" depid="-1" deps="-1" hasdep="1"/>
+      <step s="4" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="7" deps="0" hasdep="1"/>
+    </tb>
+    <tb id="4" send="-1" recv="5" chan="0">
+      <step s="0" type="rrc" srcbuf="i" srcoff="12" dstbuf="i" dstoff="12" cnt="1" depid="6" deps="0" hasdep="1"/>
+      <step s="1" type="rrc" srcbuf="i" srcoff="15" dstbuf="i" dstoff="15" cnt="1" depid="6" deps="1" hasdep="1"/>
+      <step s="2" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="5" deps="2" hasdep="0"/>
+    </tb>
+    <tb id="5" send="-1" recv="6" chan="0">
+      <step s="0" type="rrc" srcbuf="i" srcoff="11" dstbuf="i" dstoff="11" cnt="1" depid="3" deps="1" hasdep="1"/>
+      <step s="1" type="rrc" srcbuf="i" srcoff="10" dstbuf="i" dstoff="10" cnt="1" depid="3" deps="3" hasdep="1"/>
+      <step s="2" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="6" deps="2" hasdep="1"/>
+    </tb>
+    <tb id="6" send="-1" recv="7" chan="0">
+      <step s="0" type="rrc" srcbuf="i" srcoff="12" dstbuf="i" dstoff="12" cnt="1" depid="3" deps="0" hasdep="1"/>
+      <step s="1" type="rrc" srcbuf="i" srcoff="15" dstbuf="i" dstoff="15" cnt="1" depid="3" deps="2" hasdep="1"/>
+      <step s="2" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="1" deps="0" hasdep="1"/>
+    </tb>
+    <tb id="7" send="-1" recv="14" chan="0">
+      <step s="0" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="0" deps="0" remotenotify="10" hasdep="1" mscclflowid="6" rate="23.593"/>
+    </tb>
+    <tb id="8" send="0" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="8" dstbuf="i" dstoff="8" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+      <step s="1" type="s" srcbuf="i" srcoff="9" dstbuf="i" dstoff="9" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+      <step s="2" type="s" srcbuf="i" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="9" send="1" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="14" dstbuf="i" dstoff="14" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+      <step s="1" type="s" srcbuf="i" srcoff="1" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="10" send="2" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="11" dstbuf="i" dstoff="11" cnt="1" depid="5" deps="0" hasdep="0"/>
+      <step s="1" type="s" srcbuf="i" srcoff="10" dstbuf="i" dstoff="10" cnt="1" depid="5" deps="1" hasdep="0"/>
+      <step s="2" type="s" srcbuf="i" srcoff="2" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="11" send="3" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="3" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="12" send="5" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="5" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="13" send="6" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="6" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="14" send="7" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="13" dstbuf="i" dstoff="13" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+      <step s="1" type="s" srcbuf="i" srcoff="7" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="15" send="12" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="12" dstbuf="o" dstoff="0" cnt="1" depid="4" deps="0" hasdep="0" mscclflowid="8" rate="23.593"/>
+    </tb>
+    <tb id="16" send="15" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="15" dstbuf="o" dstoff="0" cnt="1" depid="4" deps="1" netdepid="15" netdeps="0" hasdep="0" mscclflowid="16" rate="23.593"/>
+    </tb>
+  </gpu>
+  <gpu id="5" i_chunks="16" o_chunks="1" s_chunks="0">
+    <copy i_off="5" o_off="0"/>
+    <tb id="0" send="-1" recv="0" chan="0">
+      <step s="0" type="rrc" srcbuf="i" srcoff="12" dstbuf="i" dstoff="12" cnt="1" depid="-1" deps="-1" hasdep="1"/>
+      <step s="1" type="rrc" srcbuf="i" srcoff="15" dstbuf="i" dstoff="15" cnt="1" depid="1" deps="1" hasdep="1"/>
+      <step s="2" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="3" deps="0" hasdep="1"/>
+    </tb>
+    <tb id="1" send="-1" recv="1" chan="0">
+      <step s="0" type="rrc" srcbuf="i" srcoff="11" dstbuf="i" dstoff="11" cnt="1" depid="-1" deps="-1" hasdep="1"/>
+      <step s="1" type="rrc" srcbuf="i" srcoff="15" dstbuf="i" dstoff="15" cnt="1" depid="-1" deps="-1" hasdep="1"/>
+      <step s="2" type="rrc" srcbuf="i" srcoff="10" dstbuf="i" dstoff="10" cnt="1" depid="-1" deps="-1" hasdep="1"/>
+      <step s="3" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="0" deps="2" hasdep="1"/>
+    </tb>
+    <tb id="2" send="-1" recv="2" chan="0">
+      <step s="0" type="rrc" srcbuf="i" srcoff="13" dstbuf="i" dstoff="13" cnt="1" depid="-1" deps="-1" hasdep="1"/>
+      <step s="1" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="4" deps="0" hasdep="1"/>
+    </tb>
+    <tb id="3" send="-1" recv="3" chan="0">
+      <step s="0" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="2" deps="1" hasdep="1"/>
+    </tb>
+    <tb id="4" send="-1" recv="4" chan="0">
+      <step s="0" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="1"/>
+    </tb>
+    <tb id="5" send="-1" recv="6" chan="0">
+      <step s="0" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="6" deps="0" hasdep="1"/>
+    </tb>
+    <tb id="6" send="-1" recv="7" chan="0">
+      <step s="0" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="1" deps="3" hasdep="1"/>
+    </tb>
+    <tb id="7" send="-1" recv="10" chan="0">
+      <step s="0" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="5" deps="0" hasdep="0" mscclflowid="13" rate="23.593"/>
+    </tb>
+    <tb id="8" send="0" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="9" send="1" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="8" dstbuf="i" dstoff="8" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+      <step s="1" type="s" srcbuf="i" srcoff="9" dstbuf="i" dstoff="9" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+      <step s="2" type="s" srcbuf="i" srcoff="1" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="10" send="2" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="11" dstbuf="i" dstoff="11" cnt="1" depid="1" deps="0" hasdep="0"/>
+      <step s="1" type="s" srcbuf="i" srcoff="10" dstbuf="i" dstoff="10" cnt="1" depid="1" deps="2" hasdep="0"/>
+      <step s="2" type="s" srcbuf="i" srcoff="2" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="11" send="3" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="3" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="12" send="4" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="12" dstbuf="i" dstoff="12" cnt="1" depid="0" deps="0" hasdep="0"/>
+      <step s="1" type="s" srcbuf="i" srcoff="15" dstbuf="i" dstoff="15" cnt="1" depid="0" deps="1" hasdep="0"/>
+      <step s="2" type="s" srcbuf="i" srcoff="4" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="13" send="6" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="14" dstbuf="i" dstoff="14" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+      <step s="1" type="s" srcbuf="i" srcoff="6" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="14" send="7" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="13" dstbuf="i" dstoff="13" cnt="1" depid="2" deps="0" hasdep="0"/>
+      <step s="1" type="s" srcbuf="i" srcoff="7" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+  </gpu>
+  <gpu id="6" i_chunks="16" o_chunks="1" s_chunks="0">
+    <copy i_off="6" o_off="0"/>
+    <tb id="0" send="-1" recv="0" chan="0">
+      <step s="0" type="rrc" srcbuf="i" srcoff="11" dstbuf="i" dstoff="11" cnt="1" depid="-1" deps="-1" hasdep="1"/>
+      <step s="1" type="rrc" srcbuf="i" srcoff="10" dstbuf="i" dstoff="10" cnt="1" depid="-1" deps="-1" hasdep="1"/>
+      <step s="2" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="2" deps="1" hasdep="1"/>
+    </tb>
+    <tb id="1" send="-1" recv="1" chan="0">
+      <step s="0" type="rrc" srcbuf="i" srcoff="13" dstbuf="i" dstoff="13" cnt="1" depid="3" deps="1" hasdep="1"/>
+      <step s="1" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="4" deps="0" hasdep="1"/>
+    </tb>
+    <tb id="2" send="-1" recv="2" chan="0">
+      <step s="0" type="rrc" srcbuf="i" srcoff="12" dstbuf="i" dstoff="12" cnt="1" depid="-1" deps="-1" hasdep="1"/>
+      <step s="1" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="1" deps="1" hasdep="1"/>
+    </tb>
+    <tb id="3" send="-1" recv="3" chan="0">
+      <step s="0" type="rrc" srcbuf="i" srcoff="14" dstbuf="i" dstoff="14" cnt="1" depid="5" deps="0" hasdep="1"/>
+      <step s="1" type="rrc" srcbuf="i" srcoff="13" dstbuf="i" dstoff="13" cnt="1" depid="-1" deps="-1" hasdep="1"/>
+      <step s="2" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="5" deps="1" hasdep="1"/>
+    </tb>
+    <tb id="4" send="-1" recv="4" chan="0">
+      <step s="0" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="3" deps="2" hasdep="1"/>
+    </tb>
+    <tb id="5" send="-1" recv="5" chan="0">
+      <step s="0" type="rrc" srcbuf="i" srcoff="14" dstbuf="i" dstoff="14" cnt="1" depid="-1" deps="-1" hasdep="1"/>
+      <step s="1" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="7" deps="0" hasdep="1"/>
+    </tb>
+    <tb id="6" send="-1" recv="7" chan="0">
+      <step s="0" type="rrc" srcbuf="i" srcoff="14" dstbuf="i" dstoff="14" cnt="1" depid="3" deps="0" hasdep="1"/>
+      <step s="1" type="rrc" srcbuf="i" srcoff="13" dstbuf="i" dstoff="13" cnt="1" depid="1" deps="0" hasdep="1"/>
+      <step s="2" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="0" deps="2" hasdep="0"/>
+    </tb>
+    <tb id="7" send="-1" recv="12" chan="0">
+      <step s="0" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="1" mscclflowid="2" rate="23.593"/>
+    </tb>
+    <tb id="8" send="0" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="9" send="1" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="1" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="10" send="2" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="8" dstbuf="i" dstoff="8" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+      <step s="1" type="s" srcbuf="i" srcoff="9" dstbuf="i" dstoff="9" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+      <step s="2" type="s" srcbuf="i" srcoff="2" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="11" send="3" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="3" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="12" send="4" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="11" dstbuf="i" dstoff="11" cnt="1" depid="0" deps="0" hasdep="0"/>
+      <step s="1" type="s" srcbuf="i" srcoff="10" dstbuf="i" dstoff="10" cnt="1" depid="0" deps="1" hasdep="0"/>
+      <step s="2" type="s" srcbuf="i" srcoff="4" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="13" send="5" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="5" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="14" send="7" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="12" dstbuf="i" dstoff="12" cnt="1" depid="2" deps="0" hasdep="0"/>
+      <step s="1" type="s" srcbuf="i" srcoff="15" dstbuf="i" dstoff="15" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+      <step s="2" type="s" srcbuf="i" srcoff="7" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="15" send="13" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="13" dstbuf="o" dstoff="0" cnt="1" depid="6" deps="1" netdepid="16" netdeps="0" remotedep="12" remotedeps="1" hasdep="0" mscclflowid="15" rate="23.593"/>
+    </tb>
+    <tb id="16" send="14" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="14" dstbuf="o" dstoff="0" cnt="1" depid="6" deps="0" hasdep="0" mscclflowid="4" rate="23.593"/>
+    </tb>
+  </gpu>
+  <gpu id="7" i_chunks="16" o_chunks="1" s_chunks="0">
+    <copy i_off="7" o_off="0"/>
+    <tb id="0" send="-1" recv="0" chan="0">
+      <step s="0" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="2" deps="1" hasdep="1"/>
+    </tb>
+    <tb id="1" send="-1" recv="1" chan="0">
+      <step s="0" type="rrc" srcbuf="i" srcoff="12" dstbuf="i" dstoff="12" cnt="1" depid="-1" deps="-1" hasdep="1"/>
+      <step s="1" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="3" deps="0" hasdep="1"/>
+    </tb>
+    <tb id="2" send="-1" recv="2" chan="0">
+      <step s="0" type="rrc" srcbuf="i" srcoff="14" dstbuf="i" dstoff="14" cnt="1" depid="-1" deps="-1" hasdep="1"/>
+      <step s="1" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="5" deps="1" hasdep="1"/>
+    </tb>
+    <tb id="3" send="-1" recv="3" chan="0">
+      <step s="0" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="0" deps="0" hasdep="1"/>
+    </tb>
+    <tb id="4" send="-1" recv="4" chan="0">
+      <step s="0" type="rrc" srcbuf="i" srcoff="13" dstbuf="i" dstoff="13" cnt="1" depid="-1" deps="-1" hasdep="1"/>
+      <step s="1" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="6" deps="2" hasdep="1"/>
+    </tb>
+    <tb id="5" send="-1" recv="5" chan="0">
+      <step s="0" type="rrc" srcbuf="i" srcoff="13" dstbuf="i" dstoff="13" cnt="1" depid="4" deps="0" hasdep="1"/>
+      <step s="1" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="4" deps="1" hasdep="1"/>
+    </tb>
+    <tb id="6" send="-1" recv="6" chan="0">
+      <step s="0" type="rrc" srcbuf="i" srcoff="12" dstbuf="i" dstoff="12" cnt="1" depid="1" deps="0" hasdep="1"/>
+      <step s="1" type="rrc" srcbuf="i" srcoff="15" dstbuf="i" dstoff="15" cnt="1" depid="-1" deps="-1" hasdep="1"/>
+      <step s="2" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="1"/>
+    </tb>
+    <tb id="7" send="-1" recv="12" chan="0">
+      <step s="0" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="1" deps="1" hasdep="0" mscclflowid="9" rate="23.593"/>
+    </tb>
+    <tb id="8" send="0" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="9" send="1" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="1" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="10" send="2" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="11" dstbuf="i" dstoff="11" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+      <step s="1" type="s" srcbuf="i" srcoff="10" dstbuf="i" dstoff="10" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+      <step s="2" type="s" srcbuf="i" srcoff="2" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="11" send="3" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="8" dstbuf="i" dstoff="8" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+      <step s="1" type="s" srcbuf="i" srcoff="9" dstbuf="i" dstoff="9" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+      <step s="2" type="s" srcbuf="i" srcoff="3" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="12" send="4" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="12" dstbuf="i" dstoff="12" cnt="1" depid="6" deps="0" hasdep="0"/>
+      <step s="1" type="s" srcbuf="i" srcoff="15" dstbuf="i" dstoff="15" cnt="1" depid="6" deps="1" hasdep="0"/>
+      <step s="2" type="s" srcbuf="i" srcoff="4" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="13" send="5" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="5" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="14" send="6" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="14" dstbuf="i" dstoff="14" cnt="1" depid="2" deps="0" hasdep="0"/>
+      <step s="1" type="s" srcbuf="i" srcoff="13" dstbuf="i" dstoff="13" cnt="1" depid="5" deps="0" hasdep="0"/>
+      <step s="2" type="s" srcbuf="i" srcoff="6" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+  </gpu>
+  <gpu id="8" i_chunks="16" o_chunks="1" s_chunks="0">
+    <copy i_off="8" o_off="0"/>
+    <tb id="0" send="-1" recv="0" chan="0">
+      <step s="0" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="4" deps="2" hasdep="1" mscclflowid="3" rate="23.593"/>
+    </tb>
+    <tb id="1" send="-1" recv="9" chan="0">
+      <step s="0" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="1"/>
+      <step s="1" type="rrc" srcbuf="i" srcoff="3" dstbuf="i" dstoff="3" cnt="1" depid="6" deps="0" hasdep="1"/>
+      <step s="2" type="rrc" srcbuf="i" srcoff="0" dstbuf="i" dstoff="0" cnt="1" depid="2" deps="0" hasdep="1"/>
+    </tb>
+    <tb id="2" send="-1" recv="10" chan="0">
+      <step s="0" type="rrc" srcbuf="i" srcoff="0" dstbuf="i" dstoff="0" cnt="1" depid="4" deps="1" hasdep="1"/>
+      <step s="1" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="7" deps="0" hasdep="1"/>
+    </tb>
+    <tb id="3" send="-1" recv="11" chan="0">
+      <step s="0" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="5" deps="0" hasdep="0"/>
+    </tb>
+    <tb id="4" send="-1" recv="12" chan="0">
+      <step s="0" type="rrc" srcbuf="i" srcoff="3" dstbuf="i" dstoff="3" cnt="1" depid="-1" deps="-1" hasdep="1"/>
+      <step s="1" type="rrc" srcbuf="i" srcoff="0" dstbuf="i" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="1"/>
+      <step s="2" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="1" deps="0" hasdep="1"/>
+    </tb>
+    <tb id="5" send="-1" recv="13" chan="0">
+      <step s="0" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="6" deps="1" hasdep="1"/>
+    </tb>
+    <tb id="6" send="-1" recv="14" chan="0">
+      <step s="0" type="rrc" srcbuf="i" srcoff="3" dstbuf="i" dstoff="3" cnt="1" depid="4" deps="0" hasdep="1"/>
+      <step s="1" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="2" deps="1" hasdep="1"/>
+    </tb>
+    <tb id="7" send="-1" recv="15" chan="0">
+      <step s="0" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="0" deps="0" hasdep="1"/>
+    </tb>
+    <tb id="8" send="0" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="1" deps="2" netdepid="9" netdeps="0" hasdep="0" mscclflowid="11" rate="23.593"/>
+    </tb>
+    <tb id="9" send="3" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="3" dstbuf="s" dstoff="0" cnt="1" depid="1" deps="1" hasdep="0" mscclflowid="5" rate="23.593"/>
+    </tb>
+    <tb id="10" send="9" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="9" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="11" send="10" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="10" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="12" send="11" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="11" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="13" send="12" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="4" dstbuf="i" dstoff="4" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+      <step s="1" type="s" srcbuf="i" srcoff="1" dstbuf="i" dstoff="1" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+      <step s="2" type="s" srcbuf="i" srcoff="12" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="14" send="13" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="6" dstbuf="i" dstoff="6" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+      <step s="1" type="s" srcbuf="i" srcoff="2" dstbuf="i" dstoff="2" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+      <step s="2" type="s" srcbuf="i" srcoff="5" dstbuf="i" dstoff="5" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+      <step s="3" type="s" srcbuf="i" srcoff="7" dstbuf="i" dstoff="7" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+      <step s="4" type="s" srcbuf="i" srcoff="13" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="15" send="14" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="14" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="16" send="15" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="15" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+  </gpu>
+  <gpu id="9" i_chunks="16" o_chunks="1" s_chunks="0">
+    <copy i_off="9" o_off="0"/>
+    <tb id="0" send="-1" recv="0" chan="0">
+      <step s="0" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="2" deps="2" hasdep="0" mscclflowid="10" rate="23.593"/>
+    </tb>
+    <tb id="1" send="-1" recv="8" chan="0">
+      <step s="0" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="5" deps="2" hasdep="1"/>
+    </tb>
+    <tb id="2" send="-1" recv="10" chan="0">
+      <step s="0" type="rrc" srcbuf="i" srcoff="6" dstbuf="i" dstoff="6" cnt="1" depid="-1" deps="-1" hasdep="1"/>
+      <step s="1" type="rrc" srcbuf="i" srcoff="7" dstbuf="i" dstoff="7" cnt="1" depid="-1" deps="-1" hasdep="1"/>
+      <step s="2" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="3" deps="1" hasdep="1"/>
+    </tb>
+    <tb id="3" send="-1" recv="11" chan="0">
+      <step s="0" type="rrc" srcbuf="i" srcoff="0" dstbuf="i" dstoff="0" cnt="1" depid="5" deps="1" hasdep="1"/>
+      <step s="1" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="4" deps="0" hasdep="1"/>
+    </tb>
+    <tb id="4" send="-1" recv="12" chan="0">
+      <step s="0" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="6" deps="0" hasdep="1"/>
+    </tb>
+    <tb id="5" send="-1" recv="13" chan="0">
+      <step s="0" type="rrc" srcbuf="i" srcoff="3" dstbuf="i" dstoff="3" cnt="1" depid="-1" deps="-1" hasdep="1"/>
+      <step s="1" type="rrc" srcbuf="i" srcoff="0" dstbuf="i" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="1"/>
+      <step s="2" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="1"/>
+    </tb>
+    <tb id="6" send="-1" recv="14" chan="0">
+      <step s="0" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="7" deps="1" hasdep="1"/>
+    </tb>
+    <tb id="7" send="-1" recv="15" chan="0">
+      <step s="0" type="rrc" srcbuf="i" srcoff="3" dstbuf="i" dstoff="3" cnt="1" depid="5" deps="0" hasdep="1"/>
+      <step s="1" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="1" deps="0" hasdep="1"/>
+    </tb>
+    <tb id="8" send="8" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="8" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+      <step s="1" type="s" srcbuf="i" srcoff="3" dstbuf="i" dstoff="3" cnt="1" depid="7" deps="0" hasdep="0"/>
+      <step s="2" type="s" srcbuf="i" srcoff="0" dstbuf="i" dstoff="0" cnt="1" depid="3" deps="0" hasdep="0"/>
+    </tb>
+    <tb id="9" send="10" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="10" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="10" send="11" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="5" dstbuf="i" dstoff="5" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+      <step s="1" type="s" srcbuf="i" srcoff="11" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="11" send="12" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="6" dstbuf="i" dstoff="6" cnt="1" depid="2" deps="0" hasdep="0"/>
+      <step s="1" type="s" srcbuf="i" srcoff="2" dstbuf="i" dstoff="2" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+      <step s="2" type="s" srcbuf="i" srcoff="12" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="12" send="13" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="1" dstbuf="i" dstoff="1" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+      <step s="1" type="s" srcbuf="i" srcoff="7" dstbuf="i" dstoff="7" cnt="1" depid="2" deps="1" hasdep="0"/>
+      <step s="2" type="s" srcbuf="i" srcoff="13" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="13" send="14" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="4" dstbuf="i" dstoff="4" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+      <step s="1" type="s" srcbuf="i" srcoff="14" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="14" send="15" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="15" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+  </gpu>
+  <gpu id="10" i_chunks="16" o_chunks="1" s_chunks="0">
+    <copy i_off="10" o_off="0"/>
+    <tb id="0" send="-1" recv="2" chan="0">
+      <step s="0" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="3" deps="2" hasdep="0" mscclflowid="14" rate="23.593"/>
+    </tb>
+    <tb id="1" send="-1" recv="8" chan="0">
+      <step s="0" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="6" deps="2" hasdep="1"/>
+    </tb>
+    <tb id="2" send="-1" recv="9" chan="0">
+      <step s="0" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="1" deps="0" hasdep="1"/>
+    </tb>
+    <tb id="3" send="-1" recv="11" chan="0">
+      <step s="0" type="rrc" srcbuf="i" srcoff="1" dstbuf="i" dstoff="1" cnt="1" depid="4" deps="0" hasdep="1"/>
+      <step s="1" type="rrc" srcbuf="i" srcoff="5" dstbuf="i" dstoff="5" cnt="1" depid="4" deps="2" hasdep="1"/>
+      <step s="2" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="5" deps="0" hasdep="1"/>
+    </tb>
+    <tb id="4" send="-1" recv="12" chan="0">
+      <step s="0" type="rrc" srcbuf="i" srcoff="1" dstbuf="i" dstoff="1" cnt="1" depid="6" deps="0" hasdep="1"/>
+      <step s="1" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="1"/>
+      <step s="2" type="rrc" srcbuf="i" srcoff="5" dstbuf="i" dstoff="5" cnt="1" depid="7" deps="0" hasdep="1"/>
+    </tb>
+    <tb id="5" send="-1" recv="13" chan="0">
+      <step s="0" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="7" deps="1" hasdep="1"/>
+    </tb>
+    <tb id="6" send="-1" recv="14" chan="0">
+      <step s="0" type="rrc" srcbuf="i" srcoff="1" dstbuf="i" dstoff="1" cnt="1" depid="-1" deps="-1" hasdep="1"/>
+      <step s="1" type="rrc" srcbuf="i" srcoff="0" dstbuf="i" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="1"/>
+      <step s="2" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="4" deps="1" hasdep="1"/>
+    </tb>
+    <tb id="7" send="-1" recv="15" chan="0">
+      <step s="0" type="rrc" srcbuf="i" srcoff="5" dstbuf="i" dstoff="5" cnt="1" depid="-1" deps="-1" hasdep="1"/>
+      <step s="1" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="2" deps="0" hasdep="1"/>
+    </tb>
+    <tb id="8" send="1" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="1" dstbuf="s" dstoff="0" cnt="1" depid="3" deps="0" hasdep="0" mscclflowid="1" rate="23.593"/>
+    </tb>
+    <tb id="9" send="5" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="5" dstbuf="o" dstoff="0" cnt="1" depid="3" deps="1" netdepid="8" netdeps="0" remotedep="4" remotedeps="1" hasdep="0" mscclflowid="13" rate="23.593"/>
+    </tb>
+    <tb id="10" send="8" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="0" dstbuf="i" dstoff="0" cnt="1" depid="6" deps="1" hasdep="0"/>
+      <step s="1" type="s" srcbuf="i" srcoff="8" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="11" send="9" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="6" dstbuf="i" dstoff="6" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+      <step s="1" type="s" srcbuf="i" srcoff="7" dstbuf="i" dstoff="7" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+      <step s="2" type="s" srcbuf="i" srcoff="9" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="12" send="11" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="11" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="13" send="12" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="12" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="14" send="13" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="4" dstbuf="i" dstoff="4" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+      <step s="1" type="s" srcbuf="i" srcoff="13" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="15" send="14" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="2" dstbuf="i" dstoff="2" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+      <step s="1" type="s" srcbuf="i" srcoff="14" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="16" send="15" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="3" dstbuf="i" dstoff="3" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+      <step s="1" type="s" srcbuf="i" srcoff="15" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+  </gpu>
+  <gpu id="11" i_chunks="16" o_chunks="1" s_chunks="0">
+    <copy i_off="11" o_off="0"/>
+    <tb id="0" send="-1" recv="2" chan="0">
+      <step s="0" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="3" deps="0" hasdep="1" mscclflowid="7" rate="23.593"/>
+    </tb>
+    <tb id="1" send="-1" recv="8" chan="0">
+      <step s="0" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="1"/>
+    </tb>
+    <tb id="2" send="-1" recv="9" chan="0">
+      <step s="0" type="rrc" srcbuf="i" srcoff="5" dstbuf="i" dstoff="5" cnt="1" depid="-1" deps="-1" hasdep="1"/>
+      <step s="1" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="7" deps="2" hasdep="1"/>
+    </tb>
+    <tb id="3" send="-1" recv="10" chan="0">
+      <step s="0" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="1" deps="0" hasdep="1"/>
+    </tb>
+    <tb id="4" send="-1" recv="12" chan="0">
+      <step s="0" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="5" deps="2" hasdep="0"/>
+    </tb>
+    <tb id="5" send="-1" recv="13" chan="0">
+      <step s="0" type="rrc" srcbuf="i" srcoff="1" dstbuf="i" dstoff="1" cnt="1" depid="7" deps="0" hasdep="1"/>
+      <step s="1" type="rrc" srcbuf="i" srcoff="5" dstbuf="i" dstoff="5" cnt="1" depid="2" deps="0" hasdep="1"/>
+      <step s="2" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="6" deps="1" hasdep="1"/>
+    </tb>
+    <tb id="6" send="-1" recv="14" chan="0">
+      <step s="0" type="rrc" srcbuf="i" srcoff="6" dstbuf="i" dstoff="6" cnt="1" depid="-1" deps="-1" hasdep="1"/>
+      <step s="1" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="2" deps="1" hasdep="1"/>
+    </tb>
+    <tb id="7" send="-1" recv="15" chan="0">
+      <step s="0" type="rrc" srcbuf="i" srcoff="1" dstbuf="i" dstoff="1" cnt="1" depid="-1" deps="-1" hasdep="1"/>
+      <step s="1" type="rrc" srcbuf="i" srcoff="0" dstbuf="i" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="1"/>
+      <step s="2" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="0" deps="0" hasdep="1"/>
+    </tb>
+    <tb id="8" send="8" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="8" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="9" send="9" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="0" dstbuf="i" dstoff="0" cnt="1" depid="7" deps="1" hasdep="0"/>
+      <step s="1" type="s" srcbuf="i" srcoff="9" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="10" send="10" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="1" dstbuf="i" dstoff="1" cnt="1" depid="5" deps="0" hasdep="0"/>
+      <step s="1" type="s" srcbuf="i" srcoff="5" dstbuf="i" dstoff="5" cnt="1" depid="5" deps="1" hasdep="0"/>
+      <step s="2" type="s" srcbuf="i" srcoff="10" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="11" send="12" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="12" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="12" send="13" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="6" dstbuf="i" dstoff="6" cnt="1" depid="6" deps="0" hasdep="0"/>
+      <step s="1" type="s" srcbuf="i" srcoff="13" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="13" send="14" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="3" dstbuf="i" dstoff="3" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+      <step s="1" type="s" srcbuf="i" srcoff="14" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="14" send="15" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="4" dstbuf="i" dstoff="4" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+      <step s="1" type="s" srcbuf="i" srcoff="7" dstbuf="i" dstoff="7" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+      <step s="2" type="s" srcbuf="i" srcoff="2" dstbuf="i" dstoff="2" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+      <step s="3" type="s" srcbuf="i" srcoff="15" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+  </gpu>
+  <gpu id="12" i_chunks="16" o_chunks="1" s_chunks="0">
+    <copy i_off="12" o_off="0"/>
+    <tb id="0" send="-1" recv="4" chan="0">
+      <step s="0" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" remotenotify="6" hasdep="1" mscclflowid="8" rate="23.593"/>
+    </tb>
+    <tb id="1" send="-1" recv="8" chan="0">
+      <step s="0" type="rrc" srcbuf="i" srcoff="4" dstbuf="i" dstoff="4" cnt="1" depid="-1" deps="-1" hasdep="1"/>
+      <step s="1" type="rrc" srcbuf="i" srcoff="1" dstbuf="i" dstoff="1" cnt="1" depid="-1" deps="-1" hasdep="1"/>
+      <step s="2" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="2" deps="2" hasdep="1"/>
+    </tb>
+    <tb id="2" send="-1" recv="9" chan="0">
+      <step s="0" type="rrc" srcbuf="i" srcoff="6" dstbuf="i" dstoff="6" cnt="1" depid="7" deps="0" hasdep="1"/>
+      <step s="1" type="rrc" srcbuf="i" srcoff="2" dstbuf="i" dstoff="2" cnt="1" depid="-1" deps="-1" hasdep="1"/>
+      <step s="2" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="3" deps="0" hasdep="1"/>
+    </tb>
+    <tb id="3" send="-1" recv="10" chan="0">
+      <step s="0" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="4" deps="0" hasdep="1"/>
+    </tb>
+    <tb id="4" send="-1" recv="11" chan="0">
+      <step s="0" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="0" deps="0" hasdep="1"/>
+    </tb>
+    <tb id="5" send="-1" recv="13" chan="0">
+      <step s="0" type="rrc" srcbuf="i" srcoff="6" dstbuf="i" dstoff="6" cnt="1" depid="2" deps="0" hasdep="1"/>
+      <step s="1" type="rrc" srcbuf="i" srcoff="7" dstbuf="i" dstoff="7" cnt="1" depid="6" deps="1" hasdep="1"/>
+      <step s="2" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="6" deps="2" hasdep="0"/>
+    </tb>
+    <tb id="6" send="-1" recv="14" chan="0">
+      <step s="0" type="rrc" srcbuf="i" srcoff="5" dstbuf="i" dstoff="5" cnt="1" depid="-1" deps="-1" hasdep="1"/>
+      <step s="1" type="rrc" srcbuf="i" srcoff="7" dstbuf="i" dstoff="7" cnt="1" depid="7" deps="1" hasdep="1"/>
+      <step s="2" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="7" deps="2" hasdep="1"/>
+    </tb>
+    <tb id="7" send="-1" recv="15" chan="0">
+      <step s="0" type="rrc" srcbuf="i" srcoff="6" dstbuf="i" dstoff="6" cnt="1" depid="-1" deps="-1" hasdep="1"/>
+      <step s="1" type="rrc" srcbuf="i" srcoff="7" dstbuf="i" dstoff="7" cnt="1" depid="-1" deps="-1" hasdep="1"/>
+      <step s="2" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="1" deps="2" hasdep="1"/>
+    </tb>
+    <tb id="8" send="6" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="6" dstbuf="o" dstoff="0" cnt="1" depid="5" deps="0" hasdep="0" mscclflowid="2" rate="23.593"/>
+    </tb>
+    <tb id="9" send="7" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="7" dstbuf="o" dstoff="0" cnt="1" depid="5" deps="1" netdepid="8" netdeps="0" hasdep="0" mscclflowid="9" rate="23.593"/>
+    </tb>
+    <tb id="10" send="8" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="3" dstbuf="i" dstoff="3" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+      <step s="1" type="s" srcbuf="i" srcoff="0" dstbuf="i" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+      <step s="2" type="s" srcbuf="i" srcoff="8" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="11" send="9" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="9" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="12" send="10" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="1" dstbuf="i" dstoff="1" cnt="1" depid="1" deps="1" hasdep="0"/>
+      <step s="1" type="s" srcbuf="i" srcoff="10" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+      <step s="2" type="s" srcbuf="i" srcoff="5" dstbuf="i" dstoff="5" cnt="1" depid="6" deps="0" hasdep="0"/>
+    </tb>
+    <tb id="13" send="11" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="11" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="14" send="13" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="13" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="15" send="14" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="4" dstbuf="i" dstoff="4" cnt="1" depid="1" deps="0" hasdep="0"/>
+      <step s="1" type="s" srcbuf="i" srcoff="2" dstbuf="i" dstoff="2" cnt="1" depid="2" deps="1" hasdep="0"/>
+      <step s="2" type="s" srcbuf="i" srcoff="14" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="16" send="15" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="15" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+  </gpu>
+  <gpu id="13" i_chunks="16" o_chunks="1" s_chunks="0">
+    <copy i_off="13" o_off="0"/>
+    <tb id="0" send="-1" recv="6" chan="0">
+      <step s="0" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="6" deps="0" hasdep="0" mscclflowid="15" rate="23.593"/>
+    </tb>
+    <tb id="1" send="-1" recv="8" chan="0">
+      <step s="0" type="rrc" srcbuf="i" srcoff="6" dstbuf="i" dstoff="6" cnt="1" depid="4" deps="0" hasdep="1"/>
+      <step s="1" type="rrc" srcbuf="i" srcoff="2" dstbuf="i" dstoff="2" cnt="1" depid="-1" deps="-1" hasdep="1"/>
+      <step s="2" type="rrc" srcbuf="i" srcoff="5" dstbuf="i" dstoff="5" cnt="1" depid="-1" deps="-1" hasdep="1"/>
+      <step s="3" type="rrc" srcbuf="i" srcoff="7" dstbuf="i" dstoff="7" cnt="1" depid="-1" deps="-1" hasdep="1"/>
+      <step s="4" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="3" deps="1" hasdep="1"/>
+    </tb>
+    <tb id="2" send="-1" recv="9" chan="0">
+      <step s="0" type="rrc" srcbuf="i" srcoff="1" dstbuf="i" dstoff="1" cnt="1" depid="-1" deps="-1" hasdep="1"/>
+      <step s="1" type="rrc" srcbuf="i" srcoff="7" dstbuf="i" dstoff="7" cnt="1" depid="1" deps="3" hasdep="1"/>
+      <step s="2" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="7" deps="0" hasdep="1"/>
+    </tb>
+    <tb id="3" send="-1" recv="10" chan="0">
+      <step s="0" type="rrc" srcbuf="i" srcoff="4" dstbuf="i" dstoff="4" cnt="1" depid="-1" deps="-1" hasdep="1"/>
+      <step s="1" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="4" deps="1" hasdep="1"/>
+    </tb>
+    <tb id="4" send="-1" recv="11" chan="0">
+      <step s="0" type="rrc" srcbuf="i" srcoff="6" dstbuf="i" dstoff="6" cnt="1" depid="-1" deps="-1" hasdep="1"/>
+      <step s="1" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="5" deps="0" hasdep="1"/>
+    </tb>
+    <tb id="5" send="-1" recv="12" chan="0">
+      <step s="0" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="1"/>
+    </tb>
+    <tb id="6" send="-1" recv="14" chan="0">
+      <step s="0" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="2" deps="2" hasdep="1"/>
+    </tb>
+    <tb id="7" send="-1" recv="15" chan="0">
+      <step s="0" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="1" deps="4" hasdep="1"/>
+    </tb>
+    <tb id="8" send="8" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="8" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="9" send="9" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="3" dstbuf="i" dstoff="3" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+      <step s="1" type="s" srcbuf="i" srcoff="0" dstbuf="i" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+      <step s="2" type="s" srcbuf="i" srcoff="9" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="10" send="10" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="10" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="11" send="11" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="1" dstbuf="i" dstoff="1" cnt="1" depid="2" deps="0" hasdep="0"/>
+      <step s="1" type="s" srcbuf="i" srcoff="5" dstbuf="i" dstoff="5" cnt="1" depid="1" deps="2" hasdep="0"/>
+      <step s="2" type="s" srcbuf="i" srcoff="11" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="12" send="12" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="6" dstbuf="i" dstoff="6" cnt="1" depid="1" deps="0" hasdep="0"/>
+      <step s="1" type="s" srcbuf="i" srcoff="7" dstbuf="i" dstoff="7" cnt="1" depid="2" deps="1" hasdep="0"/>
+      <step s="2" type="s" srcbuf="i" srcoff="12" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="13" send="14" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="14" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="14" send="15" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="4" dstbuf="i" dstoff="4" cnt="1" depid="3" deps="0" hasdep="0"/>
+      <step s="1" type="s" srcbuf="i" srcoff="2" dstbuf="i" dstoff="2" cnt="1" depid="1" deps="1" hasdep="0"/>
+      <step s="2" type="s" srcbuf="i" srcoff="15" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+  </gpu>
+  <gpu id="14" i_chunks="16" o_chunks="1" s_chunks="0">
+    <copy i_off="14" o_off="0"/>
+    <tb id="0" send="-1" recv="6" chan="0">
+      <step s="0" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="4" deps="1" hasdep="1" mscclflowid="4" rate="23.593"/>
+    </tb>
+    <tb id="1" send="-1" recv="8" chan="0">
+      <step s="0" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="5" deps="2" hasdep="1"/>
+    </tb>
+    <tb id="2" send="-1" recv="9" chan="0">
+      <step s="0" type="rrc" srcbuf="i" srcoff="4" dstbuf="i" dstoff="4" cnt="1" depid="5" deps="0" hasdep="1"/>
+      <step s="1" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="7" deps="2" hasdep="0"/>
+    </tb>
+    <tb id="3" send="-1" recv="10" chan="0">
+      <step s="0" type="rrc" srcbuf="i" srcoff="2" dstbuf="i" dstoff="2" cnt="1" depid="-1" deps="-1" hasdep="1"/>
+      <step s="1" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="0" deps="0" hasdep="1"/>
+    </tb>
+    <tb id="4" send="-1" recv="11" chan="0">
+      <step s="0" type="rrc" srcbuf="i" srcoff="3" dstbuf="i" dstoff="3" cnt="1" depid="-1" deps="-1" hasdep="1"/>
+      <step s="1" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="1"/>
+    </tb>
+    <tb id="5" send="-1" recv="12" chan="0">
+      <step s="0" type="rrc" srcbuf="i" srcoff="4" dstbuf="i" dstoff="4" cnt="1" depid="-1" deps="-1" hasdep="1"/>
+      <step s="1" type="rrc" srcbuf="i" srcoff="2" dstbuf="i" dstoff="2" cnt="1" depid="3" deps="0" hasdep="1"/>
+      <step s="2" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="6" deps="0" hasdep="1"/>
+    </tb>
+    <tb id="6" send="-1" recv="13" chan="0">
+      <step s="0" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="3" deps="1" hasdep="1"/>
+    </tb>
+    <tb id="7" send="-1" recv="15" chan="0">
+      <step s="0" type="rrc" srcbuf="i" srcoff="4" dstbuf="i" dstoff="4" cnt="1" depid="2" deps="0" hasdep="1"/>
+      <step s="1" type="rrc" srcbuf="i" srcoff="2" dstbuf="i" dstoff="2" cnt="1" depid="5" deps="1" hasdep="1"/>
+      <step s="2" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="1" deps="0" hasdep="1"/>
+    </tb>
+    <tb id="8" send="2" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="2" dstbuf="o" dstoff="0" cnt="1" depid="7" deps="1" netdepid="9" netdeps="0" hasdep="0" mscclflowid="12" rate="23.593"/>
+    </tb>
+    <tb id="9" send="4" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="4" dstbuf="o" dstoff="0" cnt="1" depid="7" deps="0" hasdep="0" mscclflowid="6" rate="23.593"/>
+    </tb>
+    <tb id="10" send="8" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="3" dstbuf="i" dstoff="3" cnt="1" depid="4" deps="0" hasdep="0"/>
+      <step s="1" type="s" srcbuf="i" srcoff="8" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="11" send="9" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="9" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="12" send="10" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="1" dstbuf="i" dstoff="1" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+      <step s="1" type="s" srcbuf="i" srcoff="0" dstbuf="i" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+      <step s="2" type="s" srcbuf="i" srcoff="10" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="13" send="11" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="6" dstbuf="i" dstoff="6" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+      <step s="1" type="s" srcbuf="i" srcoff="11" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="14" send="12" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="5" dstbuf="i" dstoff="5" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+      <step s="1" type="s" srcbuf="i" srcoff="7" dstbuf="i" dstoff="7" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+      <step s="2" type="s" srcbuf="i" srcoff="12" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="15" send="13" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="13" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="16" send="15" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="15" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+  </gpu>
+  <gpu id="15" i_chunks="16" o_chunks="1" s_chunks="0">
+    <copy i_off="15" o_off="0"/>
+    <tb id="0" send="-1" recv="4" chan="0">
+      <step s="0" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="3" deps="1" hasdep="0" mscclflowid="16" rate="23.593"/>
+    </tb>
+    <tb id="1" send="-1" recv="8" chan="0">
+      <step s="0" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="5" deps="0" hasdep="1"/>
+    </tb>
+    <tb id="2" send="-1" recv="9" chan="0">
+      <step s="0" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="1"/>
+    </tb>
+    <tb id="3" send="-1" recv="10" chan="0">
+      <step s="0" type="rrc" srcbuf="i" srcoff="3" dstbuf="i" dstoff="3" cnt="1" depid="-1" deps="-1" hasdep="1"/>
+      <step s="1" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="4" deps="3" hasdep="1"/>
+    </tb>
+    <tb id="4" send="-1" recv="11" chan="0">
+      <step s="0" type="rrc" srcbuf="i" srcoff="4" dstbuf="i" dstoff="4" cnt="1" depid="6" deps="0" hasdep="1"/>
+      <step s="1" type="rrc" srcbuf="i" srcoff="7" dstbuf="i" dstoff="7" cnt="1" depid="-1" deps="-1" hasdep="1"/>
+      <step s="2" type="rrc" srcbuf="i" srcoff="2" dstbuf="i" dstoff="2" cnt="1" depid="6" deps="1" hasdep="1"/>
+      <step s="3" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="1" deps="0" hasdep="1"/>
+    </tb>
+    <tb id="5" send="-1" recv="12" chan="0">
+      <step s="0" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="6" deps="2" hasdep="1"/>
+    </tb>
+    <tb id="6" send="-1" recv="13" chan="0">
+      <step s="0" type="rrc" srcbuf="i" srcoff="4" dstbuf="i" dstoff="4" cnt="1" depid="-1" deps="-1" hasdep="1"/>
+      <step s="1" type="rrc" srcbuf="i" srcoff="2" dstbuf="i" dstoff="2" cnt="1" depid="-1" deps="-1" hasdep="1"/>
+      <step s="2" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="7" deps="0" hasdep="1"/>
+    </tb>
+    <tb id="7" send="-1" recv="14" chan="0">
+      <step s="0" type="rrc" srcbuf="o" srcoff="0" dstbuf="o" dstoff="0" cnt="1" depid="2" deps="0" hasdep="1"/>
+    </tb>
+    <tb id="8" send="8" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="8" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="9" send="9" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="3" dstbuf="i" dstoff="3" cnt="1" depid="3" deps="0" hasdep="0"/>
+      <step s="1" type="s" srcbuf="i" srcoff="9" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="10" send="10" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="5" dstbuf="i" dstoff="5" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+      <step s="1" type="s" srcbuf="i" srcoff="10" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="11" send="11" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="1" dstbuf="i" dstoff="1" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+      <step s="1" type="s" srcbuf="i" srcoff="0" dstbuf="i" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+      <step s="2" type="s" srcbuf="i" srcoff="11" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="12" send="12" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="6" dstbuf="i" dstoff="6" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+      <step s="1" type="s" srcbuf="i" srcoff="7" dstbuf="i" dstoff="7" cnt="1" depid="4" deps="1" hasdep="0"/>
+      <step s="2" type="s" srcbuf="i" srcoff="12" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="13" send="13" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="13" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+    <tb id="14" send="14" recv="-1" chan="0">
+      <step s="0" type="s" srcbuf="i" srcoff="4" dstbuf="i" dstoff="4" cnt="1" depid="4" deps="0" hasdep="0"/>
+      <step s="1" type="s" srcbuf="i" srcoff="2" dstbuf="i" dstoff="2" cnt="1" depid="4" deps="2" hasdep="0"/>
+      <step s="2" type="s" srcbuf="i" srcoff="14" dstbuf="o" dstoff="0" cnt="1" depid="-1" deps="-1" hasdep="0"/>
+    </tb>
+  </gpu>
+</algo>

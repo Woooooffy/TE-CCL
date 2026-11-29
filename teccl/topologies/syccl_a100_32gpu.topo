@@ -1,0 +1,101 @@
+// SyCCL's A100 cluster: 4 hosts x 8 GPUs = 32 GPUs, 2 leaf switches and 1 spine. This is the
+// real testbed of SyCCL's evaluation (SIGCOMM '25, §7.1, Figure 13(a), "A800 GPUs, 4x200Gbps
+// RDMA NICs ... every two servers are connected to one ToR switch").
+//
+// SOURCE, as the solver reads it:
+//   SyCCL's harness, which produced the paper's results: baselines/syccl-grb/scripts/runexp.py
+//   "a100" -> run_a100(nhosts=4, ngpus=8, nnics=4, nleaf=2, nspine=1) -> config_gen.py a100conf
+//   with clos_topo(2, 1). Built by baselines/syccl/src/PerfModel/PerfModel.cpp
+//   constructTopology(). The shipped baselines/syccl/config/a100-8gpu-4nic-clos-{ag,a2a}.json
+//   has the same rates but latencies of 9/25/25 us, which match neither of the harness's
+//   settings; the harness's are used here.
+//
+// UNITS: SyCCL's bw_mbpus is MiB per microsecond. PerfModel's parseSpec() multiplies by
+// 1e6/1024 to get GiB/s (bw_GBps_to_Bpns: "1 GB is 2^30 B"). So x bw_mbpus = x * 1048576
+// decimal MB/s. The DSL takes whole numbers only, so each rate is written in MBps, rounded to
+// 1 MB/s:
+//   nvlink        0.3    -> 314573 MBps (314.57 GB/s)   latency 13.5 us
+//   link_nic      0.0225 ->  23593 MBps  (23.59 GB/s)   latency 0   (188.7 Gb/s of a 200 Gb/s NIC)
+//   netlink_leaf  0.0225 ->  23593 MBps  (23.59 GB/s)   latency 25.5 us
+//   netlink_spine 0.36   -> 377487 MBps (377.49 GB/s)   latency 26.5 us
+// Every link is bidirectional at that rate each way. The latencies are SyCCL's measured,
+// end-to-end values (software included) and are kept as given.
+// LATENCIES depend on the message size in the harness: these are a100_link_specs, used above a
+// 1 MiB per-GPU chunk. At or below it, a100_link_specs_small gives NVLink 4.5 us, leaf 3 us,
+// spine 3 us. Same convention as syccl_a100_16gpu.topo.
+//
+// HOST, per SyCCL ("nvswitch" host_links): one NVSwitch node, one 314.57 GB/s link per GPU.
+// The "host_links.nvlink" adjacency list in the config is unused when host_links is
+// "nvswitch".
+//
+// NICS, per SyCCL (connecte_gpu_to_nics): 4 per host, NIC k serves GPUs 2k and 2k+1, each over
+// its own 23.59 GB/s link. The NIC's one network port is also 23.59 GB/s, so the two GPUs
+// share it: about 11.8 GB/s of network each when both send. SyCCL models this sharing as a
+// hyperedge (nic_hyperedge: true); here it is an explicit node that both GPUs feed.
+//   The NIC is typed pcie (self-routing), as mini_2gpu_1nic.topo types its shared root
+//   complex. It sits outside the host cell, so each GPU still owns its external link (the
+//   GPU-to-NIC one) and the host stays foldable for a hierarchical solve.
+//
+// BETWEEN HOSTS, per SyCCL ("pod" switch layers, connect_nic_to_switches / connect_switches):
+//   - leaf0 takes all 8 NICs of hosts 0-1, leaf1 those of hosts 2-3, each at 23.59 GB/s.
+//   - Each leaf has ONE 377.49 GB/s link to the single spine.
+//   - A leaf has 8 x 23.59 = 188.7 GB/s of downlink against 377.49 GB/s of uplink, so the
+//     spine is over-provisioned 2x: the NICs are the only network bottleneck.
+//
+// DEPARTURES FROM THE SOURCE:
+//   - SyCCL's per-GPU local memcpy self-link (10 MiB/us) is a GPU-internal copy cost and is not
+//     a topology link; it is not written.
+//   - The GPU-to-NIC latency of 0 is written as 0 ns.
+//
+// SIZE: fixed by the source (2 hosts per leaf, 2 leaves, 1 spine).
+
+module server() {
+    node nvsw type=nvswitch;
+    for g in (0, 7) {
+        node gpu{g} type=gpu;
+        link gpu{g} nvsw bandwidth=314573[MBps] latency=13500[ns];
+    }
+}
+
+// A host's 4 NICs, kept out of the host's cell (see above).
+module host_nics() {
+    for k in (0, 3) {
+        node nic{k} type=pcie;
+    }
+}
+
+module main() {
+    rdma L2AckInterval=0 L2ChunkSize=4000 Mtu=4096 CcMode=12;
+
+    node leaf0 type=switch;
+    node leaf1 type=switch;
+    node spine type=switch;
+
+    for s in (0, 3) {
+        use server() as srv{s} cell;
+        use host_nics() as nics{s};
+        // NIC k <- GPUs 2k and 2k+1. A name's {...} suffix takes no arithmetic, so 2k and 2k+1
+        // are bound by one-iteration loops, whose bounds are expressions.
+        for k in (0, 3) {
+            for g in ({k}*2, {k}*2+1) {
+                link srv{s}.gpu{g} nics{s}.nic{k} bandwidth=23593[MBps] latency=0[ns];
+            }
+        }
+    }
+
+    // Hosts 0-1 -> leaf0, hosts 2-3 -> leaf1: every NIC of a host to its leaf.
+    for s in (0, 1) {
+        for k in (0, 3) {
+            link nics{s}.nic{k} leaf0 bandwidth=23593[MBps] latency=25500[ns];
+        }
+    }
+    for s in (2, 3) {
+        for k in (0, 3) {
+            link nics{s}.nic{k} leaf1 bandwidth=23593[MBps] latency=25500[ns];
+        }
+    }
+
+    // One link per leaf to the single spine.
+    link leaf0 spine bandwidth=377487[MBps] latency=26500[ns];
+    link leaf1 spine bandwidth=377487[MBps] latency=26500[ns];
+}

@@ -1,4 +1,4 @@
-"""Switch copy only at PROGRAMMABLE switches (AllGatherFormulation.copy_switches, solve.cell_switch_copy).
+"""Switch copy only at PROGRAMMABLE switches (MILPFormulation.copy_switches, solve.cell_switch_copy).
 
 A copy is a forwarding decision: the switch must be told to replicate a flow to several ports. Only
 the switches ncclize writes a forwarding program for (Topology.programmable_switch_indices) can be,
@@ -53,19 +53,19 @@ def _mini():
 
 
 def test_copy_switches():
-    from teccl.solvers.allgather import AllGatherFormulation
+    from teccl.solvers.milp_formulation import MILPFormulation
     from teccl.topologies.hetero_tapered_cluster import HeteroTaperedCluster
 
     topo = _mini()
     network, pcie = set(topo.programmable_switch_indices), set(topo.switch_indices)
     assert network and network < pcie, (network, pcie)
-    f = AllGatherFormulation(_ui(True), topo)
+    f = MILPFormulation(_ui(True), topo)
     assert f.copy_switches == network, f.copy_switches
     assert not any(f.copies_at(rc) for rc in pcie - network)
-    assert AllGatherFormulation(_ui(False), topo).copy_switches == frozenset()
+    assert MILPFormulation(_ui(False), topo).copy_switches == frozenset()
     # A topology that does not restrict programmability keeps today's behaviour: every switch.
     het = HeteroTaperedCluster(TopologyParams(name="HeteroTaperedCluster", chunk_size=1))
-    assert AllGatherFormulation(_ui(True), het).copy_switches == set(het.switch_indices)
+    assert MILPFormulation(_ui(True), het).copy_switches == set(het.switch_indices)
     print(f"  [1] copy only at programmable switches: {sorted(network)} copy, root complexes "
           f"{sorted(pcie - network)} do not; none with copy off; all on an unrestricted topology")
 
@@ -73,14 +73,14 @@ def test_copy_switches():
 def test_model_structure():
     import gurobipy as gp
     from teccl.gurobi_env import get_gurobi_env
-    from teccl.solvers.allgather import AllGatherFormulation
+    from teccl.solvers.milp_formulation import MILPFormulation
 
     topo = _mini()
-    f = AllGatherFormulation(_ui(True), topo)
+    f = MILPFormulation(_ui(True), topo)
     f.model = gp.Model("structure", env=get_gurobi_env())
     f.initialize_variables()
     f.destination_constraints()
-    f.node_constraints([])
+    f.node_constraints()
     f.model.update()
     names = [c.ConstrName for c in f.model.getConstrs() if c.ConstrName.startswith("switch_flow_")]
 

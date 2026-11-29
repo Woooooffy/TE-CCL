@@ -4,29 +4,45 @@ import math
 import time
 from itertools import product
 from types import SimpleNamespace
-from typing import Dict, List, Set, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 import gurobipy as gp
 import numpy as np
 from gurobipy import GRB
 from teccl.gurobi_env import get_gurobi_env
 from teccl.input_data import *
-from teccl.sends import Branch, Send
+from teccl.sends import Branch, Send, delivery_index
 from teccl.solvers.base_formulation import BaseFormulation
+from teccl.solvers.demand import has_multicast
 from teccl.topologies.topology import Topology
 
 
-class AllGatherFormulation(BaseFormulation):
+def _send_order(send: Send):
+    """The order "10-Sends" lists records in: by start, then sender, identity and fan-out."""
+    return (send.epoch, send.sender, send.identity, send.fanout)
+
+
+def _segment(send: Send, branch: Branch) -> str:
+    """One hop of a demand's chain as "8-Chunk paths" / "7-Flows" write it: sender to receiver in
+    the send's start epoch, naming the switches in between (teccl_ncclize's PATH_SEGMENT_RE). A
+    switch copy is one line per branch, each with the send's sender and epoch."""
+    out = f"{send.sender}->{branch.receiver} in epoch {send.epoch}"
+    if branch.via:
+        out += " via switches " + " -> ".join(str(x) for x in branch.via)
+    return out
+
+
+class MILPFormulation(BaseFormulation):
     def __init__(self, user_input: UserInputParams, topology: Topology) -> None:
         super().__init__(user_input, topology)
         # The chunk-level integer program is demand-tensor driven and never branches on the
         # collective: it just satisfies self.demand, which teccl.solvers.demand builds per
-        # collective. The class keeps its AllGather name for the callers that import it, but the
-        # solver/log/model labels follow the collective actually being solved so an alltoall run
-        # does not overwrite an allgather log.
+        # collective. The solver/log/model labels follow the collective actually being solved,
+        # so an alltoall run does not overwrite an allgather log.
         self.collective_name = user_input.instance.collective.name.lower()
         # Whether this level's switches copy (InstanceParams.switch_copy may be per level).
-        self.switch_copy = resolve_switch_copy(user_input.instance, user_input.instance.level_depth)
+        self.switch_copy = resolve_switch_copy(user_input.instance, user_input.instance.level_depth,
+                                               Formulation.MILP)
         # WHICH switches may copy: only the programmable ones (Topology.programmable_switch_indices),
         # the same set ncclize writes a forwarding program for. A copy is a forwarding decision --
         # the switch must be told to replicate a flow to several ports -- so a self-routing switch
@@ -37,6 +53,27 @@ class AllGatherFormulation(BaseFormulation):
         self.copy_switches = frozenset(
             (topology.switch_indices if programmable is None else programmable)
             if self.switch_copy else ())
+        if user_input.instance.reduction_dual:
+            # The dual of a reduction: a copy here is a merge there, so a switch may copy only if
+            # it can reduce (teccl/reduction_design.md, 5.1). Every copy decision reads
+            # copies_at(), so this one line keeps the switch rule, class_copies, the acyclicity
+            # rows and the forest extraction consistent.
+            self.copy_switches &= frozenset(getattr(topology, "reducing_switch_indices", ()) or ())
+        # The switches whose streams are told apart as pass-through or copied (_add_role_vars):
+        # in the dual of a reduction, every copying switch is a reducing one -- but only when a
+        # merge costs something. With no reduction resource bounded (reduce_max_fanin,
+        # reduce_state_gb, reduce_throughput all unset) a merge is free, so two partials of one
+        # shard leaving the switch unmerged on one link in one class are dominated by merging them
+        # there: the same dominance that caps a copying switch's in-link at one copy per class
+        # (class_copies). The switch is then exactly an AllGather copying switch, and the role
+        # split would only triple its variables (rail_optimized_256gpu_dual_plane b4 RS: 917K
+        # columns against the AllGather's 319K, and no tier-1 incumbent in 50 min).
+        bounded = any(getattr(topology, name, None) is not None
+                      for name in ("reduce_max_fanin", "reduce_state_gb", "reduce_throughput"))
+        self.reducing_switches = (self.copy_switches
+                                  if user_input.instance.reduction_dual and bounded
+                                  else frozenset())
+        self.roles = {}
         self.solver_name = f"{user_input.instance.collective.name.title()}_MILP"
         self.required_flows = []
         self.flows_str_info = {}
@@ -156,7 +193,15 @@ class AllGatherFormulation(BaseFormulation):
         spends its capacity. Concurrent copies then exist only across classes. The exception is a
         link into a switch that cannot copy (copy off, or not programmable): it forwards one copy
         per copy received, so several receivers behind it need several copies -- max_copies, as
-        when switch copy is off."""
+        when switch copy is off.
+
+        A REDUCING switch is the other exception: there a copy is a merge, which costs the
+        switch's reduction resources, so two same-class copies on one link into it are not
+        dominated by one copy and a switch copy -- they are two partials passing through
+        unmerged. Its in-links carry max_copies, split by _add_role_vars into pass-through copies
+        and at most one copied stream."""
+        if j in self.reducing_switches:
+            return self.max_copies(s, c)
         if self.switch_copy and not (j in self._switches and not self.copies_at(j)):
             return 1
         return self.max_copies(s, c)
@@ -199,6 +244,41 @@ class AllGatherFormulation(BaseFormulation):
                                  name='pace_sum_%d_%d_%d_%d_%d' % (s, i, j, c, k))
             self.pace[s][i][j][c][k] = pace
 
+    def _add_role_vars(self) -> None:
+        """At every reducing switch w, each class-b pace variable of a link at w is split into
+        two: the copies w passes through unmerged and the one stream w copies (a merge, mirrored).
+
+            pace = pass + copy,    pass <= max_copies,    copy <= 1
+
+        `self.roles[(w, s, u, v, c, k)] = {b: (pass, copy)}` for link (u, v) at w (in-link v == w,
+        out-link u == w) sending in epoch k. A link between two reducing switches gets a pair at
+        each end: a stream copied at one may pass through the next. Only the copy part is charged
+        to the switch's reduction resources (switch_reduction_constraints, the fan-in row)."""
+        self.roles = {}
+        if not self.reducing_switches:
+            return
+        if not self.user_input.instance.switch_pipeline:
+            raise NotImplementedError(
+                "reducing switches need cut-through switches (switch_pipeline): pass-through and "
+                "copied streams are told apart per pace class")
+        cap = self.topology.capacity
+        for w in sorted(self.reducing_switches):
+            links = ([(u, w) for u in self.nodes if cap[u][w] > 0] +
+                     [(w, v) for v in self.nodes if cap[w][v] > 0])
+            for (u, v), s, c, k in product(links, self.sources, self.chunks, self.epochs):
+                classes = self._pace(s, u, v, c, k)
+                if not classes:
+                    continue
+                pair = {}
+                for b, var in classes.items():
+                    tag = "w_%d_s_%d_%d_%d_c_%d_k_%d_b_%d" % (w, s, u, v, c, k, b)
+                    p = self.model.addVar(0, self.max_copies(s, c), vtype=GRB.INTEGER,
+                                          name="role_pass_" + tag)
+                    q = self.model.addVar(0, 1, vtype=GRB.INTEGER, name="role_copy_" + tag)
+                    self.model.addConstr(var == p + q, name="role_sum_" + tag)
+                    pair[b] = (p, q)
+                self.roles[(w, s, u, v, c, k)] = pair
+
     def initialize_variables(self) -> None:
         """
             flow (s, i, j, c, k) : Whether chunk (s,c) is going on link (i,j) in epoch k.
@@ -216,8 +296,7 @@ class AllGatherFormulation(BaseFormulation):
         # feasible set or optimum -- and shrinks the model by num_nodes/#sources.
         # Relaying is preserved: an idle node still forwards an active source's
         # chunk as an intermediate i/j hop in flow[active_source][i][j] (the node
-        # dimension stays all num_nodes). (AStarFormulation overrides this to keep
-        # all nodes as sources -- see its initialize_variables.)
+        # dimension stays all num_nodes).
         self.sources = [s for s in self.nodes if self.demand[s].any()]
         # Sparse container: the dense num_nodes^3 x num_chunks x num_epochs list this
         # used to be is almost entirely zeros -- only real links carry a variable, and
@@ -258,6 +337,7 @@ class AllGatherFormulation(BaseFormulation):
                 # We leave the SWITCH_GPU link as it is as it links to the buffers on the GPUs and can not be set arbitarily.
                 self.flow[s][i][j][c][k] = self.model.addVar(
                     0, 1, vtype=GRB.INTEGER, name='flow_%d_%d_%d_%d_%d' % (s, i, j, c, k))
+        self._add_role_vars()
         logging.debug(
             f'Finished initializing flow variables in {time.time()-time_start}')
 
@@ -278,10 +358,10 @@ class AllGatherFormulation(BaseFormulation):
         logging.debug(
             f'Finished initializing buffer and demand_sat variables in {time.time()- time_start}')
 
-    def destination_constraints(self, astar_multiple_rounds: bool = False) -> None:
+    def destination_constraints(self) -> None:
         """
-            Adds constraints to the model for calculating the demand satisfied at each node after each epoch.
-            When astar_multiple_rounds is False, it adds constraints that demand must be satisfied by the end of the last epoch.
+            Adds constraints to the model for calculating the demand satisfied at each node after each epoch,
+            and that every demand is satisfied by the end of the last epoch.
         """
         logging.debug(f'Adding destination constraints')
         start = time.time()
@@ -311,10 +391,9 @@ class AllGatherFormulation(BaseFormulation):
                                 self.flow[s][i][d][c][k - alpha_num_back - beta_num_back])
                 self.model.addConstr(dem_sat_constr == self.total_demand_sat[
                     s][d][c][k], name="dest_total_last_s_%d_d_%d_c_%d_k_%d" % (s, d, c, k))
-                if not astar_multiple_rounds:
-                    # At the end of the last epoch, the demand must be satisfied if it is not an A* round
-                    self.model.addConstr(self.total_demand_sat[
-                        s][d][c][k] == self.demand[s][d][c], name="dest_final_s_%d_d_%d_c_%d_k_%d" % (s, d, c, k))
+                # At the end of the last epoch, the demand must be satisfied.
+                self.model.addConstr(self.total_demand_sat[
+                    s][d][c][k] == self.demand[s][d][c], name="dest_final_s_%d_d_%d_c_%d_k_%d" % (s, d, c, k))
         logging.debug(
             f'Finished adding destination constraints in {time.time() - start}')
 
@@ -362,7 +441,7 @@ class AllGatherFormulation(BaseFormulation):
             return self.flow[s][j][i][c][k - alpha_num_back - 1 - beta_num_back]
         return None
 
-    def node_constraint_helper(self, i: int, s: int, c: int, k: int, previous_round_buffers: List[List[int]]) -> None:
+    def node_constraint_helper(self, i: int, s: int, c: int, k: int) -> None:
         """
             Adds contraints to model how the buffer changes with each epoch.
             Adds constraints to model what flows can arise from a node given the buffers.
@@ -371,13 +450,8 @@ class AllGatherFormulation(BaseFormulation):
         if k == 0 and i != s:
             # The node i is not the source and the epoch is the first epoch.
             buffer_constr.add(self.buffer[s][i][c][k])
-            from_last_round = 0
-            if i not in self.topology.switch_indices and previous_round_buffers:
-                # If the node is not a switch then it can have the chunk from the previous round into the buffer.
-                # For a switch, buffer is always zero; the previous round flows are accounted in the flow constraints below.
-                from_last_round = previous_round_buffers[s][i][c][0]
             self.model.addConstr(
-                buffer_constr == from_last_round, name="node_first_buffer_s_%d_i_%d_c_%d_k_%d" % (s, i, c, k))
+                buffer_constr == 0, name="node_first_buffer_s_%d_i_%d_c_%d_k_%d" % (s, i, c, k))
         elif k == 0 and i == s:
             # max request for chunk C that originates from node s.
             dem_c = max([self.demand[s][d][c] for d in self.nodes])
@@ -393,11 +467,6 @@ class AllGatherFormulation(BaseFormulation):
                     arrival = self._arrival_flow(s, j, i, c, k)
                     if arrival is not None:
                         buffer_constr.add(arrival)
-            if previous_round_buffers and k < len(previous_round_buffers[s][i][c]):
-                if previous_round_buffers[s][i][c][k - 1] == 0 and previous_round_buffers[s][i][c][k] == 1:
-                    # The chunk sent in the previous round arrived by the beginning of epoch k
-                    # If previous k-1 is positive, it means the chunk has arrived before.
-                    buffer_constr.add(previous_round_buffers[s][i][c][k])
             self.model.addConstr(buffer_constr == self.buffer[
                 s][i][c][k], name="node_buffer_s_%d_i_%d_c_%d_k_%d" % (s, i, c, k))
         elif i in self.topology.switch_indices:
@@ -432,8 +501,10 @@ class AllGatherFormulation(BaseFormulation):
             # hence paced at its slowest link (see the pace-class note at the top of the class).
             # Every in-link counts at k - alpha, the GPU->switch one included: the traversal's
             # links all start in the sender's epoch. Epoch 0 is no exception -- a source GPU's
-            # epoch-0 send is relayed in epoch 0. (previous_round_buffers is A*-only and A* keeps
-            # its own timing rules, so it is not threaded through here.)
+            # epoch-0 send is relayed in epoch 0.
+            if i in self.reducing_switches:
+                self._reducing_switch_constr(s, i, c, k)
+                return
             inflow = defaultdict(lambda: gp.LinExpr(0.0))
             for j in self.nodes:
                 if self.topology.capacity[j][i] > 0:
@@ -472,9 +543,6 @@ class AllGatherFormulation(BaseFormulation):
                             switch_node_constr.add(
                                 self.flow[s][j][i][c][k - alpha_num_back - 1 - beta_num_back])
 
-            if previous_round_buffers and k < len(previous_round_buffers[s][i][c]):
-                switch_node_constr.add(previous_round_buffers[s][i][c][k])
-
             self._switch_egress_constr(
                 switch_node_constr,
                 [self.flow[s][i][v][c][k] for v in range(self.num_nodes) if self.topology.capacity[i][v] > 0],
@@ -500,6 +568,8 @@ class AllGatherFormulation(BaseFormulation):
                                                        first does not: it is dead flow as well)
                     An out-link into a switch that cannot copy may carry several copies
                     (`out_bound` > 1); then the max_ itself is used, as under `symmetry`.
+
+        A reducing switch (the dual of a reduction) takes _reducing_switch_constr instead.
         """
         no_drop = self.user_input.instance.switch_no_drop
         if not self.copies_at(switch):
@@ -543,7 +613,68 @@ class AllGatherFormulation(BaseFormulation):
                     if inflow.size() != 1 or inflow.getConstant():
                         self.model.addConstr(inflow <= 1, name="switch_single_" + tag)
 
-    def node_constraints(self, previous_buffers=None) -> None:
+    def _reducing_switch_constr(self, s: int, w: int, c: int, k: int) -> None:
+        """The switch rule at reducing switch w for (s, c) in epoch k, per class b, on the role
+        variables (_add_role_vars): pass-through copies are conserved, the copied stream feeds any
+        out-link, and reduce_max_fanin caps how many partials one merge combines.
+
+            pass:   sum(pass in) >= sum(pass out)            (== under switch_no_drop)
+            copy:   copy in >= copy out, per out-link
+                    copy in <= sum(copy out), copy in <= 1   (under switch_no_drop or symmetry,
+                                                              i.e. copy in == max(copy out))
+            fan-in: reduce_max_fanin * copy in >= sum(copy out)
+
+        As in the other switch rules, in-links count at k - alpha."""
+        instance = self.user_input.instance
+        no_drop = instance.switch_no_drop
+        exact_copy = no_drop or instance.symmetry
+        fanin = self.reduce_fanin()
+        cap = self.topology.capacity
+        pass_in = defaultdict(lambda: gp.LinExpr(0.0))
+        copy_in = defaultdict(lambda: gp.LinExpr(0.0))
+        for u in self.nodes:
+            if cap[u][w] > 0:
+                key = (w, s, u, w, c, k - self.get_alpha_num_back(u, w))
+                for b, (p, q) in self.roles.get(key, {}).items():
+                    pass_in[b].add(p)
+                    copy_in[b].add(q)
+        pass_out = defaultdict(list)
+        copy_out = defaultdict(list)
+        for v in self.nodes:
+            if cap[w][v] > 0:
+                for b, (p, q) in self.roles.get((w, s, w, v, c, k), {}).items():
+                    pass_out[b].append(p)
+                    copy_out[b].append(q)
+        classes = set(pass_out)
+        if no_drop:
+            # a class that reaches the switch with no out-link left is dead flow too
+            classes |= {b for b, expr in pass_in.items() if expr.size()}
+        for b in sorted(classes):
+            tag = "s_%d_i_%d_c_%d_k_%d_b_%d" % (s, w, c, k, b)
+            passed = gp.quicksum(pass_out.get(b, []))
+            if no_drop:
+                self.model.addConstr(pass_in[b] == passed, name="switch_pass_" + tag)
+            else:
+                self.model.addConstr(pass_in[b] >= passed, name="switch_pass_" + tag)
+            copies = copy_out.get(b, [])
+            for n, q in enumerate(copies):
+                self.model.addConstr(copy_in[b] >= q, name="switch_copy_%s_%d" % (tag, n))
+            if exact_copy and copy_in[b].size():
+                self.model.addConstr(copy_in[b] <= gp.quicksum(copies), name="switch_copied_" + tag)
+                self.model.addConstr(copy_in[b] <= 1, name="switch_single_" + tag)
+            # Implied by the per-out-link rows when there are no more out-links than the fan-in.
+            if fanin is not None and len(copies) > fanin:
+                self.model.addConstr(fanin * copy_in[b] >= gp.quicksum(copies),
+                                     name="reduce_fanin_" + tag)
+
+    def reduce_fanin(self) -> Optional[int]:
+        """How many partials one in-switch merge may combine (TopologyParams.reduce_max_fanin), in
+        the dual of a reduction; None when unbounded or when this is not a reduction's dual."""
+        if not self.user_input.instance.reduction_dual:
+            return None
+        return getattr(self.topology, "reduce_max_fanin", None)
+
+    def node_constraints(self) -> None:
         logging.debug(f'Adding node buffer and flow constraints')
         start = time.time()
         # s ranges only over demand-bearing sources; i (the node whose buffer/flow
@@ -551,7 +682,7 @@ class AllGatherFormulation(BaseFormulation):
         # an active source's chunk. flow/buffer for a zero-demand source are provably
         # 0 and were not created, so their constraints would be vacuous.
         for i, s, c, k in product(self.nodes, self.sources, self.chunks, self.epochs):
-            self.node_constraint_helper(i, s, c, k, previous_buffers)
+            self.node_constraint_helper(i, s, c, k)
         logging.debug(
             f'Finished adding node buffer and flow constraints in {time.time() - start}')
 
@@ -724,6 +855,68 @@ class AllGatherFormulation(BaseFormulation):
                     name="switch_acyc_s_%d_a_%d_b_%d_c_%d_k_%d" % (s, a, b, c, k))
         logging.debug(
             f'Finished adding switch acyclicity constraints in {time.time() - start}')
+
+    def switch_reduction_constraints(self) -> None:
+        """In-switch reduction resources, for the dual of a reduction (teccl/reduction_design.md,
+        5.2, 5.4). A copy of (s, c) in class b at switch i in epoch k is, mirrored, a merge of that
+        many streams, so with out_b = the class-b copies leaving i:
+
+          state        r_b in {0, 1} with (out-degree - 1) r_b >= copied_b - 1, so r_b = 1 at every
+                       real merge (copied_b >= 2, the copied out-streams); a class-b merge holds chunk * theta / (b + 1) of
+                       partial sums in each of the b + 1 epochs it streams, so per epoch
+                         sum r_b / (b + 1) over the merges live in it <= state / (chunk * theta)
+          throughput   sum out_b / (b + 1) over the streams live in an epoch
+                         <= reduce_throughput * epoch / chunk  (conservative: counts every stream
+                       leaving i, pass-through included)
+
+        The merge indicator reads the copied part of each stream (_add_role_vars): two partials
+        passing through unmerged hold no state. Only under reduction_dual, only at reducing switches, only when this level's
+        demand fans out at all (a unicast-only level has no merge), and only for a resource the
+        topology bounds. r_b is free where there is no merge, so it can only tighten the row and
+        never changes an optimum the resources allow.
+
+        The fan-in bound (5.3) is per merge, so it lives in the switch rule itself
+        (_switch_egress_constr); these rows sum over every identity merging at a switch."""
+        instance = self.user_input.instance
+        topo = self.topology
+        if not instance.reduction_dual or not self.copy_switches:
+            return
+        if not has_multicast(self.demand_spec):
+            return
+        state_gb = getattr(topo, "reduce_state_gb", None)
+        throughput = getattr(topo, "reduce_throughput", None)
+        if state_gb is None and throughput is None:
+            return
+        budget = state_gb / (topo.chunk_size * instance.reduce_skew) if state_gb is not None else None
+        rate_cap = throughput * self.epoch_duration / topo.chunk_size if throughput is not None else None
+        last = self.num_epochs - 1
+        for i in sorted(self.copy_switches):
+            outs = [v for v in self.nodes if topo.capacity[i][v] > 0]
+            state = defaultdict(lambda: gp.LinExpr(0.0))
+            thru = defaultdict(lambda: gp.LinExpr(0.0))
+            for s, c, k in product(self.sources, self.chunks, self.epochs):
+                streams = defaultdict(list)     # every class-b stream leaving i
+                copied = defaultdict(list)      # the copied ones: a merge, mirrored
+                for v in outs:
+                    for b, (p, q) in self.roles.get((i, s, i, v, c, k), {}).items():
+                        streams[b].extend((p, q))
+                        copied[b].append(q)
+                for b in streams:
+                    tag = "s_%d_i_%d_c_%d_k_%d_b_%d" % (s, i, c, k, b)
+                    if budget is not None and len(copied[b]) > 1:
+                        # copy parts are at most 1 each, so a merge is sum(copied) >= 2
+                        r = self.model.addVar(vtype=GRB.BINARY, name="reduce_live_" + tag)
+                        self.model.addConstr((len(copied[b]) - 1) * r >= gp.quicksum(copied[b]) - 1,
+                                             name="reduce_merge_" + tag)
+                        for t in range(k, min(k + b, last) + 1):
+                            state[t].add(r, 1.0 / (b + 1))
+                    if rate_cap is not None:
+                        for t in range(k, min(k + b, last) + 1):
+                            thru[t].add(gp.quicksum(streams[b]), 1.0 / (b + 1))
+            for t, expr in state.items():
+                self.model.addConstr(expr <= budget, name="reduce_state_i_%d_k_%d" % (i, t))
+            for t, expr in thru.items():
+                self.model.addConstr(expr <= rate_cap, name="reduce_rate_i_%d_k_%d" % (i, t))
 
     def chunk_symmetry_constraints(self) -> None:
         """
@@ -923,84 +1116,63 @@ class AllGatherFormulation(BaseFormulation):
 
     def hierarchical_objective_tiers(self) -> List[Tuple[str, gp.LinExpr, float]]:
         """
-        The tiers of ObjectiveType.LEXICOGRAPHIC (highest priority first), the MILP
-        counterpart of LPFormulation.hierarchical_objective_tiers -- same quantities, summed
-        over the extra chunk index this formulation carries:
+        The tiers of ObjectiveType.LEXICOGRAPHIC (highest priority first):
 
-          tier 0, makespan:      the epoch by which every demand is met (makespan_tier).
-          tier 1, host relay:    flow leaving a host that did not originate there (s != n).
-          tier 2, latency+chain: latency + switch_chain at equal weight, where
-                                   latency      = -sum over (s, d, c, k) of total_demand_sat:
-                                                  every chunk pays one unit for every epoch it
-                                                  has not landed yet;
-                                   switch_chain = flow entering a switch, one unit per hop, so
-                                                  the length of the switch chain a unit
-                                                  traverses: 0 for a direct link, 1 for
-                                                  gpu->switch->gpu, 3 for leaf->spine->leaf.
+          tier 0, makespan:     the epoch by which every demand is met (makespan_tier).
+          tier 1, switch_chain: flow on every link INTO a switch (switch_ingress_links), one unit
+                                per hop: 0 for a direct GPU link, 1 for gpu -> switch -> gpu, 3 for
+                                leaf -> spine -> leaf. The LP's switch_chain tier counts the same.
 
-        Latency and switch chain share one tier, after host relay. As separate tiers (latency
-        above relay above chain, as the LP still has them), latency pinned at its exact optimum
-        decides the routing alone: on rail_optimized_256gpu_dual_plane b4 that is every cell's
-        ingress saturated in every epoch, which costs switch_chain 119+ against the 64 of a leaf
-        broadcast, for 2.45% of summed completion epochs. One tier lets a switch hop be traded
-        against landing time. The weight is 1 because both terms count the same kind of event --
-        one chunk at one place for one epoch: a delivery that waits an epoch, or a copy that
-        enters a switch -- so a hop is worth taking exactly when it lands a chunk an epoch
-        earlier. On b4 the latency-saturating side still wins at weight 1 (break-even about 3.7
-        per hop: constructed chain design (-9152, 124) = -9028 against leaf broadcast
-        (-8928, 64) = -8864), and the merged tier reached the same flat finish as the four
-        separate tiers (611 flat epochs) in ~1050 s instead of 4588 s.
+        Charging the hop from a GPU into its first switch is what makes a copy worth having: one
+        send up to a leaf that copies it to many cells costs one hop, the same deliveries sent
+        separately cost one each. Charging only switch -> switch hops (2026-11-28, 69be1d0) lost
+        that: on rail_optimized_256gpu_dual_plane b4 AllGather the spine-free optimum is 0, the
+        tier took the first zero-spine schedule it found, with 10x the coarse sends of the
+        merged-tier one (1526 against 153, fan-out 4 against 25) and a flat finish 0.8% later.
 
-        Relay therefore outranks latency on the MILP: only makespan can force a host relay. The
-        tier has negative coefficients, so it is not a cost tier (no floor stop), but like every
-        tier after the first it gets the pre-root NoRel search, and as the last tier it stops at
-        BaseFormulation.LAST_TIER_MIP_GAP (see _set_cost_tier_stops and _set_last_tier_gap).
+        There is no latency half: the left shift (teccl/retime.py) re-times the schedule
+        afterwards, and on SyCCL's 32-GPU ReduceScatter latency + hops ran to its 2 h cap at a
+        30.6% gap while hops alone gave the same schedule (85 fine epochs, 256 coarse
+        switch -> switch hops) at once. There is no host relay tier (the LP has one): a forward
+        by a GPU that wants the chunk replaces a send from its source one for one, and what that
+        tier was guarding -- a cell forwarding in its arrival epoch -- is a constraint,
+        forward_dwell_constraints.
+
+        switch_chain has no negative coefficient, so it is a COST tier: it stops at its floor and
+        gets the pre-root NoRel search, and as the last tier it stops at
+        BaseFormulation.LAST_TIER_MIP_GAP or LAST_TIER_TIME_LIMIT, whichever comes first (see
+        _set_cost_tier_stops and _set_last_tier_gap).
 
         Only variables that were actually created are read; the sparse flow container returns
         0.0 for the (s, i, j, c, k) combinations initialize_variables skipped, which add into
-        a LinExpr as a constant exactly as the single-objective code above does.
+        a LinExpr as a constant.
         """
         instance = self.user_input.instance
-
         demanded = [(s, d, c) for s, d, c in product(self.sources, self.nodes, self.chunks)
                     if self.demand[s][d][c]]
         makespan = self.makespan_tier(
             lambda k: (self.total_demand_sat[s][d][c][k] for s, d, c in demanded))
 
-        relay = gp.LinExpr(0.0)
-        for n in self.host_indices():
-            for j in self.nodes:
-                if self.topology.capacity[n][j] <= 0:
-                    continue
-                for s in self.sources:
-                    if s == n:
-                        continue
-                    for c, k in product(self.chunks, self.epochs):
-                        relay.add(self.flow[s][n][j][c][k], 1.0)
-
-        latency_chain = gp.LinExpr(0.0)
-        for s, d, c, k in product(self.sources, self.nodes, self.chunks, self.epochs):
-            if self.demand[s][d][c]:
-                latency_chain.add(self.total_demand_sat[s][d][c][k], -1.0)
+        switch_chain = gp.LinExpr(0.0)
         for (i, j) in self.switch_ingress_links():
             for s, c, k in product(self.sources, self.chunks, self.epochs):
-                latency_chain.add(self.flow[s][i][j][c][k], 1.0)
+                switch_chain.add(self.flow[s][i][j][c][k], 1.0)
 
         return [
             ("makespan", makespan, instance.objective_makespan_rel_tol),
-            ("host_relay", relay, instance.objective_relay_rel_tol),
-            ("latency_chain", latency_chain, 0.0),
+            ("switch_chain", switch_chain, 0.0),
         ]
 
-    def encode_problem(self, use_one_less_epoch: bool = False, previous_buffers: List[List[int]] = []) -> int:
+    def encode_problem(self, use_one_less_epoch: bool = False) -> int:
         setup_start = time.time()
         self.model = gp.Model(self.solver_name, env=get_gurobi_env())
         self.initialize_variables()
         self.destination_constraints()
-        self.node_constraints(previous_buffers)
+        self.node_constraints()
         self.forward_dwell_constraints()
         self.capacity_constraints()
         self.switch_acyclicity_constraints()
+        self.switch_reduction_constraints()
         self.chunk_symmetry_constraints()
         if use_one_less_epoch:
             self.use_one_less_epoch()
@@ -1182,6 +1354,15 @@ class AllGatherFormulation(BaseFormulation):
             A GPU already on the forest is a join too: it holds the chunk, and the stream that
             delivered it is the parent of whatever it sends.
 
+            At a REDUCING switch the solve says which of its streams are copied and which pass
+            through (_add_role_vars, read back as `self.role_counts`), and a stream keeps its role
+            across the switch: a pass-through output continues a pass-through input, the copied
+            outputs continue the one copied input. So an output is traced in a role it still has
+            room for (copy first, so the forest shares what the solve shares), the copied input is
+            joined like any copy, and a pass-through input feeds one output. Each hop carries the
+            role at its downstream end (None unless that end is a reducing switch), which
+            _commit uses to count both ends.
+
             This is a depth-first search WITH BACKTRACKING: when a switch has several viable
             predecessors (common under switch_copy) the greedy min-epoch pick may dead-end at a
             cut-through top-switch mesh even though a real predecessor reaches the source; on a
@@ -1203,28 +1384,42 @@ class AllGatherFormulation(BaseFormulation):
         # `node` is a switch whenever out_flow is set: it joins an already-traced input only if it
         # can replicate it (copies_at); a switch that cannot copy forwards each input once.
         copy = self.copies_at(node)
+        reducing = out_flow is not None and node in self.reducing_switches
         pace = out_pace if out_flow is not None and self._paced(out_flow[1], out_flow[2]) else None
         candidates = self.get_viable_predecessors(flows, s, node, c, k, pred_memo, pace)
         if out_flow is not None and copy:
             candidates = sorted(candidates, key=lambda fb: forest.used.get(fb, 0) == 0)
-        for f, f_pace in candidates:
+        roles = [r for r in ("copy", "pass")
+                 if forest.role_used[(node, out_flow, out_pace, r)]
+                 < self.role_counts.get((node, out_flow, out_pace, r), 0)] if reducing else [None]
+        for role, (f, f_pace) in product(roles, candidates):
             pred = f[1]
             if (pred, f[4]) in visited:
                 # picking f would revisit a same-epoch vertex -> a zero-time cycle; skip it.
                 continue
-            if out_flow is not None:
+            if reducing:
+                solved = self.role_counts.get((node, f, f_pace, role), 0)
+                if forest.role_used[(node, f, f_pace, role)] >= solved:
+                    # every copied input is already joinable (below); a pass-through input feeds
+                    # one output per copy the solve passed through
+                    if role == "pass" or not solved:
+                        continue
+                if role == "copy" and (node, f, f_pace) in forest.copy_stream:
+                    return [], forest.copy_stream[(node, f, f_pace)]
+            elif out_flow is not None:
                 used = forest.used.get((f, f_pace), 0)
                 if copy and used:
                     return [], (f, f_pace, 0)
                 if not copy and used >= self.stream_copies(f, f_pace):
                     continue
+            hop = (f, f_pace, role)
             if pred == s:
                 # reached the chunk source node.
-                return [(f, f_pace)], None
+                return [hop], None
             if pred not in self.topology.switch_indices:
                 held = forest.delivered.get((s, c, pred))
                 if held is not None:
-                    return [(f, f_pace)], held
+                    return [hop], held
                 # A GPU relays out of its buffer; the epoch it received the chunk is given by
                 # buffer. Without a buffer var this branch can't be continued -> try the next.
                 if (s, pred, c) not in buffers:
@@ -1238,18 +1433,29 @@ class AllGatherFormulation(BaseFormulation):
                 flows, s, pred, c, nk, visited | {(pred, f[4])}, pred_memo, buffers, budget, forest,
                 out_flow=f if pred in self.topology.switch_indices else None, out_pace=f_pace)
             if sub is not None:
-                return [(f, f_pace)] + sub[0], sub[1]
+                return [hop] + sub[0], sub[1]
         return None
 
     def _commit(self, forest: SimpleNamespace, s: int, c: int, hops: List, anchor) -> None:
-        """Add a traced path's new streams to the forest, source side first."""
+        """Add a traced path's new streams to the forest, source side first.
+
+        A hop's role (None unless its downstream end is a reducing switch) is counted at that
+        switch; its upstream end, if that is a reducing switch w, takes the role of the stream it
+        continues there (a stream keeps its role across w) and is counted at w too."""
         parent = anchor
-        for f, b in reversed(hops):
+        for f, b, role in reversed(hops):
             stream = (f, b, forest.used.get((f, b), 0))
             forest.used[(f, b)] = stream[2] + 1
             forest.parent[stream] = parent
             if parent is not None:
                 forest.children[parent].append(stream)
+            if role is not None:
+                forest.role_of[stream] = role
+                forest.role_used[(f[2], f, b, role)] += 1
+                if role == "copy":
+                    forest.copy_stream[(f[2], f, b)] = stream
+            if parent is not None and f[1] in self.reducing_switches:
+                forest.role_used[(f[1], f, b, forest.role_of[parent])] += 1
             if f[2] not in self.topology.switch_indices:
                 forest.delivered[(s, c, f[2])] = stream
             parent = stream
@@ -1279,37 +1485,10 @@ class AllGatherFormulation(BaseFormulation):
                                      f"traversal keeps one class end to end")
             sends.append(Send(identity=(f[0], f[3]), sender=f[1], epoch=f[4],
                               fanout=tuple(branches), span=max(classes) + 1))
-        sends.sort(key=lambda x: (x.epoch, x.sender, x.identity, x.fanout))
+        sends.sort(key=_send_order)
         return sends
 
-    def chunk_flow_path_to_string(self, chunk_path: List[Tuple[int, int, int, int, int]]) -> Tuple[int, List[str]]:
-        """
-            Convert the input flow path to a string merging the flows that go through the switches.
-        """
-        path = []
-        start = 0
-        next = 0
-        chunk_path = chunk_path[::-1]
-        while start < len(chunk_path):
-            accumulated_flows = [chunk_path[start]]
-            # Find the flows that goes through the switches.
-            while chunk_path[next][2] in self.topology.switch_indices:
-                next += 1
-                accumulated_flows.append(chunk_path[next])
-            start_node = accumulated_flows[0][1]
-            end_node = accumulated_flows[-1][2]
-            sending_epoch = accumulated_flows[0][4]
-            switches = " -> ".join([str(x[2]) for x in accumulated_flows[:-1]])
-            if switches:
-                path.append(
-                    (sending_epoch, f'{start_node}->{end_node} in epoch {sending_epoch} via switches {switches}'))
-            else:
-                path.append(
-                    (sending_epoch, f'{start_node}->{end_node} in epoch {sending_epoch}'))
-            start = next = next + 1
-        return path
-
-    def dfs_remove_unnecessary_flows(self, astar: bool) -> Tuple[List[Tuple[int, int, int, int, int]], Dict]:
+    def dfs_remove_unnecessary_flows(self) -> Tuple[List[Tuple[int, int, int, int, int]], Dict]:
         """
             This function removes the unnecessary flows from the list of flows.
             Traces the path of the chunk from the destination to the source accumulating the flows required to satisfy the demand.
@@ -1317,32 +1496,27 @@ class AllGatherFormulation(BaseFormulation):
         """
         flows, demand_met_epoch, buffers, _ = self.get_flows_buffer_demand()
         logging.debug(f'Number of flows before pruning: {len(flows)}')
-        if astar:
-            # In an A* round, we can't say whether a flow is required or not until the end of all the rounds as
-            #  the node receiving the chunk may be an intermediate node in the path to the destination in the later rounds.
-            flows.sort(key=lambda x: x[4])
-            flows_str_info = {}
-            flows_str_info["1-Epoch_Duration"] = self.epoch_duration
-            flows_str_info["2-Expected_Epoch_Duration"] = self.expected_epoch_duration
-            flows_str_info["3-Epochs_Required"] = self.find_demand_satisfied_k() + 1
-            flows_str_info["4-Collective_Finish_Time"] = flows_str_info["1-Epoch_Duration"] * flows_str_info["3-Epochs_Required"]
-            # node_per_chassis * chassis assumes every chassis contributes the same GPU
-            # count; on heterogeneous topologies (e.g. HeteroTaperedCluster) that undercounts
-            # the real number of demand-bearing sources. Count actual sources from self.demand
-            # instead -- correct for any topology, and unaffected by AStar's self.sources
-            # override (self.demand itself is never overridden), so it holds here even though
-            # this branch runs for AStarFormulation instances too.
-            num_data_sources = sum(1 for s in self.nodes if self.demand[s].any())
-            flows_str_info["5-Algo_Bandwidth"] = num_data_sources * self.topology.chunk_size * self.num_chunks / flows_str_info["4-Collective_Finish_Time"]
-            flows_str_info['7-Flows'] = [
-                f"Chunk {c} from {s} traveled over {i}->{j} in epoch {k}" for s, i, j, c, k in flows]
-            return flows, flows_str_info
+        # Three steps, each reading only what the previous one produced: the solver's flows become
+        # the forest of Sends (`self.sends`, the schedule), the schedule is optionally re-timed, and
+        # every output section is rendered from the schedule alone -- so whatever happens to the
+        # records between extraction and rendering is what the output describes.
+        required_flows = self._extract_sends(flows, demand_met_epoch, buffers)
+        self._retime_sends()
+        return required_flows, self._render_schedule()
+
+    def _extract_sends(self, flows: List[Tuple[int, int, int, int, int]],
+                       demand_met_epoch: Dict[Tuple[int, int, int], int],
+                       buffers: Dict[Tuple[int, int, int], int]
+                       ) -> List[Tuple[int, int, int, int, int]]:
+        """The solver's flows -> the forest of streams every traced demand uses -> `self.sends`.
+
+        Also leaves the per-demand VIEW of that forest as solved (`per_demand_paths`,
+        `per_demand_classes`) and the demands no acyclic path was found for (`untraced_demands`).
+        Those describe the solver's routing and timing; the output is rendered from `self.sends`.
+        Returns the flow tuples the traced demands use, in epoch order.
+        """
         required_flows = set()
-        required_flows_str = set()
         flows = set(flows)
-        chunk_paths = {}
-        demand_met_str = defaultdict(
-            lambda: defaultdict(lambda: defaultdict(float)))
         # (s, d, c, k) -> [(s, i, d, c, k'), ...]. Memoizes the viable incoming flows that
         # could have delivered chunk (s, c) to d by epoch k (a pure function of `flows`).
         pred_memo = {}
@@ -1354,7 +1528,19 @@ class AllGatherFormulation(BaseFormulation):
         #   children:  the inverse, for grouping the forest into sends
         #   used:      (flow, class) -> streams of it committed so far
         #   delivered: (s, c, non-switch node) -> the stream that lands the chunk there
-        forest = SimpleNamespace(parent={}, children=defaultdict(list), used={}, delivered={})
+        #   role_of:     stream entering a reducing switch -> "pass" | "copy" there
+        #   role_used:   (reducing switch, flow, class, role) -> streams committed in that role
+        #   copy_stream: (reducing switch, flow, class) -> the copied stream entering it
+        forest = SimpleNamespace(parent={}, children=defaultdict(list), used={}, delivered={},
+                                 role_of={}, role_used=defaultdict(int), copy_stream={})
+        # What the solve split at each reducing switch: (switch, flow, class, role) -> copies.
+        self.role_counts = {}
+        for (w, s_, u, v, c_, k), pair in self.roles.items():
+            for b, (p, q) in pair.items():
+                for role, var in (("pass", p), ("copy", q)):
+                    n = int(round(var.X))
+                    if n:
+                        self.role_counts[(w, (s_, u, v, c_, k), b, role)] = n
         # The traced paths as flow tuples, keyed like the demand, and the demands no acyclic path
         # was found for. The paths are a per-demand VIEW of the forest (walk a demand's delivery
         # up to the source); `self.sends` below is the forest itself.
@@ -1371,8 +1557,6 @@ class AllGatherFormulation(BaseFormulation):
             if (s, d, c) not in demand_met_epoch:
                 logging.warning(f"Demand not satisfied for s_{s}, d_{d}, c_{c}")
                 continue
-            demand_met_str[f"GPU {d}"][f"GPU {s}"][f"Chunk {c}"] = self.epoch_duration * (
-                demand_met_epoch[(s, d, c)] + 1)
             # We use demand_met as the last step may not have a buffer variable.
             demand_met_k = demand_met_epoch[(s, d, c)]
             # Trace the chunk's delivery back to the source with a backtracking DFS. It follows
@@ -1409,20 +1593,57 @@ class AllGatherFormulation(BaseFormulation):
             required_flows.update(my_path)
             self.per_demand_paths[(s, d, c)] = my_path
             self.per_demand_classes[(s, d, c)] = classes
-            chunk_str_path = self.chunk_flow_path_to_string(my_path)
-            chunk_paths[f"Demand at {d} for chunk {c} from {s} met by epoch {demand_met_k}"] = [
-                x[1] for x in chunk_str_path]
-            for epoch, cpath in chunk_str_path:
-                required_flows_str.add(
-                    (epoch, f"Chunk {c} from {s} traveled over {cpath}"))
 
         # The authoritative result: one Send per physical transmission (teccl/sends.py).
         self.sends = self._sends_of_forest(forest)
         logging.debug(f'Number of flows after pruning: {len(required_flows)}')
         required_flows = list(required_flows)
         required_flows.sort(key=lambda x: x[4])
-        required_flows_str = list(required_flows_str)
-        required_flows_str.sort(key=lambda x: x[0])
+        return required_flows
+
+    def _retime_sends(self) -> None:
+        """The left shift (teccl/retime.py) on `self.sends`, if InstanceParams.left_shift asks for
+        it. The ledger is this formulation's own capacity row: link (i, j) carries
+        capacity * epoch_duration chunks per epoch, and a send of volume v and span sigma streams
+        v / sigma of it in each epoch it holds the link."""
+        self.retime_report = None
+        if not self.user_input.instance.left_shift:
+            return
+        from teccl.retime import left_shift
+        shifted, report = left_shift(
+            self.sends, lambda link: self.topology.capacity[link[0]][link[1]] * self.epoch_duration)
+        self.sends = sorted(shifted, key=_send_order)
+        self.retime_report = report
+        print(f"[MILP] {report.summary()}")
+
+    def _render_schedule(self) -> Dict:
+        """Every output section, from `self.sends` and the demand alone.
+
+        A traced demand's chain is read off the records (`delivery_index`: on a forest, the send
+        that delivered an identity to a node is unique), so the chunk paths, the flows, the demand
+        completion times and the epoch count all describe the records -- re-timed or not.
+        """
+        index = delivery_index(self.sends)
+        chunk_paths = {}
+        lines = set()
+        demand_met_str = defaultdict(lambda: defaultdict(lambda: defaultdict(float)))
+        epochs_required = 0
+        for s, d, c in self.per_demand_paths:
+            chain, cur = [], d
+            while cur != s:
+                send, branch = index[((s, c), cur)]
+                chain.append((send, branch))
+                cur = send.sender
+            chain.reverse()
+            ready = chain[-1][1].ready
+            epochs_required = max(epochs_required, ready)
+            # `ready` is the first epoch d holds the chunk; the demand is met by the end of the
+            # epoch before it -- the index total_demand_sat first turns on at.
+            demand_met_str[f"GPU {d}"][f"GPU {s}"][f"Chunk {c}"] = self.epoch_duration * ready
+            segments = [_segment(send, branch) for send, branch in chain]
+            chunk_paths[f"Demand at {d} for chunk {c} from {s} met by epoch {ready - 1}"] = segments
+            lines.update((send.epoch, f"Chunk {c} from {s} traveled over {seg}")
+                         for (send, _b), seg in zip(chain, segments))
         flows_str_info = {}
         # The collective this MILP actually solved (allgather or alltoall), so ncclize builds the
         # right collective instead of assuming allgather; "0-Formulation" is emitted alongside it
@@ -1430,18 +1651,20 @@ class AllGatherFormulation(BaseFormulation):
         # structural nested-vs-flat sniff is only a fallback for schedules predating the field.
         flows_str_info["0-Collective"] = self.collective_name
         flows_str_info["0-Formulation"] = "MILP"
-        if self.user_input.instance.collective in (Collective.GATHER, Collective.BROADCAST):
-            flows_str_info["0-Root"] = self.user_input.instance.root
+        if self.demand_spec.root is not None:
+            flows_str_info["0-Root"] = self.demand_spec.root
         flows_str_info["1-Epoch_Duration"] = self.epoch_duration
         flows_str_info["2-Expected_Epoch_Duration"] = self.expected_epoch_duration
-        flows_str_info["3-Epochs_Required"] = self.find_demand_satisfied_k() + 1
+        flows_str_info["3-Epochs_Required"] = epochs_required
         flows_str_info["4-Collective_Finish_Time"] = flows_str_info["1-Epoch_Duration"] * flows_str_info["3-Epochs_Required"]
-        # See the astar branch above: node_per_chassis * chassis assumes uniform GPUs-per-
-        # chassis, which breaks on heterogeneous topologies. len(self.sources) is exactly the
-        # demand-bearing source count here (self.sources is not overridden on this path).
-        flows_str_info["5-Algo_Bandwidth"] = len(self.sources) * self.topology.chunk_size * self.num_chunks / flows_str_info["4-Collective_Finish_Time"]
+        # len(self.sources) is the demand-bearing source count, which is right on heterogeneous
+        # topologies too (node_per_chassis * chassis assumes uniform GPUs per chassis).
+        # A schedule that delivers nothing (every demand untraced) finishes at 0 and moves nothing.
+        finish = flows_str_info["4-Collective_Finish_Time"]
+        flows_str_info["5-Algo_Bandwidth"] = (len(self.sources) * self.topology.chunk_size
+                                              * self.num_chunks / finish) if finish else 0.0
         flows_str_info["6-Demand_Met"] = demand_met_str
-        flows_str_info['7-Flows'] = [x[1] for x in required_flows_str]
+        flows_str_info['7-Flows'] = [line for _epoch, line in sorted(lines)]
         flows_str_info['8-Chunk paths'] = chunk_paths
         flows_str_info["9-Chunk_Size"] = self.topology.chunk_size
         # The transmissions themselves (teccl_ncclize.parse_sends): a switch copy is ONE record
@@ -1454,7 +1677,7 @@ class AllGatherFormulation(BaseFormulation):
              "branches": [{"to": b.receiver, "via": list(b.via), "ready": b.ready}
                           for b in x.fanout]}
             for x in self.sends]
-        return required_flows, flows_str_info
+        return flows_str_info
 
     def find_demand_satisfied_k(self):
         satisfied_epochs = {}
@@ -1533,8 +1756,7 @@ class AllGatherFormulation(BaseFormulation):
                 # under debug to confirm/locate any (e.g. if that constraint is disabled).
                 self.diagnose_switch_phantom_cycles()
             if not self.required_flows:
-                self.required_flows, self.flows_str_info = self.dfs_remove_unnecessary_flows(
-                    astar=False)
+                self.required_flows, self.flows_str_info = self.dfs_remove_unnecessary_flows()
             return self.required_flows, self.flows_str_info
         else:
             return [], {}
