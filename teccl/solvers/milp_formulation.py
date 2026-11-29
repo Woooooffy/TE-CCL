@@ -1140,7 +1140,8 @@ class MILPFormulation(BaseFormulation):
 
         switch_chain has no negative coefficient, so it is a COST tier: it stops at its floor and
         gets the pre-root NoRel search, and as the last tier it stops at
-        BaseFormulation.LAST_TIER_MIP_GAP (see _set_cost_tier_stops and _set_last_tier_gap).
+        BaseFormulation.LAST_TIER_MIP_GAP or LAST_TIER_TIME_LIMIT, whichever comes first (see
+        _set_cost_tier_stops and _set_last_tier_gap).
 
         Only variables that were actually created are read; the sparse flow container returns
         0.0 for the (s, i, j, c, k) combinations initialize_variables skipped, which add into

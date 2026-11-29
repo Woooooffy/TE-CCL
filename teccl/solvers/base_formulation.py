@@ -311,15 +311,22 @@ class BaseFormulation(ABC):
             if hours is not None:
                 self.model.getMultiobjEnv(index).setParam("TimeLimit", hours * 60 * 60)
 
-    # Relative MIPGap of the LAST lexicographic tier of a MIP. Every tier above it is solved to the
-    # global gap, because its value is pinned for the tiers below; the last tier pins nothing, so
-    # proving it to 1e-4 only buys a certificate. On rail_optimized_256gpu_dual_plane b4 that
-    # certificate is never reached: the latency+chain tier's incumbent was within 0.94% of its root
-    # bound at 1047 s, and the first post-cut LP re-solve then ran to the 2 h cap without finishing.
-    # Relative to the tier's value, so on a latency-dominated tier (|value| ~9000 on b4) 1% is ~90
-    # units -- about the whole switch-hop slack, but less than the 2.5% a latency-losing leaf
-    # broadcast sits from the bound.
-    LAST_TIER_MIP_GAP = 0.01
+    # Relative MIPGap and time limit of the LAST lexicographic tier of a MIP; the pass stops at
+    # whichever comes first. Every tier above it is solved to the global gap, because its value is
+    # pinned for the tiers below (makespan, the first tier, is solved exactly); the last tier pins
+    # nothing, so closing it only buys a certificate on a secondary cost. Measured on the
+    # makespan > switch_chain (hops into switches) tiers, 2026-11-28/29:
+    #   SyCCL 32-GPU AllGather / ReduceScatter: the gap fell below 10% about 170 s / 430 s into the
+    #     tier (AllGather at 238 against its final 232; ReduceScatter at its final 352), and the
+    #     last improvement of either came by about 320 s into the tier.
+    #   rail_optimized_256gpu_dual_plane b4: the bound is the trivial 64, so no gap below ~49% is
+    #     reachable and the time limit decides; the pre-root search is at ~240 after 810 s (~150
+    #     at 4000 s, 125 at 6430 s), and the flat finish moves by at most 2-3 fine epochs (~0.5%)
+    #     across those incumbents.
+    # The run's own time limit still applies on top (_last_tier_limit), and objective_tier_time_limit
+    # overrides the last tier's limit when it names one.
+    LAST_TIER_MIP_GAP = 0.10
+    LAST_TIER_TIME_LIMIT = 900.0
 
     # Root-LP algorithm of the LAST tier, used only while GurobiParams.method is automatic (-1):
     # barrier alone. On rail_optimized_256gpu_dual_plane b4 the automatic choice, concurrent LP,
@@ -331,23 +338,30 @@ class BaseFormulation(ABC):
     # bound misses the gap, barrier is followed by crossover before the search goes on.
     LAST_TIER_METHOD = 2
 
+    def _last_tier_limit(self) -> float:
+        """Seconds the last tier's pass may run: LAST_TIER_TIME_LIMIT, within the run's limit."""
+        return min(self.LAST_TIER_TIME_LIMIT, self.model.Params.TimeLimit)
+
     def _set_last_tier_gap(self) -> None:
         """Let the last tier of a MIP stop at LAST_TIER_MIP_GAP instead of the global MIPGap (kept
-        if it is already looser), and solve its root LP with LAST_TIER_METHOD unless the user
-        chose an LP method."""
+        if it is already looser) or after LAST_TIER_TIME_LIMIT, whichever comes first, and solve its
+        root LP with LAST_TIER_METHOD unless the user chose an LP method. _set_tier_params applies
+        objective_tier_time_limit afterwards, so a limit named there wins."""
         if not self.model.IsMIP or self.model.NumObj < 2:
             return
         gap = max(self.LAST_TIER_MIP_GAP, self.model.Params.MIPGap)
         last = self.model.NumObj - 1
         env = self.model.getMultiobjEnv(last)
         env.setParam("MIPGap", gap)
+        limit = self._last_tier_limit()
+        env.setParam("TimeLimit", limit)
         method = self.model.Params.Method
         if method == -1:
             method = self.LAST_TIER_METHOD
             env.setParam("Method", method)
         names = getattr(self, "objective_tier_names", None) or [""] * self.model.NumObj
         self.model.message(f"objective {last + 1} ({names[last]}) is the last tier: "
-                           f"MIPGap {gap:g}, root LP Method {method}")
+                           f"MIPGap {gap:g}, time limit {limit:g} s, root LP Method {method}")
 
     # Pre-root heuristic budget of a cost tier (_set_cost_tier_stops): seconds per model nonzero,
     # capped. Scaled to the model because the search runs its whole budget whenever it does not
@@ -363,10 +377,11 @@ class BaseFormulation(ABC):
     # (bound 64, against an optimum of at least 119) changed nothing. The rest stays with the root
     # LP, which still proves optimality where its bound meets the incumbent.
     COST_TIER_NOREL_SHARE_OF_LIMIT = 0.9
-    # The LAST tier's search, when it has no limit of its own: it hands nothing to a later tier, so
-    # it may take most of the run's time limit (COST_TIER_NOREL_SHARE_OF_LIMIT of it) instead of the
-    # 600 s cap, still scaled to the model so a small model whose search misses the floor does not
-    # sit in it. On rail_optimized_256gpu_dual_plane b4 (6.5M nonzeros, the cap) the into-switch
+    # The LAST tier's search, when objective_tier_time_limit names no limit for it: it hands nothing
+    # to a later tier, so it may take most of the tier's own limit (COST_TIER_NOREL_SHARE_OF_LIMIT of
+    # LAST_TIER_TIME_LIMIT) instead of the 600 s cap, still scaled to the model so a small model
+    # whose search misses the floor leaves its branch-and-bound the time (the SyCCL 32-GPU
+    # AllGather's last tier improved only in branch-and-bound). On rail_optimized_256gpu_dual_plane b4 (6.5M nonzeros, the cap) the into-switch
     # switch_chain search took 1317 -> 267 in its 600 s and was still falling, then the root LP
     # (bound 64, against a known feasible 153) and 6100 s of root cut loop changed nothing; on the
     # SyCCL 32-GPU models (~0.1M nonzeros) this is ~100 s.
@@ -400,16 +415,14 @@ class BaseFormulation(ABC):
         The budget is COST_TIER_NOREL_SHARE_OF_LIMIT of the tier's time limit (`limits`, hours per
         tier, objective_tier_time_limit) when it has one, else scaled to the model size: capped at
         COST_TIER_NOREL_MAX_SECONDS for a tier with tiers after it, and at
-        COST_TIER_NOREL_SHARE_OF_LIMIT of the run's TimeLimit for the last tier.
+        COST_TIER_NOREL_SHARE_OF_LIMIT of the last tier's own limit (_last_tier_limit) for the last.
         """
         if not self.model.IsMIP:
             return
         size_budget = min(self.COST_TIER_NOREL_MAX_SECONDS,
                           self.COST_TIER_NOREL_SECONDS_PER_NZ * self.model.NumNZs)
-        last_budget = self.LAST_TIER_NOREL_SECONDS_PER_NZ * self.model.NumNZs
-        run_limit = self.model.Params.TimeLimit
-        last_budget = min(last_budget, self.COST_TIER_NOREL_SHARE_OF_LIMIT * run_limit
-                          if run_limit < GRB.INFINITY else self.COST_TIER_NOREL_MAX_SECONDS)
+        last_budget = min(self.LAST_TIER_NOREL_SECONDS_PER_NZ * self.model.NumNZs,
+                          self.COST_TIER_NOREL_SHARE_OF_LIMIT * self._last_tier_limit())
         last_budget = max(last_budget, size_budget)
         names = getattr(self, "objective_tier_names", None) or [""] * self.model.NumObj
         for index in range(1, self.model.NumObj):
