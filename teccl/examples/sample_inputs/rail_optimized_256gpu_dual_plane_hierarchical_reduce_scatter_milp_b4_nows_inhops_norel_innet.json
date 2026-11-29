@@ -1,0 +1,58 @@
+{
+    "_comment": "ReduceScatter with IN-NETWORK reduction (2026-11-29): as rail_optimized_256gpu_dual_plane_hierarchical_reduce_scatter_milp_b4_nows_inhops_norel.json, but every leaf and spine (fine nodes 288-299: leafA0-3, leafB0-3, spineA0-1, spineB0-1) reduces, with no resource bound (reduce_state_gb / reduce_max_fanin / reduce_throughput unset), so the dual copies exactly where the AllGather input's does (switch_copy [true, false]: network switches yes, cell NVSwitches no). Its coarse dual is then the AllGather problem with copy on the transposed (here identical) graph; expect the AllGather's makespan. The GPU-only version (rail_optimized_256gpu_dual_plane_hierarchical_reduce_scatter_milp_b4_nows_inhops_norel.json) had no tier-1 incumbent after 78 min: without copy, 8 epochs is a 62-of-64-slot packing. ncclize does not lower in-switch merges yet (NotImplementedError), so this run yields the schedule JSON only, no XML. Smoke-tested on mini_2gpu_2nic_hier_allgather_milp_holder as RS with reducing network switches: makespan 217 = the AllGather's, against 218 GPU-only; 8 of 42 records merge at a switch.",
+    "TopologyParams": {
+        "topo_file": "teccl/topologies/topology-dsl-frontend/examples/rail_optimized_256gpu_dual_plane.topo",
+        "name": "RailOptimizedDualPlane",
+        "chassis": 1,
+        "chunk_size": 1,
+        "reducing_switch_indices": [
+            288,
+            289,
+            290,
+            291,
+            292,
+            293,
+            294,
+            295,
+            296,
+            297,
+            298,
+            299
+        ]
+    },
+    "GurobiParams": {
+        "time_limit": 2,
+        "output_flag": 1,
+        "log_to_console": 0,
+        "log_file": "_rail_optimized_256gpu_dual_plane_hierarchical_reduce_scatter_milp_b4_nows_inhops_norel_innet",
+        "mip_gap": 0.0001,
+        "mip_focus": 1,
+        "feasibility_tol": 0.0001,
+        "intfeas_tol": 0.0001,
+        "optimality_tol": 0.0001
+    },
+    "InstanceParams": {
+        "collective": 5,
+        "formulation": 1,
+        "num_chunks": 1,
+        "epoch_type": 2,
+        "epoch_multiplier": 1,
+        "epoch_duration": -1,
+        "num_epochs": 8,
+        "alpha_threshold": 0.1,
+        "switch_copy": [
+            true,
+            false
+        ],
+        "switch_pipeline": true,
+        "symmetry": false,
+        "switch_no_drop": true,
+        "objective_type": 6,
+        "solution_method": 1,
+        "hierarchical": true,
+        "hierarchy_prefix": "rail_optimized_256gpu_dual_plane_hierarchical_reduce_scatter_milp_b4_nows_inhops_norel_innet",
+        "hierarchy_side_outputs": true,
+        "schedule_output_file": "Schedules/rail_optimized_256gpu_dual_plane_hierarchical_reduce_scatter_milp_b4_nows_inhops_norel_innet_flat.json",
+        "milp_chunking": 4
+    }
+}
