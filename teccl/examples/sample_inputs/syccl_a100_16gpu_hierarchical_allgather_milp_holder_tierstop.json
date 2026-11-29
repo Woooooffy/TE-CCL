@@ -1,0 +1,45 @@
+{
+    "_comment": "Tiers makespan > switch_chain (hops into switches), last tier stopped at a 10% gap or 15 min (BaseFormulation.LAST_TIER_MIP_GAP / LAST_TIER_TIME_LIMIT, 2026-11-29). AllGather counterpart of the ReduceScatter input: same settings, collective 1; the network switches copy. Original comment: Hierarchical MILP AllGather on SyCCL's 16-GPU A100 testbed (2 hosts x 8 GPUs, 4 shared 23.593 GB/s NICs per host, one ToR), the testbed of SyCCL's Figure 14(c) ReduceScatter. Solved as its dual, AllGather on the transposed topology (here the topology itself, which is symmetric), mirrored and left-shifted into \"11-Reduces\" (teccl/reduction.py). No switch reduces (no SHARP on this testbed), so the dual copies nowhere and partial sums merge at GPUs: inside a host over NVLink, across hosts at the receiving GPU. Settings as syccl_a100_32gpu_hierarchical_allgather_milp_holder.json (holder chunking, LEXICOGRAPHIC tiers, cut-through, SLOWEST_LINK epoch of 1 GB / 23.593 GB/s = 0.0424 s).",
+    "_expected": "Each host needs one merged partial per shard of the other host's 8 GPUs, 8 chunks through 4 NIC ports: 2 epochs = 0.0848 s at the coarse level. num_epochs 4 = the bound + 2, as in the 32-GPU AllGather input.",
+    "TopologyParams": {
+        "topo_file": "teccl/topologies/syccl_a100_16gpu.topo",
+        "name": "SyCCLA100Clos16",
+        "chassis": 1,
+        "chunk_size": 1
+    },
+    "GurobiParams": {
+        "time_limit": 2,
+        "output_flag": 1,
+        "log_to_console": 0,
+        "log_file": "_syccl_a100_16gpu_hierarchical_allgather_milp_holder_tierstop",
+        "mip_gap": 0.0001,
+        "mip_focus": 1,
+        "feasibility_tol": 0.0001,
+        "intfeas_tol": 0.0001,
+        "optimality_tol": 0.0001
+    },
+    "InstanceParams": {
+        "collective": 1,
+        "formulation": 1,
+        "num_chunks": 1,
+        "epoch_type": 2,
+        "epoch_multiplier": 1,
+        "epoch_duration": -1,
+        "num_epochs": 4,
+        "alpha_threshold": 0.1,
+        "switch_copy": [
+            true,
+            false
+        ],
+        "switch_pipeline": true,
+        "symmetry": false,
+        "switch_no_drop": true,
+        "objective_type": 6,
+        "solution_method": 1,
+        "hierarchical": true,
+        "hierarchy_prefix": "syccl_a100_16gpu_hierarchical_allgather_milp_holder_tierstop",
+        "hierarchy_side_outputs": true,
+        "schedule_output_file": "Schedules/syccl_a100_16gpu_hierarchical_allgather_milp_holder_tierstop_flat.json",
+        "milp_chunking": "holder"
+    }
+}

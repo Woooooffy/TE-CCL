@@ -1,0 +1,395 @@
+{
+  "0-Collective": "reduce_scatter",
+  "0-Formulation": "MILP",
+  "1-Epoch_Duration": 0.01,
+  "2-Expected_Epoch_Duration": 0.01,
+  "3-Epochs_Required": 4,
+  "4-Collective_Finish_Time": 0.04,
+  "5-Algo_Bandwidth": 400.0,
+  "6-Demand_Met": {
+    "GPU 0": {
+      "GPU 1": {
+        "Chunk 0": 0.01,
+        "Chunk 1": 0.01,
+        "Chunk 2": 0.02,
+        "Chunk 3": 0.02,
+        "Chunk 4": 0.03,
+        "Chunk 5": 0.03,
+        "Chunk 6": 0.04,
+        "Chunk 7": 0.04
+      }
+    },
+    "GPU 1": {
+      "GPU 0": {
+        "Chunk 0": 0.01,
+        "Chunk 1": 0.01,
+        "Chunk 2": 0.02,
+        "Chunk 3": 0.02,
+        "Chunk 4": 0.03,
+        "Chunk 5": 0.03,
+        "Chunk 6": 0.04,
+        "Chunk 7": 0.04
+      }
+    }
+  },
+  "7-Flows": [
+    "Chunk 0 from 0 traveled over 0->1 in epoch 0 via switches 2",
+    "Chunk 0 from 1 traveled over 1->0 in epoch 0 via switches 2",
+    "Chunk 1 from 0 traveled over 0->1 in epoch 0 via switches 3",
+    "Chunk 1 from 1 traveled over 1->0 in epoch 0 via switches 3",
+    "Chunk 2 from 0 traveled over 0->1 in epoch 1 via switches 2",
+    "Chunk 2 from 1 traveled over 1->0 in epoch 1 via switches 2",
+    "Chunk 3 from 0 traveled over 0->1 in epoch 1 via switches 3",
+    "Chunk 3 from 1 traveled over 1->0 in epoch 1 via switches 3",
+    "Chunk 4 from 0 traveled over 0->1 in epoch 2 via switches 2",
+    "Chunk 4 from 1 traveled over 1->0 in epoch 2 via switches 3",
+    "Chunk 5 from 0 traveled over 0->1 in epoch 2 via switches 3",
+    "Chunk 5 from 1 traveled over 1->0 in epoch 2 via switches 2",
+    "Chunk 6 from 0 traveled over 0->1 in epoch 3 via switches 3",
+    "Chunk 6 from 1 traveled over 1->0 in epoch 3 via switches 3",
+    "Chunk 7 from 0 traveled over 0->1 in epoch 3 via switches 2",
+    "Chunk 7 from 1 traveled over 1->0 in epoch 3 via switches 2"
+  ],
+  "8-Chunk paths": {
+    "Demand at 0 for chunk 0 from 1 met by epoch 0": [
+      "1->0 in epoch 0 via switches 2"
+    ],
+    "Demand at 0 for chunk 1 from 1 met by epoch 0": [
+      "1->0 in epoch 0 via switches 3"
+    ],
+    "Demand at 0 for chunk 2 from 1 met by epoch 1": [
+      "1->0 in epoch 1 via switches 2"
+    ],
+    "Demand at 0 for chunk 3 from 1 met by epoch 1": [
+      "1->0 in epoch 1 via switches 3"
+    ],
+    "Demand at 0 for chunk 4 from 1 met by epoch 2": [
+      "1->0 in epoch 2 via switches 3"
+    ],
+    "Demand at 0 for chunk 5 from 1 met by epoch 2": [
+      "1->0 in epoch 2 via switches 2"
+    ],
+    "Demand at 0 for chunk 6 from 1 met by epoch 3": [
+      "1->0 in epoch 3 via switches 3"
+    ],
+    "Demand at 0 for chunk 7 from 1 met by epoch 3": [
+      "1->0 in epoch 3 via switches 2"
+    ],
+    "Demand at 1 for chunk 0 from 0 met by epoch 0": [
+      "0->1 in epoch 0 via switches 2"
+    ],
+    "Demand at 1 for chunk 1 from 0 met by epoch 0": [
+      "0->1 in epoch 0 via switches 3"
+    ],
+    "Demand at 1 for chunk 2 from 0 met by epoch 1": [
+      "0->1 in epoch 1 via switches 2"
+    ],
+    "Demand at 1 for chunk 3 from 0 met by epoch 1": [
+      "0->1 in epoch 1 via switches 3"
+    ],
+    "Demand at 1 for chunk 4 from 0 met by epoch 2": [
+      "0->1 in epoch 2 via switches 2"
+    ],
+    "Demand at 1 for chunk 5 from 0 met by epoch 2": [
+      "0->1 in epoch 2 via switches 3"
+    ],
+    "Demand at 1 for chunk 6 from 0 met by epoch 3": [
+      "0->1 in epoch 3 via switches 3"
+    ],
+    "Demand at 1 for chunk 7 from 0 met by epoch 3": [
+      "0->1 in epoch 3 via switches 2"
+    ]
+  },
+  "9-Chunk_Size": 1,
+  "10-Sends": [
+    {
+      "sender": 0,
+      "from": 0,
+      "chunk": 0,
+      "epoch": 0,
+      "span": 1,
+      "rate": 100.0,
+      "volume": 1.0,
+      "branches": [
+        {
+          "to": 1,
+          "via": [
+            2
+          ],
+          "ready": 1
+        }
+      ]
+    },
+    {
+      "sender": 0,
+      "from": 0,
+      "chunk": 1,
+      "epoch": 0,
+      "span": 1,
+      "rate": 100.0,
+      "volume": 1.0,
+      "branches": [
+        {
+          "to": 1,
+          "via": [
+            3
+          ],
+          "ready": 1
+        }
+      ]
+    },
+    {
+      "sender": 1,
+      "from": 1,
+      "chunk": 0,
+      "epoch": 0,
+      "span": 1,
+      "rate": 100.0,
+      "volume": 1.0,
+      "branches": [
+        {
+          "to": 0,
+          "via": [
+            2
+          ],
+          "ready": 1
+        }
+      ]
+    },
+    {
+      "sender": 1,
+      "from": 1,
+      "chunk": 1,
+      "epoch": 0,
+      "span": 1,
+      "rate": 100.0,
+      "volume": 1.0,
+      "branches": [
+        {
+          "to": 0,
+          "via": [
+            3
+          ],
+          "ready": 1
+        }
+      ]
+    },
+    {
+      "sender": 0,
+      "from": 0,
+      "chunk": 2,
+      "epoch": 1,
+      "span": 1,
+      "rate": 100.0,
+      "volume": 1.0,
+      "branches": [
+        {
+          "to": 1,
+          "via": [
+            2
+          ],
+          "ready": 2
+        }
+      ]
+    },
+    {
+      "sender": 0,
+      "from": 0,
+      "chunk": 3,
+      "epoch": 1,
+      "span": 1,
+      "rate": 100.0,
+      "volume": 1.0,
+      "branches": [
+        {
+          "to": 1,
+          "via": [
+            3
+          ],
+          "ready": 2
+        }
+      ]
+    },
+    {
+      "sender": 1,
+      "from": 1,
+      "chunk": 2,
+      "epoch": 1,
+      "span": 1,
+      "rate": 100.0,
+      "volume": 1.0,
+      "branches": [
+        {
+          "to": 0,
+          "via": [
+            2
+          ],
+          "ready": 2
+        }
+      ]
+    },
+    {
+      "sender": 1,
+      "from": 1,
+      "chunk": 3,
+      "epoch": 1,
+      "span": 1,
+      "rate": 100.0,
+      "volume": 1.0,
+      "branches": [
+        {
+          "to": 0,
+          "via": [
+            3
+          ],
+          "ready": 2
+        }
+      ]
+    },
+    {
+      "sender": 0,
+      "from": 0,
+      "chunk": 4,
+      "epoch": 2,
+      "span": 1,
+      "rate": 100.0,
+      "volume": 1.0,
+      "branches": [
+        {
+          "to": 1,
+          "via": [
+            2
+          ],
+          "ready": 3
+        }
+      ]
+    },
+    {
+      "sender": 0,
+      "from": 0,
+      "chunk": 5,
+      "epoch": 2,
+      "span": 1,
+      "rate": 100.0,
+      "volume": 1.0,
+      "branches": [
+        {
+          "to": 1,
+          "via": [
+            3
+          ],
+          "ready": 3
+        }
+      ]
+    },
+    {
+      "sender": 1,
+      "from": 1,
+      "chunk": 4,
+      "epoch": 2,
+      "span": 1,
+      "rate": 100.0,
+      "volume": 1.0,
+      "branches": [
+        {
+          "to": 0,
+          "via": [
+            3
+          ],
+          "ready": 3
+        }
+      ]
+    },
+    {
+      "sender": 1,
+      "from": 1,
+      "chunk": 5,
+      "epoch": 2,
+      "span": 1,
+      "rate": 100.0,
+      "volume": 1.0,
+      "branches": [
+        {
+          "to": 0,
+          "via": [
+            2
+          ],
+          "ready": 3
+        }
+      ]
+    },
+    {
+      "sender": 0,
+      "from": 0,
+      "chunk": 6,
+      "epoch": 3,
+      "span": 1,
+      "rate": 100.0,
+      "volume": 1.0,
+      "branches": [
+        {
+          "to": 1,
+          "via": [
+            3
+          ],
+          "ready": 4
+        }
+      ]
+    },
+    {
+      "sender": 0,
+      "from": 0,
+      "chunk": 7,
+      "epoch": 3,
+      "span": 1,
+      "rate": 100.0,
+      "volume": 1.0,
+      "branches": [
+        {
+          "to": 1,
+          "via": [
+            2
+          ],
+          "ready": 4
+        }
+      ]
+    },
+    {
+      "sender": 1,
+      "from": 1,
+      "chunk": 6,
+      "epoch": 3,
+      "span": 1,
+      "rate": 100.0,
+      "volume": 1.0,
+      "branches": [
+        {
+          "to": 0,
+          "via": [
+            3
+          ],
+          "ready": 4
+        }
+      ]
+    },
+    {
+      "sender": 1,
+      "from": 1,
+      "chunk": 7,
+      "epoch": 3,
+      "span": 1,
+      "rate": 100.0,
+      "volume": 1.0,
+      "branches": [
+        {
+          "to": 0,
+          "via": [
+            2
+          ],
+          "ready": 4
+        }
+      ]
+    }
+  ],
+  "Solver_Time": 0.024364948272705078
+}
