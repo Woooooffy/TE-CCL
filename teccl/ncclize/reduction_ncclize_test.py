@@ -10,7 +10,13 @@ verify_ncclize.check_reduction / check_write_races). Gurobi-free: it lowers comm
   3. The checks catch what they are for, on mutated XML: an `re` no longer ordered after the
      previous reduction of its slot is a write race, an rrc turned into a plain recv loses a
      contribution, and a partial delivered twice is counted twice.
-  4. A record that merges at a reducing switch (in-switch reduction) is refused, not mis-lowered.
+  4. In-switch reduction (teccl/reduction_design.md 8.3), on mini_1gpu_1nic with every leaf and
+     spine reducing: a record whose legs merge at a switch lowers to one send per contributor and
+     ONE rrc at the receiver in a threadblock recv="c1,c2", all on the tree's one flow id; the
+     switch JSON reduces exactly where the legs meet (expected = in_ports = 2) and passes
+     check_switch_routes; the symbolic evaluation sums the merged stream. Dropping a contributor
+     from a recv list is caught, and multicast=False lowers the same schedule with the partials
+     summed at the GPU instead.
   5. The chained fan-in (section 8.2.2): every further partial is an rrc into the accumulator,
      ordered after the previous reduction of the slot, with no scratch and no `re`; it passes
      the same checks, and an rrc no longer ordered after its predecessor is a write race. The
@@ -30,7 +36,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
 from teccl_ncclize import (FANIN_CHAIN_MIN_BYTES, build_algorithm,  # noqa: E402
-                           fanin_chain_min_cnt, load_topology)
+                           build_switch_routes, check_switch_routes, fanin_chain_min_cnt,
+                           load_topology)
 from taccl_ncclize import ChannelPolicy, ncclize                    # noqa: E402
 from verify_ncclize import (check_connection_fifo, check_depid_deps,  # noqa: E402
                             check_reduction, check_write_races)
@@ -39,14 +46,20 @@ REPO = os.path.abspath(os.path.join(HERE, '..', '..'))
 MINI = os.path.join(REPO, 'teccl/topologies/topology-dsl-frontend/examples/mini_1gpu_1nic.topo')
 
 
-def lower(name, chain_min_cnt=None):
+def lower(name, chain_min_cnt=None, multicast=True, routes_out=None):
     with open(os.path.join(REPO, 'Schedules', name)) as f:
         schedule = json.load(f)
-    (algo, keys, _sw, _view, rate, gates, _ranks) = build_algorithm(
-        schedule, topology=load_topology(MINI))
+    topology = load_topology(MINI)
+    (algo, keys, sw, _view, rate, gates, ranks) = build_algorithm(
+        schedule, topology=topology, multicast=multicast)
+    manifest = []
     xml = ncclize(algo, channel_policy=ChannelPolicy.MatchTopology, old_format=True,
-                  use_scratch=True, flow_path_keys=keys, flow_manifest=[], piece_rate=rate,
+                  use_scratch=True, flow_path_keys=keys, flow_manifest=manifest, piece_rate=rate,
                   pacing_gates=gates, fanin_chain_min_cnt=chain_min_cnt)
+    if routes_out is not None:
+        routes_out.update(build_switch_routes(
+            manifest, sw, set(topology.programmable_switch_indices),
+            physical_port=topology.physical_port, gpu_rank_map=ranks, topology=topology))
     return ET.fromstring(xml.encode())
 
 
@@ -132,14 +145,54 @@ def test_checks_catch_mutations():
     print('  [3] the checks catch an unordered re, a lost contribution and a double count')
 
 
-def test_in_switch_refused():
-    try:
-        lower('mini_1gpu_1nic_reduce_scatter_innetwork_milp.json')
-    except NotImplementedError as e:
-        assert 'in-switch reduction lowering' in str(e)
-    else:
-        raise AssertionError('a merge at a reducing switch must not be lowered as GPU reductions')
-    print('  [4] in-switch merges are refused')
+def test_in_switch_merge():
+    name = 'mini_1gpu_1nic_reduce_scatter_innetwork_milp.json'
+    with open(os.path.join(REPO, 'Schedules', name)) as f:
+        merges = [r for r in json.load(f)['11-Reduces'] if len(r['legs']) > 1]
+    assert merges, 'the in-network sample must merge at a switch'
+    routes = {}
+    root = lower(name, routes_out=routes)
+    assert all_checks(root) == []
+
+    merged = [(g, tb) for g in root.findall('gpu') for tb in g.findall('tb')
+              if ',' in tb.get('recv')]
+    assert len(merged) == len(merges), (len(merged), len(merges))
+    for g, tb in merged:
+        contributors = tb.get('recv').split(',')
+        assert len(contributors) == 2 and tb.get('send') == '-1'
+        (st,) = tb.findall('step')
+        assert st.get('type') == 'rrc'
+        assert (st.get('srcbuf'), st.get('srcoff')) == (st.get('dstbuf'), st.get('dstoff'))
+        # Every contributor streams its partial to the receiver on the tree's channel and id.
+        for c in contributors:
+            stb = root.find(f"gpu[@id='{c}']/tb[@send='{g.get('id')}'][@chan='{tb.get('chan')}']")
+            assert stb is not None, (c, g.get('id'))
+            assert [s.get('mscclflowid') for s in stb.findall('step')] == [st.get('mscclflowid')]
+
+    # Switch JSON: one flow per merge, a reduce block exactly where its legs meet.
+    check_switch_routes(routes)
+    legs = {fid: f for fid, f in routes['flows'].items() if 'legs' in f}
+    assert len(legs) == len(merges)
+    blocks = [e['reduce'] for by in routes['switches'].values() for fid, e in by.items()
+              if fid in legs and 'reduce' in e]
+    assert len(blocks) == len(merges)       # these trees merge at their first switch, once
+    assert all(b['expected'] == 2 and len(b['in_ports']) == 2 for b in blocks)
+
+    # A contributor dropped from a merged recv: its partial is never taken.
+    lossy = copy.deepcopy(root)
+    _g, tb = [(g, t) for g in lossy.findall('gpu') for t in g.findall('tb')
+              if ',' in t.get('recv')][0]
+    tb.set('recv', tb.get('recv').split(',')[0])
+    assert check_connection_fifo(lossy) and check_reduction(lossy)
+
+    # multicast=False: the same schedule with every partial summed at the receiving GPU.
+    unmerged = lower(name, multicast=False)
+    assert not [tb for g in unmerged.findall('gpu') for tb in g.findall('tb')
+                if ',' in tb.get('recv')]
+    assert len(steps_of(unmerged, 're')) == len(merges)
+    assert all_checks(unmerged) == []
+    print(f'  [4] in-switch merges: {len(merged)} merged rrc (recv="c1,c2"), {len(blocks)} '
+          f'switch reduce entries; a dropped contributor is caught; --no-multicast sums at GPUs')
 
 
 def test_chained_fanin():
@@ -186,6 +239,6 @@ if __name__ == '__main__':
     test_reduce_scatter()
     test_reduce()
     test_checks_catch_mutations()
-    test_in_switch_refused()
+    test_in_switch_merge()
     test_chained_fanin()
     print('ncclize reduction tests OK')

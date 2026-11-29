@@ -120,7 +120,8 @@ def check_connection_fifo(root):
 
     A switch-copy (multicast) send is ONE threadblock listing every receiver (send="2,3"); each
     receiver holds its own recv for it, so the threadblock's sends count on the (peer, channel)
-    connection to EVERY listed peer.
+    connection to EVERY listed peer. An in-switch reduction is the mirror: ONE recv threadblock
+    listing every contributor (recv="2,3"), whose receives count on the connection from each.
     """
     sends = collections.defaultdict(list)
     recvs = collections.defaultdict(list)
@@ -129,7 +130,7 @@ def check_connection_fifo(root):
         for tb_elem in gpu_elem.findall('tb'):
             chan = int(tb_elem.get('chan'))
             send_peers = [int(p) for p in tb_elem.get('send').split(',')]
-            recv_peer = int(tb_elem.get('recv'))
+            recv_peers = [int(p) for p in tb_elem.get('recv').split(',')]
             for step_elem in tb_elem.findall('step'):
                 kind = step_elem.get('type')
                 key = tuple(step_elem.get(a) for a in ('dstbuf', 'dstoff', 'cnt'))
@@ -137,7 +138,8 @@ def check_connection_fifo(root):
                     for send_peer in send_peers:
                         sends[(gpu, send_peer, chan)].append(key)
                 elif kind in ('r', 'rrc'):
-                    recvs[(gpu, recv_peer, chan)].append(key)
+                    for recv_peer in recv_peers:
+                        recvs[(gpu, recv_peer, chan)].append(key)
 
     errors = []
     for (gpu, peer, chan), sent in sorted(sends.items()):
@@ -167,7 +169,10 @@ def check_reduction(root):
     Each input slot (gpu, 'i', off) starts as one token, a <copy> seeds an output slot from it, a
     send carries a snapshot of its source slots down its (sender, receiver, channel) FIFO, `r`
     overwrites the destination, `rrc` writes its LOCAL source slots plus the arrival into it (the
-    executor's dst = src + arrival) and a local `re` adds its source slots into it. Steps run in threadblock order, after their
+    executor's dst = src + arrival) and a local `re` adds its source slots into it. A recv whose
+    threadblock lists several contributors (recv="2,3", an in-switch reduction) takes the next
+    payload from EACH of their FIFOs and its arrival is their sum -- what the switches computed.
+    Steps run in threadblock order, after their
     depid step, and a recv after the matching send. At the end, an output slot a copy seeded from
     input offset k must hold (g, 'i', k) once for every GPU g: in TACCL's reduction layouts every
     GPU keeps shard address a at the same input offset. Union-based check_implements proves
@@ -208,10 +213,13 @@ def check_reduction(root):
                     for peer in tb.get('send').split(','):
                         fifo[(gid, int(peer), chan)].append(payload)
                 elif kind in ('r', 'rrc'):
-                    q = fifo[(int(tb.get('recv')), gid, chan)]
-                    if not q:
+                    qs = [fifo[(int(p), gid, chan)] for p in tb.get('recv').split(',')]
+                    if not all(qs):
                         break
-                    payload = q.popleft()
+                    payload = None
+                    for q in qs:
+                        part = q.popleft()
+                        payload = part if payload is None else [a + b for a, b in zip(payload, part)]
                     srcs = _slots(st.get('srcbuf'), int(st.get('srcoff')), cnt)
                     for (b, o), (sb, so), val in zip(
                             _slots(st.get('dstbuf'), int(st.get('dstoff')), cnt), srcs, payload):

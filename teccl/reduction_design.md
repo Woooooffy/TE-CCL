@@ -93,7 +93,7 @@ Five decisions:
 | Flat LP formulation | No copy, so its dual has no in-path aggregation. Its fractional pieces would also need provably disjoint sub-ranges for exactly-once (§4.5). |
 | Non-commutative ⊕ | Merge order follows tree shape. |
 | Reduction compute cost (γ) | Not modeled; reductions are free. |
-| In-switch reduction lowering (XML / switch JSON) | Designed in §8.3. Implemented once a runtime or simulator consumes it. |
+| In-switch reduction lowering (XML / switch JSON) | §8.3, implemented in ncclize 2026-11-29; no runtime or simulator consumes it yet. |
 
 The mirror itself does not care which collective it reverses. Scatter is the mirror of Gather, with
 no ⊕ involved. That is not needed now.
@@ -802,7 +802,7 @@ This covers single-leg records, i.e. every record when `reducing = ∅`.
 - `teccl_ncclize.parse_reduces` reads `"11-Reduces"` into parse_sends' tuple: each leg is a taccl
   send of the shard's ADDRESS (ReduceScatter: owner rank * factor + label; Reduce: label) from the
   contributor to the receiver; pacing windows (leg epoch, epoch + span); the data-held report uses
-  when the contributor's partial is complete. A multi-leg record (an in-switch merge) raises
+  when the contributor's partial is complete. A multi-leg record (an in-switch merge) raised
   NotImplementedError (8.3). Port-split links raise for reductions (the split reads "7-Flows").
 - `_build_collective` maps `reduce_scatter` / `reduce` to taccl's combining collectives, whose
   union-based check_implements proves coverage. Partial participation raises.
@@ -883,6 +883,69 @@ Designed now; implemented when a runtime or simulator exists.
   `{"reduce": {"in_ports": [...], "out_port": p, "expected": n}}`.
 - Like multicast, it fails loudly on a stock runtime, by design.
 - Merges at non-reducing switches, and merges over port-split links, are refused.
+
+### 8.3.1 Implemented (2026-11-29)
+
+- **Route.** `routes.ReduceTree`: the legs ((contributor dense rank, raw switch path), ...),
+  sorted, at least two. It checks that every leg crosses a switch, that all legs reach the
+  receiver through one last switch, and that the union is an in-tree (a switch the legs share has
+  one next hop). (receiver, ReduceTree) is the route's identity, as (sender, Tree) is a
+  multicast's. `first_hop` takes the sender (the legs leave on different switches), `last_hop`
+  is the shared last switch, and `route_links` of a leg is the leg's own path.
+- **Parse.** `parse_reduces` gives every leg of a multi-leg record the record's `ReduceTree` as
+  its path key; a record whose legs are in different epochs is refused (the legs of a merge
+  stream together). Pacing: each leg is its own entry in the SEND pool and one arrival at the
+  receiver. `merge=False` (`build_algorithm(multicast=False)`, CLI `--no-multicast`) gives each
+  leg its unicast key instead: the receiver takes every partial through the same-step fan-in of
+  8.2.1 / 8.2.2, which any runtime executes, at the cost of carrying the partials separately
+  after the merge point.
+- **Ops.** One send op per contributor (each reads its own partial) and ONE recv op at the
+  receiver whose `peer` is the contributor tuple. The recv goes through the same-step fan-in as a
+  single reception: the first of a step is an `rrc` into the accumulator, a further one chains or
+  goes through scratch + `re`, in which case every contributor's send names the scratch slot.
+  The send ops, the recv and any `re` form one op set, so one channel; the allocator treats the
+  route's edges as every (contributor, receiver), as it does a multicast's (sender, receiver_i).
+- **XML.** The receiver's threadblock is `recv="c1,c2,..."` (sorted), with one `rrc` per merged
+  stream; each contributor's threadblock is an ordinary `send=<receiver>` on the same channel. All
+  carry the tree's one `mscclflowid`. `_assert_merge_pairing` checks that every contributor's send
+  threadblock matches the merged recv threadblock op for op. The pacing-gate index files the merged
+  recv under every leg's mirror key.
+- **Switch JSON (format 2).** The `flows` entry is `{"dst_gpu", "legs": [{"src_gpu",
+  "switches"}]}`. Every programmed switch on the tree forwards the stream to its one next hop
+  (`ports: [p]`, as a unicast), and a switch where n ≥ 2 of the tree's streams meet adds
+  `"reduce": {"expected": n, "from": [predecessors], "in_ports": [their ports]}`.
+  - `in_ports` is the raw wire each stream arrives on, so it is load-bearing like `ports`. It is
+    omitted with `ports` when no topology is given.
+  - `from` names the previous programmed switch or the contributor GPU, chained past
+    self-routing switches as for sends; it is debug.
+  - The out port lives in `ports`, not inside `reduce`, unlike the sketch above: one rule for
+    every entry.
+  - A merge at a switch that takes no program is refused.
+  - `check_switch_routes` walks every leg through the table to the receiver, and requires a
+    `reduce` block exactly where the legs meet, with `expected` and `in_ports` equal to the
+    number of predecessors.
+- **Not checked by ncclize.** That a merging switch is in the solve's reducing set: the `.topo`
+  file does not declare reducing switches (`TopologyParams.reducing_switch_indices` does), and
+  the solver already copies in the dual only there.
+- **verify_ncclize.**
+  - `check_connection_fifo` counts a merged recv on the connection from each listed contributor.
+  - `check_reduction` pops the next payload from every listed contributor's FIFO and sums them,
+    which is what the switches compute; the exactly-once check then covers merges with no new
+    rule.
+- **Verified.**
+  - `reduction_ncclize_test` [4], mini_1gpu_1nic with every leaf and spine reducing: 4 merged
+    `rrc`s and 4 switch `reduce` entries. A contributor dropped from a recv list is caught by the
+    FIFO and count checks, and `--no-multicast` lowers the same schedule with the partials summed
+    at the GPU.
+  - A hierarchical mini_2gpu_2nic ReduceScatter with reducing network switches passes every check
+    under the scratch and the chained fan-in, and under `--no-multicast`. Its merges have up to 3
+    legs and merge at two levels (two GPUs at a leaf, then that stream and a third GPU at the
+    receiver's leaf); 14 switch `reduce` entries.
+  - Schedules without merges give byte-identical XML and switch JSON: the SyCCL 32-GPU
+    ReduceScatter and multicast AllGather outputs. The multicast, pacing-gate and port-split tests
+    pass, and verify_ncclize's suite fails the same 2 of 34 as before.
+- **Next.** A consumer: the ns-3 simulator's switch would sum `expected` streams of one flow id
+  per packet slot and forward one, and its XML reader must accept the `recv` list.
 
 ### 8.4 Verification layers
 
@@ -1049,7 +1112,7 @@ Done the same way as `alltoall.py` → `lp_formulation.py` (9d4a844):
 | **P2** Flat RS / Reduce | dispatch via `has_reduction`; the §9.3 migrations; reducing switches; §5 rows; left-shift; release tier | Local `mini_1gpu_1nic` RS at a fixed `num_epochs` (fits the size-limited licence), and a local Broadcast on the MILP. Remote runs on Star, IncastSwitch, HeteroTapered and NDv2 (asymmetric) show RS makespan = dual AG makespan on Gᵀ, and the checker passes. With `reducing = ∅` every record has one leg. A constructed R_i = 1 limits merges to one per epoch. The hetero median idle head drops well below 59.5% of F. The migrations are fingerprint-neutral apart from the two decided changes of §9.3. |
 | **P3** Hierarchical RS / Reduce | coarse demand tagging; reducing-set propagation; crossbar gating; the left shift on the stitched dual (its ledger already covers intra-cell records, §6.2.1) | mini_2gpu_2nic, hetero and rail hierarchical RS pass the checker, with makespan = AG makespan. A 2-cell RS whose coarse MILP level is unicast-only (no copies, no §5 rows) passes. A hetero RS with mixed columns passes. |
 | **P4** ncclize, GPU-side reduction | parse, `rrc`, fan-in lowering, count check | The XML for P2/P3 schedules passes `verify_ncclize`, including the count check and the connection-FIFO check. A new check finds no same-step write race. |
-| deferred | AllReduce (§7); in-switch lowering (§8.3); Tofino pipelines; NVLS pull model; SHARP single tree | |
+| deferred | AllReduce (§7); a runtime / simulator for in-switch merges (ncclize side done, §8.3.1); Tofino pipelines; NVLS pull model; SHARP single tree | |
 
 ## 11. Open decisions
 

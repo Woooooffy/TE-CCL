@@ -53,11 +53,12 @@ REMOTE_PACING_GATES = os.environ.get('TECCL_REMOTE_PACING_GATES', '1').lower() n
 
 try:                                  # sibling modules; this file runs both as a script
     from port_split import unqualify_path_key                            # noqa: E402
-    from routes import Tree, first_hop, is_tree, last_hop, receivers_of, route_links  # noqa: E402
+    from routes import (ReduceTree, Tree, first_hop, is_reduce_tree, is_tree,  # noqa: E402
+                        last_hop, receivers_of, route_links)
 except ImportError:                   # ... and as part of the teccl package
     from teccl.ncclize.port_split import unqualify_path_key
-    from teccl.ncclize.routes import (Tree, first_hop, is_tree, last_hop, receivers_of,
-                                      route_links)
+    from teccl.ncclize.routes import (ReduceTree, Tree, first_hop, is_reduce_tree, is_tree,
+                                      last_hop, receivers_of, route_links)
 
 FLOW_RE = re.compile(
     r'Chunk (\d+) from (\d+) traveled over (\d+)->(\d+)'
@@ -431,7 +432,7 @@ def _send_uplink(key):
     split uplink would collapse to one None and the pool would over-serialize.
     """
     _step, src, _dst, path_key = key
-    first_switch, first_cable = first_hop(path_key)
+    first_switch, first_cable = first_hop(path_key, sender=src)
     return (src, first_switch, first_cable)
 
 
@@ -1180,7 +1181,7 @@ def parse_sends(schedule, collective_name, port_qualify=None, gpu_ranks=None, mu
 REDUCING_COLLECTIVES = ('reduce_scatter', 'reduce')
 
 
-def parse_reduces(schedule, collective_name, port_qualify=None, gpu_ranks=None):
+def parse_reduces(schedule, collective_name, port_qualify=None, gpu_ranks=None, merge=True):
     """Parse a reduction's "11-Reduces" section (teccl/reduction.py) into parse_sends()'s tuple.
 
     A record is {chunk, from, receiver, ready, span, rate, volume, legs: [{from, via, epoch}]}:
@@ -1191,9 +1192,15 @@ def parse_reduces(schedule, collective_name, port_qualify=None, gpu_ranks=None):
     Every leg becomes one taccl send of the shard's ADDRESS from the contributor to the receiver
     (taccl_collectives.reduce_scatter / reduce: a shard is one address, each GPU's contribution
     one chunk at it, and check_implements' union proves every contribution reaches its owner).
-    That is why only reductions performed at GPUs lower here: a record with several legs merges
-    them at a reducing switch, which needs the in-switch lowering of
-    teccl/reduction_design.md section 8.3, and is refused.
+
+    A record with several legs is an IN-SWITCH reduction: the legs meet at reducing switches,
+    which sum them, and the receiver takes ONE merged stream (teccl/reduction_design.md 8.3).
+    Every leg of it gets the record's `routes.ReduceTree` as its path key, which ncclize turns
+    into one send per contributor and ONE receive at the receiver whose peer is the contributor
+    tuple (`recv="c1,c2"` in the XML). `merge=False` gives each leg its own unicast key instead:
+    the receiver then takes every partial itself (same-step fan-in at the GPU), which any runtime
+    can execute but which carries the legs' partials separately over the links after the merge
+    point -- the reduction counterpart of --no-multicast.
 
     Addresses: ReduceScatter's shard of owner rank r, label j is r * factor + j; Reduce has one
     owner (the root), so the label alone. Pacing windows are (leg epoch, leg epoch + span), the
@@ -1204,11 +1211,9 @@ def parse_reduces(schedule, collective_name, port_qualify=None, gpu_ranks=None):
     records = schedule['11-Reduces']
     raw_ids, switch_raw_ids, owners, contributors = set(), set(), set(), set()
     for rec in records:
-        if len(rec['legs']) != 1:
-            raise NotImplementedError(
-                f'reduce record {rec} merges {len(rec["legs"])} partials at a reducing switch; '
-                f'in-switch reduction lowering is not implemented (teccl/reduction_design.md '
-                f'section 8.3). Solve with no reducing switch to reduce at GPUs only.')
+        if len({leg['epoch'] for leg in rec['legs']}) > 1:
+            raise ValueError(f'reduce record {rec} has legs in different epochs; the legs of a '
+                             f'merge stream together (the mirror of one multicast send)')
         if abs(rec['volume'] - 1.0) > 1e-9:
             raise ValueError(f'"11-Reduces" record {rec} carries volume {rec["volume"]}; the '
                              f'section is only defined for whole (sub-)chunk reductions')
@@ -1250,15 +1255,28 @@ def parse_reduces(schedule, collective_name, port_qualify=None, gpu_ranks=None):
     by_epoch = defaultdict(dict)
     entries = []   # (epoch, addr, src, dst, route, completion, rate, span, data_ready)
     for rec in records:
-        owner, label = rec['from'], rec['chunk']
-        leg = rec['legs'][0]
-        sender, epoch = leg['from'], leg['epoch']
-        src, dst = rank_map[sender], rank_map[rec['receiver']]
+        owner, label, legs = rec['from'], rec['chunk'], rec['legs']
+        dst = rank_map[rec['receiver']]
         addr = address(owner, label)
-        route = route_key(sender, rec['receiver'], leg['via'], owner, label, epoch)
-        by_epoch[epoch][(addr, src, dst)] = None
-        entries.append((epoch, addr, src, dst, route, rec['ready'], rec['rate'], rec['span'],
-                        complete.get((owner, label, sender), 0)))
+        if merge and len(legs) > 1:
+            if port_qualify is not None and any(
+                    route_key(leg['from'], rec['receiver'], leg['via'], owner, label, leg['epoch'])
+                    != (tuple(leg['via']) or None) for leg in legs):
+                raise NotImplementedError(
+                    f'in-switch reduction {rec} crosses a port-split link; splitting a merge '
+                    f'across cables is not supported (teccl/reduction_design.md 8.3)')
+            tree = ReduceTree(tuple(sorted((rank_map[leg['from']], tuple(leg['via']))
+                                           for leg in legs)))
+            routes = [tree] * len(legs)
+        else:
+            routes = [route_key(leg['from'], rec['receiver'], leg['via'], owner, label,
+                                leg['epoch']) for leg in legs]
+        for leg, route in zip(legs, routes):
+            sender, epoch = leg['from'], leg['epoch']
+            src = rank_map[sender]
+            by_epoch[epoch][(addr, src, dst)] = None
+            entries.append((epoch, addr, src, dst, route, rec['ready'], rec['rate'], rec['span'],
+                            complete.get((owner, label, sender), 0)))
 
     sorted_epochs = sorted(by_epoch)
     steps_in_order = [list(by_epoch[epoch]) for epoch in sorted_epochs]
@@ -1283,6 +1301,9 @@ def parse_reduces(schedule, collective_name, port_qualify=None, gpu_ranks=None):
             paced_sends[(step_idx, src, dst, route)] = (epoch, epoch + 1)
             send_data[(step_idx, src, dst, route)].add(data_ready)
 
+    # Each leg of a merge is a send of its own (one entry in the SEND pool, finishing at
+    # epoch + span) and one arrival at the receiver, whose single merged recv is indexed under
+    # every leg's mirror key (taccl_ncclize._realize_pacing_gates).
     remote = REMOTE_PACING_GATES and schedule.get('0-Formulation') != 'MILP'
     pacing_gates = _finish_before_start_gates(paced_sends, remote_gates=remote)
     early, held = split_data_held(paced_sends, pacing_gates, send_data)
@@ -1300,6 +1321,52 @@ def parse_reduces(schedule, collective_name, port_qualify=None, gpu_ranks=None):
     return (num_nodes, factor, steps_in_order, flow_path_keys, switch_rank_map,
             sorted_epochs, flow_completion_epochs, flow_rates, root_dense,
             pacing_gates, rank_map, participants)
+
+
+def _reduce_tree_entries(flow_id, dst, tree, rank_map, entries, physical_port, raw_gpu,
+                         topology):
+    """build_switch_routes for one in-switch reduction: fill `entries` (switch -> flow -> entry)
+    and return the flow's `flows` record. Every programmed switch on the tree forwards to its one
+    next programmed switch (or the receiver); one where streams meet also gets a 'reduce' block.
+    A predecessor is the previous PROGRAMMED switch or the contributor GPU, chained past
+    self-routing switches as for a send; its in-port is the raw wire it arrives on, which faces
+    the node just before this switch on the raw path."""
+    raw_dst = None if raw_gpu is None else raw_gpu.get(dst)
+    for sw in tree.merges():
+        if sw not in rank_map:
+            raise ValueError(f'flow {flow_id} (in-switch reduction into gpu {dst}) merges at '
+                             f'switch {sw}, which takes no forwarding program; it cannot be told '
+                             f'to reduce')
+    for contributor, raw_key in tree.legs:
+        kept = [(i, rank_map[s]) for i, s in enumerate(raw_key) if s in rank_map]
+        raw_src = None if raw_gpu is None else raw_gpu.get(contributor)
+        prev = ('gpu', contributor)
+        for n, (orig_idx, switch) in enumerate(kept):
+            entry = entries[switch][flow_id]
+            is_last = n == len(kept) - 1
+            entry['next_hops'].add(('gpu', dst) if is_last else ('switch', kept[n + 1][1]))
+            red = entry.setdefault('reduce', {'from': set(), 'in_ports': set()})
+            red['from'].add(prev)
+            if physical_port is not None and raw_dst is not None and raw_src is not None:
+                raw_path = (raw_src, *raw_key, raw_dst)
+                here = orig_idx + 1                       # this switch's index in raw_path
+                out_port = physical_port(raw_key[orig_idx], raw_path[here + 1], 0)
+                in_port = physical_port(raw_key[orig_idx], raw_path[here - 1], 0)
+                if out_port is not None:
+                    entry['ports'].add(out_port)
+                if in_port is not None:
+                    red['in_ports'].add(in_port)
+            prev = ('switch', switch)
+    # Only a switch where streams MEET reduces; elsewhere the stream just passes.
+    for switch in {rank_map[s] for _c, legs in tree.legs for s in legs if s in rank_map}:
+        entry = entries[switch][flow_id]
+        if len(entry['reduce']['from']) < 2:
+            del entry['reduce']
+        elif len(entry['next_hops']) != 1:
+            raise AssertionError(f'flow {flow_id}: merged stream at switch {switch} leaves toward '
+                                 f'{sorted(entry["next_hops"])}')
+    return {'dst_gpu': dst, 'legs': [{'src_gpu': c, 'switches': list(sw)}
+                                     for c, sw in tree.legs]}
 
 
 def build_switch_routes(flow_manifest, switch_rank_map, programmable_switches=None,
@@ -1331,10 +1398,20 @@ def build_switch_routes(flow_manifest, switch_rank_map, programmable_switches=No
     where each copy goes, in the dense numbering used elsewhere ({'type': 'gpu'|'switch', 'id'});
     it is debug, a reader can check any port against it.
 
+    An IN-SWITCH REDUCTION (a routes.ReduceTree, teccl/reduction_design.md 8.3) is a flow too:
+    its `flows` entry is {'dst_gpu', 'legs': [{'src_gpu', 'switches'}]}, the switch path from every
+    contributor, and every switch on it forwards the (merged) stream to its one next hop. A switch
+    where two or more of the tree's streams meet also carries
+    'reduce': {'expected': n, 'from': [the n predecessors], 'in_ports': [their ports]}: it sums
+    the n streams arriving on those ports and forwards ONE on 'ports'. 'in_ports' is load-bearing
+    like 'ports' (and omitted with it); 'from' is debug. A merge at a switch that takes no
+    program is refused, as a multicast branching at one is.
+
     Returns {'format': 2,
              'switch_id_map': {switch_id_str: raw_node_id},
-             'flows': {flow_id_str: {'src_gpu', 'branches': [{'dst_gpu', 'switches'[, 'cables']}]}},
-             'switches': {switch_id_str: {flow_id_str: {'ports', 'next_hops'}}}}.
+             'flows': {flow_id_str: {'src_gpu', 'branches': [{'dst_gpu', 'switches'[, 'cables']}]}
+                                  | {'dst_gpu', 'legs': [{'src_gpu', 'switches'}]}},
+             'switches': {switch_id_str: {flow_id_str: {'ports', 'next_hops'[, 'reduce']}}}}.
     """
     # Rank over the switches this table actually covers, so its ids stay dense 0..k-1 rather than
     # inheriting holes where a filtered-out switch sat.
@@ -1351,7 +1428,10 @@ def build_switch_routes(flow_manifest, switch_rank_map, programmable_switches=No
     entries = defaultdict(lambda: defaultdict(lambda: {'ports': set(), 'next_hops': set()}))
     for record in flow_manifest:
         flow_id, src, path_key = record['flow_id'], record['src'], record['path_key']
-        route = (src, path_key) if is_tree(path_key) else (src, record['dst'], path_key)
+        if is_reduce_tree(path_key):
+            route = (record['dst'], path_key)
+        else:
+            route = (src, path_key) if is_tree(path_key) else (src, record['dst'], path_key)
         # The bijection, both directions: one route per id, one id per route.
         if route_of_id.setdefault(flow_id, route) != route:
             raise AssertionError(f'flow id {flow_id} names two routes: {route_of_id[flow_id]} '
@@ -1361,6 +1441,12 @@ def build_switch_routes(flow_manifest, switch_rank_map, programmable_switches=No
                                  f'{flow_id}')
         if flow_id in flows:
             continue            # the same route in another epoch/chunk: identical forwarding
+
+        if is_reduce_tree(path_key):
+            flows[flow_id] = _reduce_tree_entries(
+                flow_id, record['dst'], path_key, rank_map, entries, physical_port, raw_gpu,
+                topology)
+            continue
 
         if is_tree(path_key):
             branches = [(receiver, switches, None) for receiver, switches in path_key.branches]
@@ -1446,6 +1532,12 @@ def build_switch_routes(flow_manifest, switch_rank_map, programmable_switches=No
         if entry['ports']:
             out['ports'] = sorted(entry['ports'])
         out['next_hops'] = [{'type': t, 'id': i} for t, i in sorted(entry['next_hops'])]
+        if 'reduce' in entry:
+            red = entry['reduce']
+            out['reduce'] = dict({'expected': len(red['from']),
+                                  'from': [{'type': t, 'id': i} for t, i in sorted(red['from'])]},
+                                 **({'in_ports': sorted(red['in_ports'])}
+                                    if red['in_ports'] else {}))
         return out
 
     return {
@@ -1469,6 +1561,9 @@ def check_switch_routes(routes):
     dense_of = {raw: d for d, raw in raw_of.items()}
     table = routes['switches']
     for fid, flow in routes['flows'].items():
+        if 'legs' in flow:
+            _check_reduce_flow(fid, flow, dense_of, table)
+            continue
         want_gpus, want_switches = set(), set()
         firsts = set()
         for b in flow['branches']:
@@ -1501,6 +1596,55 @@ def check_switch_routes(routes):
                 f'flow {fid}: the table reaches gpus {sorted(got_gpus)} via switches '
                 f'{sorted(got_switches)}, but the route is gpus {sorted(want_gpus)} via switches '
                 f'{sorted(want_switches)}')
+
+
+def _check_reduce_flow(fid, flow, dense_of, table):
+    """check_switch_routes for an in-switch reduction: from every contributor, following the one
+    next hop per switch reaches the receiver through exactly the leg's programmed switches; a
+    switch reduces exactly where the legs meet, expecting one stream per distinct predecessor,
+    and with as many in_ports as streams when ports are present."""
+    preds = defaultdict(set)
+    for leg in flow['legs']:
+        kept = [dense_of[s] for s in leg['switches'] if s in dense_of]
+        prev = ('gpu', leg['src_gpu'])
+        for sw in kept:
+            preds[sw].add(prev)
+            prev = ('switch', sw)
+        walked, sw = [], kept[0] if kept else None
+        while sw is not None:
+            walked.append(sw)
+            entry = table.get(str(sw), {}).get(fid)
+            if entry is None:
+                raise AssertionError(f'flow {fid} reaches switch {sw}, which has no entry for it')
+            if len(entry['next_hops']) != 1:
+                raise AssertionError(f'flow {fid} (a reduction) leaves switch {sw} toward '
+                                     f'{entry["next_hops"]}; a merged stream has one next hop')
+            hop = entry['next_hops'][0]
+            if hop['type'] == 'gpu':
+                if hop['id'] != flow['dst_gpu']:
+                    raise AssertionError(f'flow {fid} lands on gpu {hop["id"]}, not its receiver '
+                                         f'{flow["dst_gpu"]}')
+                sw = None
+            else:
+                sw = hop['id']
+            if len(walked) > len(table) + 1:
+                raise AssertionError(f'flow {fid} loops through switches {walked}')
+        if walked != kept:
+            raise AssertionError(f'flow {fid}: contributor {leg["src_gpu"]} follows switches '
+                                 f'{walked} through the table, but its leg is {kept}')
+    for sw, p in preds.items():
+        entry = table[str(sw)][fid]
+        red = entry.get('reduce')
+        if len(p) < 2:
+            if red is not None:
+                raise AssertionError(f'flow {fid} reduces at switch {sw}, where one stream passes')
+            continue
+        if red is None or red['expected'] != len(p):
+            raise AssertionError(f'flow {fid} at switch {sw}: {len(p)} streams meet, but the entry '
+                                 f'expects {None if red is None else red["expected"]}')
+        if 'in_ports' in red and len(red['in_ports']) != len(p):
+            raise AssertionError(f'flow {fid} at switch {sw}: {len(red["in_ports"])} in_ports for '
+                                 f'{len(p)} streams')
 
 
 class TeCCLTopology:
@@ -1706,7 +1850,9 @@ def build_algorithm(schedule, name='teccl', topology=None, multicast=True):
     transmission records by parse_sends(); one without it by the legacy string parsers.
     `multicast=False` emits each receiver of a multicast send as its own unicast send -- the
     pre-multicast output, for a runtime that cannot replicate (it oversubscribes the sender's
-    uplink by the fan-out, which is why it is opt-in).
+    uplink by the fan-out, which is why it is opt-in). In a reduction it likewise emits every leg
+    of an in-switch merge as its own unicast partial, summed at the receiving GPU instead of the
+    switch (parse_reduces' `merge`).
     """
     from taccl_algorithm import Algorithm, Step
     from taccl_instance import Instance
@@ -1745,7 +1891,7 @@ def build_algorithm(schedule, name='teccl', topology=None, multicast=True):
         (num_nodes, factor, steps_in_order, flow_path_keys, switch_rank_map,
          sorted_epochs, flow_completion_epochs, flow_rates, root_dense,
          pacing_gates, gpu_rank_map, participants) = parse_reduces(
-            schedule, collective_name, port_qualify, gpu_ranks)
+            schedule, collective_name, port_qualify, gpu_ranks, merge=multicast)
         collective = _build_collective(collective_name, num_nodes, root_dense, participants)
     elif '10-Sends' in schedule:
         (num_nodes, factor, steps_in_order, flow_path_keys, switch_rank_map,
@@ -1970,7 +2116,8 @@ def main():
                          'against outputs that predate the rate field.')
     p.add_argument('--no-multicast', action='store_true',
                     help='emit every receiver of a multicast (switch-copy) send as its own unicast '
-                         'send, with its own flow id -- the pre-multicast output, for a runtime that '
+                         'send, and every leg of an in-switch reduction as its own partial summed '
+                         'at the receiving GPU, each with its own flow id -- for a runtime that '
                          'cannot replicate. It oversubscribes the sender\'s uplink by the fan-out.')
     p.add_argument('--fanin', choices=FANIN_POLICIES, default='auto',
                     help='how a reduction lowers a further partial of one shard arriving in the '

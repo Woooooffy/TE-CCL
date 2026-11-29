@@ -11,9 +11,9 @@ from enum import Enum
 from z3 import *
 
 try:                                  # sibling module; this file runs both as a script
-    from routes import Tree                                              # noqa: E402
+    from routes import ReduceTree, Tree                                  # noqa: E402
 except ImportError:                   # ... and as part of the teccl package
-    from teccl.ncclize.routes import Tree
+    from teccl.ncclize.routes import ReduceTree, Tree
 
 @dataclass
 class _Gpu:
@@ -397,11 +397,18 @@ def _allocate_channels_match_topology(op_sets, topology, instances, scale_remote
         send = op_set[0]
         assert send.op_type == 's'
         src = send.gpu
-        receivers = send.peer if isinstance(send.peer, tuple) else (send.peer,)
-        route = (src, send.path_key) if isinstance(send.peer, tuple) else (src, send.peer, send.path_key)
+        if isinstance(send.path_key, ReduceTree):
+            # An in-switch reduction: one send per contributor, ONE recv at the receiver, so the
+            # route is (receiver, tree) and its edges are every contributor's to the receiver.
+            receiver = send.peer
+            route = (receiver, send.path_key)
+            edges = [(op.gpu, receiver) for op in op_set if op.is_send]
+        else:
+            receivers = send.peer if isinstance(send.peer, tuple) else (send.peer,)
+            route = (src, send.path_key) if isinstance(send.peer, tuple) else (src, send.peer, send.path_key)
+            edges = [(src, r) for r in receivers]
         chans = route_chans.get(route)
         if chans is None:
-            edges = [(src, r) for r in receivers]
             link = min(replicas(*e) for e in edges)
             taken = set().union(*(owned[e] for e in edges))
             chans, c = [], 0
@@ -455,6 +462,31 @@ def _assert_one_route_per_threadblock(gpus):
                     f'gpu {tb.steps[0].gpu} threadblock (send={tb.send}, recv={tb.recv}, '
                     f'chan={tb.channel}) mixes {len(routes)} routes {sorted(routes, key=str)}; '
                     f'different routes must land on different channels')
+
+
+def _assert_merge_pairing(gpus):
+    """Every merged recv threadblock (recv = the contributor tuple of an in-switch reduction) is
+    matched, op for op and in the same order, by one send threadblock on EACH contributor (send =
+    the receiver, same channel) -- _assert_multicast_pairing with the direction reversed."""
+    send_tbs = {}
+    for rank, gpu in gpus.items():
+        for tb in gpu.threadblocks:
+            if not isinstance(tb.send, tuple) and tb.send != -1:
+                send_tbs[(rank, tb.send, tb.channel)] = tb
+    for rank, gpu in gpus.items():
+        for tb in gpu.threadblocks:
+            if not isinstance(tb.recv, tuple):
+                continue
+            got = [(op.step, op.cnt, op.mscclflowid) for op in tb.steps if op.op_type != 're']
+            for contributor in tb.recv:
+                stb = send_tbs.get((contributor, rank, tb.channel))
+                sent = None if stb is None else [(op.step, op.cnt, op.mscclflowid)
+                                                 for op in stb.steps]
+                if sent != got:
+                    raise AssertionError(
+                        f'merged recv threadblock on gpu {rank} (recv={tb.recv}, chan={tb.channel}) '
+                        f'is not matched by gpu {contributor}\'s send threadblock: receives {got}, '
+                        f'sends {sent}')
 
 
 def _assert_multicast_pairing(gpus):
@@ -602,7 +634,11 @@ def _realize_pacing_gates(gpus, pacing_gates):
                 if op.op_type == 're':
                     continue      # a local reduction neither sends nor receives
                 index = send_ops if op.is_send else recv_ops
-                index[(op.step, op.gpu, op.peer, op.path_key)].append(op)
+                # A merged recv (in-switch reduction) takes every contributor's leg at once, so it
+                # answers to each leg's mirror key (step, receiver, contributor, tree).
+                peers = op.peer if (not op.is_send and isinstance(op.peer, tuple)) else (op.peer,)
+                for peer in peers:
+                    index[(op.step, op.gpu, peer, op.path_key)].append(op)
     # (notifier gpu, waiter gpu) -> {producer recv op: [consumer send ops]}, filled by the
     # 'remote' edges and numbered below, once every pair is known.
     remote_pairs = defaultdict(lambda: defaultdict(list))
@@ -927,6 +963,29 @@ def ncclize(algorithm, remap_scratch = None, channel_policy=ChannelPolicy.MatchT
                 start = prev = x
         yield start[0][0], start[0][1], start[1], prev[0][1] - start[0][1] + 1
 
+    def make_merge_intervals(srcs, dst, addrs_set):
+        """make_multicast_intervals reversed, for an in-switch reduction: a run is merged only while
+        it is contiguous at the receiver AND at every contributor. Yields (((src_buf, src_off) per
+        contributor, in `srcs` order), dst_buf, dst_off, cnt)."""
+        rows = sorted((get_buffer_and_offset(gpus[dst], addr),
+                       tuple(get_buffer_and_offset(gpus[s], addr) for s in srcs))
+                      for addr in addrs_set)
+        if not merge_contiguous:
+            for (db, do), sl in rows:
+                yield sl, db, do, 1
+            return
+        start = prev = rows[0]
+        def follows(x, p):
+            return (x[0][0] == p[0][0] and x[0][1] == p[0][1] + 1 and
+                    all(xb == pb and xo == po + 1 for (xb, xo), (pb, po) in zip(x[1], p[1])))
+        for x in rows[1:]:
+            if follows(x, prev):
+                prev = x
+            else:
+                yield start[1], start[0][0], start[0][1], prev[0][1] - start[0][1] + 1
+                start = prev = x
+        yield start[1], start[0][0], start[0][1], prev[0][1] - start[0][1] + 1
+
     # Turn all steps of the algorithm into operations
     op_sets = []
     # (src, dst, path_key) route -> its flow id. A flow id is a bijection with a
@@ -994,6 +1053,10 @@ def ncclize(algorithm, remap_scratch = None, channel_policy=ChannelPolicy.MatchT
                 # sees as one send per receiver, group under the tree's whole receiver tuple.
                 if isinstance(path_key, Tree):
                     grouped_sends[(src, path_key.receivers, path_key)].add(addr)
+                elif isinstance(path_key, ReduceTree):
+                    # An in-switch reduction is ONE reception: its legs, which taccl sees as one
+                    # send per contributor, group under the tree's whole contributor tuple.
+                    grouped_sends[(path_key.contributors, dst, path_key)].add(addr)
                 else:
                     grouped_sends[(src, dst, path_key)].add(addr)
             if isinstance(piece_rate, dict):
@@ -1002,7 +1065,8 @@ def ncclize(algorithm, remap_scratch = None, channel_policy=ChannelPolicy.MatchT
                 # than picking one: a level that paces its flows non-uniformly would
                 # otherwise have its schedule silently misrepresented here.
                 for (src, dst, path_key), addrs in grouped_sends.items():
-                    vals = {piece_rate.get((step_idx, addr, src, r)) for addr in addrs
+                    vals = {piece_rate.get((step_idx, addr, s_, r)) for addr in addrs
+                            for s_ in (src if isinstance(src, tuple) else (src,))
                             for r in (dst if isinstance(dst, tuple) else (dst,))}
                     assert len(vals) == 1, (
                         f"pieces merged into one op ({src}->{dst} at step {step_idx}, "
@@ -1016,6 +1080,14 @@ def ncclize(algorithm, remap_scratch = None, channel_policy=ChannelPolicy.MatchT
             for key, addrs in grouped_sends.items():
                 src, dst = key[0], key[1]
                 path_key = key[2] if len(key) > 2 else None
+                if isinstance(src, tuple):
+                    # in-switch reduction: ('merge', contributors, ((src_buf, src_off) per
+                    # contributor), receiver, dst_buf, dst_off, cnt, path_key)
+                    if instances > 1:
+                        raise NotImplementedError('in-switch reductions with instances > 1')
+                    for srcs, dst_buf, dst_off, cnt in make_merge_intervals(src, dst, addrs):
+                        sends.append(('merge', src, srcs, dst, dst_buf, dst_off, cnt, path_key))
+                    continue
                 if isinstance(dst, tuple):
                     # multicast: (src, receivers, src_buf, src_off, ((dst_buf, dst_off) per
                     # receiver), cnt, path_key) -- the 7-tuple shape marks it below
@@ -1053,7 +1125,23 @@ def ncclize(algorithm, remap_scratch = None, channel_policy=ChannelPolicy.MatchT
         global is_reduce
         for send in sends:
             redop = None
-            if len(send) == 7:
+            if send[0] == 'merge':
+                # IN-SWITCH REDUCTION: one send op per contributor (each streams its own partial),
+                # ONE recv op at the receiver for the merged stream, whose peer is the contributor
+                # tuple. The recv goes through the same-step fan-in below as one reception.
+                _tag, src, srcs, dst, dst_buf, dst_off, cnt, path_key = send
+                assert reducing, 'an in-switch reduction in a non-combining collective'
+                send_ops, read_keys = [], []
+                for contributor, (s_buf, s_off) in zip(src, srcs):
+                    keys = [(contributor, s_buf, s_off + i) for i in range(cnt)]
+                    deps = list(dict.fromkeys(d for k in keys for d in writers[k]))
+                    send_ops.append(_Op(contributor, dst, step_idx, True, 's', s_buf, s_off,
+                                        dst_buf, dst_off, cnt, deps))
+                    read_keys.extend(keys)
+                targets = [(dst, (dst_buf, dst_off))]
+                recv_peer = src
+                src_buf, src_off = None, None
+            elif len(send) == 7:
                 # MULTICAST: one send op to every receiver of the tree, one recv op on each. The
                 # send's dst fields are informational (each recv carries its own), so they are
                 # kept only when every receiver agrees.
@@ -1066,14 +1154,16 @@ def ncclize(algorithm, remap_scratch = None, channel_policy=ChannelPolicy.MatchT
                 else:
                     src, dst, src_buf, src_off, dst_buf, dst_off, cnt, redop, path_key = send
                 targets = [(dst, (dst_buf, dst_off))]
-            read_keys = [(src,src_buf,src_off+i) for i in range(cnt)]
-            # A send must wait for the previous recv (if any) to finish. Deduplicated IN ORDER
-            # (dict.fromkeys, not set): ops hash by identity, so a set's order -- and with it which
-            # dependency becomes depid and which a nop -- would follow memory addresses and make the
-            # XML differ from run to run.
-            send_depends = list(dict.fromkeys(d for k in read_keys for d in writers[k]))
-
-            send_op = _Op(src, dst, step_idx, True, 's', src_buf, src_off, dst_buf, dst_off, cnt, send_depends)
+            if send[0] != 'merge':
+                read_keys = [(src,src_buf,src_off+i) for i in range(cnt)]
+                # A send must wait for the previous recv (if any) to finish. Deduplicated IN ORDER
+                # (dict.fromkeys, not set): ops hash by identity, so a set's order -- and with it
+                # which dependency becomes depid and which a nop -- would follow memory addresses
+                # and make the XML differ from run to run.
+                send_depends = list(dict.fromkeys(d for k in read_keys for d in writers[k]))
+                send_ops = [_Op(src, dst, step_idx, True, 's', src_buf, src_off, dst_buf, dst_off,
+                                cnt, send_depends)]
+                recv_peer = src
             recv_ops = []
             local_ops = []
             writes = []
@@ -1087,11 +1177,11 @@ def ncclize(algorithm, remap_scratch = None, channel_policy=ChannelPolicy.MatchT
                         # The executor's rrc is dst = src + arrival with src a LOCAL buffer, so it
                         # names its own accumulator: dst += arrival. (A plain recv's src fields are
                         # the sender's and mean nothing; here they would overwrite the running sum.)
-                        recv_op = _Op(receiver, src, step_idx, False, 'rrc', r_buf, r_off, r_buf, r_off, cnt, recv_depends)
+                        recv_op = _Op(receiver, recv_peer, step_idx, False, 'rrc', r_buf, r_off, r_buf, r_off, cnt, recv_depends)
                         writer = recv_op
                     elif fanin_chain_min_cnt is not None and cnt >= fanin_chain_min_cnt:
                         # Chained: dst = dst + arrival, after the previous reduction of the slot.
-                        recv_op = _Op(receiver, src, step_idx, False, 'rrc', r_buf, r_off, r_buf, r_off, cnt,
+                        recv_op = _Op(receiver, recv_peer, step_idx, False, 'rrc', r_buf, r_off, r_buf, r_off, cnt,
                                       list(dict.fromkeys(recv_depends + prior)))
                         writer = recv_op
                     else:
@@ -1100,12 +1190,13 @@ def ncclize(algorithm, remap_scratch = None, channel_policy=ChannelPolicy.MatchT
                         gpu = gpus[receiver]
                         s_off = gpu.scratch_size()
                         for i in range(cnt):
-                            gpu.scratch[('fanin', step_idx, src, r_buf, r_off + i)] = s_off + i
+                            gpu.scratch[('fanin', step_idx, recv_peer, r_buf, r_off + i)] = s_off + i
                         # The slot is fresh, so the recv waits for nothing; the send names where
-                        # its bytes land, as every send does.
-                        recv_op = _Op(receiver, src, step_idx, False, 'r', src_buf, src_off, 's', s_off, cnt, [])
-                        send_op.dst_buffer, send_op.dst_offset = 's', s_off
-                        writer = _Op(receiver, src, step_idx, False, 're', 's', s_off, r_buf, r_off, cnt,
+                        # its bytes land, as every send does (every contributor's, for a merge).
+                        recv_op = _Op(receiver, recv_peer, step_idx, False, 'r', src_buf, src_off, 's', s_off, cnt, [])
+                        for send_op in send_ops:
+                            send_op.dst_buffer, send_op.dst_offset = 's', s_off
+                        writer = _Op(receiver, recv_peer, step_idx, False, 're', 's', s_off, r_buf, r_off, cnt,
                                      list(dict.fromkeys([recv_op] + recv_depends + prior)))
                         local_ops.append(writer)
                     for k in write_keys:
@@ -1131,7 +1222,7 @@ def ncclize(algorithm, remap_scratch = None, channel_policy=ChannelPolicy.MatchT
             # Carry the path key through to channel assignment (see
             # _allocate_channels_match_topology()'s docstring): None for every caller
             # except teccl_ncclize.py's flow_path_keys on a switch-relayed hop.
-            for op in (send_op, *recv_ops):
+            for op in (*send_ops, *recv_ops):
                 op.path_key = path_key
                 op.piece_rate = rate
             # A local reduction rides its receive's threadblock (same peer, same route, hence the
@@ -1183,7 +1274,12 @@ def ncclize(algorithm, remap_scratch = None, channel_policy=ChannelPolicy.MatchT
             # one epoch and unpaced in another -- that would tag only part of the
             # route's traffic and leave the switch with packets it has an entry
             # for but cannot match. Nothing structurally forbids it, so assert it.
-            route = (src, path_key) if isinstance(dst, tuple) else (src, dst, path_key)
+            # An in-switch reduction's route is (receiver, ReduceTree), its legs' sends and the
+            # merged recv all carry its one id (teccl/reduction_design.md 8.3).
+            if isinstance(path_key, ReduceTree):
+                route = (dst, path_key)
+            else:
+                route = (src, path_key) if isinstance(dst, tuple) else (src, dst, path_key)
             paced = rate is not None
             prev_paced = route_paced.setdefault(route, paced)
             assert prev_paced == paced, (
@@ -1194,14 +1290,15 @@ def ncclize(algorithm, remap_scratch = None, channel_policy=ChannelPolicy.MatchT
             if paced:
                 # Ids start at 1, in first-use order of the routes.
                 flow_id = route_flow_ids.setdefault(route, len(route_flow_ids) + 1)
-                for op in (send_op, *recv_ops):
+                for op in (*send_ops, *recv_ops):
                     op.mscclflowid = flow_id
 
                 if flow_manifest is not None:
                     flow_manifest.append({
                         'flow_id': flow_id,
                         'step': step_idx,
-                        'src': src,
+                        'src': None if isinstance(src, tuple) else src,
+                        'srcs': list(src) if isinstance(src, tuple) else [src],
                         'dst': None if isinstance(dst, tuple) else dst,
                         'dsts': list(dst) if isinstance(dst, tuple) else [dst],
                         'path_key': path_key,
@@ -1209,14 +1306,16 @@ def ncclize(algorithm, remap_scratch = None, channel_policy=ChannelPolicy.MatchT
 
             # Record the send and its receive(s) as a set of operations that must happen on the
             # same channel; a local reduction follows its receive there.
-            op_sets.append([send_op, *recv_ops, *local_ops])
+            op_sets.append([*send_ops, *recv_ops, *local_ops])
 
             # Mark writers and readers to be added for the next step
             for write_keys, recv_op in writes:
                 for k in write_keys:
                     new_writers[k].append(recv_op)
-            for k in read_keys:
-                new_readers[k].append(send_op)
+            for send_op in send_ops:
+                for k in read_keys:
+                    if k[0] == send_op.gpu:
+                        new_readers[k].append(send_op)
         # Writes cut the dependency to both previous writes and reads
         for key, deps in new_writers.items():
             if key in new_readers:
@@ -1357,7 +1456,7 @@ def ncclize(algorithm, remap_scratch = None, channel_policy=ChannelPolicy.MatchT
     # This is important as in NCCL threadblocks using the same NVLink concurrently should be close together
     for rank, gpu in gpus.items():
         gpu.threadblocks = sorted([tb for tbs in tbs_by_gpu_chan[rank].values() for tb in tbs],
-            key=lambda tb: (_peer_order(tb.send), tb.recv, tb.channel))
+            key=lambda tb: (_peer_order(tb.send), _peer_order(tb.recv), tb.channel))
         for i, tb in enumerate(gpu.threadblocks):
             tb.rbid = i
 
@@ -1376,6 +1475,7 @@ def ncclize(algorithm, remap_scratch = None, channel_policy=ChannelPolicy.MatchT
     if flow_path_keys and channel_policy == ChannelPolicy.MatchTopology:
         _assert_one_route_per_threadblock(gpus)
         _assert_multicast_pairing(gpus)
+        _assert_merge_pairing(gpus)
 
     _widen_rates_for_tb_serialization(gpus)
 
@@ -1481,7 +1581,11 @@ def ncclize(algorithm, remap_scratch = None, channel_policy=ChannelPolicy.MatchT
             # exists to avoid (teccl_ncclize --no-multicast does that explicitly).
             tb_elem.set('send', ','.join(map(str, tb.send)) if isinstance(tb.send, tuple)
                         else str(tb.send))
-            tb_elem.set('recv', str(tb.recv))
+            # The mirror for an in-switch reduction: a merged recv threadblock takes ONE stream
+            # that the switches summed from every listed contributor, so `recv` is their sorted
+            # rank list (teccl/reduction_design.md 8.3); a stock runtime cannot parse it, by design.
+            tb_elem.set('recv', ','.join(map(str, tb.recv)) if isinstance(tb.recv, tuple)
+                        else str(tb.recv))
             tb_elem.set('chan', str(tb.channel))
             for op in tb.ops:
                 op_elem = ET.SubElement(tb_elem, 'op' if not old_format else 'step')
