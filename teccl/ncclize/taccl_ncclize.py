@@ -743,7 +743,7 @@ def _assert_gates_acyclic(gpus):
                 path.pop()
 
 
-def ncclize(algorithm, remap_scratch = None, channel_policy=ChannelPolicy.MatchTopology, pretty_print = True, old_format=False, use_scratch=False, merge_contiguous=True, instances=1, scale_remote=1, combine_contig=False, aid_IB_contig=False, prefix="", logging=False, flow_path_keys=None, flow_manifest=None, piece_rate=None, send_epoch_manifest=None, pacing_gates=None, max_channels=32):
+def ncclize(algorithm, remap_scratch = None, channel_policy=ChannelPolicy.MatchTopology, pretty_print = True, old_format=False, use_scratch=False, merge_contiguous=True, instances=1, scale_remote=1, combine_contig=False, aid_IB_contig=False, prefix="", logging=False, flow_path_keys=None, flow_manifest=None, piece_rate=None, send_epoch_manifest=None, pacing_gates=None, max_channels=32, fanin_chain_min_cnt=None):
     '''
     Generate the XML format used by the NCCL SCCL backend.
 
@@ -949,11 +949,21 @@ def ncclize(algorithm, remap_scratch = None, channel_policy=ChannelPolicy.MatchT
     # different threadblocks: two rrc ops on one buffer index with no order between them would
     # race on a read-modify-write, and ordering the rrc ops themselves would hold the second
     # SENDER until the first reduction finished, once its connection FIFO fills. So only the
-    # first partial of a step is received with rrc; every further one is a plain recv into a
-    # fresh scratch slot, followed (in the same threadblock) by a local `re` that adds the slot
-    # into the accumulator. The receives all run concurrently; only the local reductions are
-    # ordered, each `re` after the previous reduction of that step (teccl/reduction_design.md,
-    # section 8.2).
+    # first partial of a step is received with rrc, and every further one is lowered one of two
+    # ways (teccl/reduction_design.md, section 8.2.2):
+    #   scratch  a plain recv into a fresh scratch slot, followed (in the same threadblock) by a
+    #            local `re` that adds the slot into the accumulator. The receives all run
+    #            concurrently; only the local reductions are ordered, each `re` after the
+    #            previous reduction of that step.
+    #   chain    an rrc straight into the accumulator, ordered after the previous reduction of
+    #            that step. No scratch and no `re`. The sender is not held for long: its bytes
+    #            fill the connection buffer while the previous rrc runs.
+    # On the testbed (V100, msccl executor a84c69f6, 2026-11-28) the separate `re` costs 10-17%
+    # of a ReduceScatter at every size, and the chain is faster from 256 KB up (within 0.9% of
+    # AllGather at 64 MB) but ~4 us slower at 16 KB, where waiting for the first reduction
+    # dominates. `fanin_chain_min_cnt` picks: a further partial of cnt >= it chains, else (and
+    # always when it is None) it goes through scratch. teccl_ncclize.fanin_chain_min_cnt turns
+    # a byte threshold into this count.
     reducing = getattr(algorithm.collective, 'is_combining', False)
     for step_idx, step in enumerate(algorithm.steps):
         new_writers = defaultdict(list)
@@ -1078,6 +1088,11 @@ def ncclize(algorithm, remap_scratch = None, channel_policy=ChannelPolicy.MatchT
                         # names its own accumulator: dst += arrival. (A plain recv's src fields are
                         # the sender's and mean nothing; here they would overwrite the running sum.)
                         recv_op = _Op(receiver, src, step_idx, False, 'rrc', r_buf, r_off, r_buf, r_off, cnt, recv_depends)
+                        writer = recv_op
+                    elif fanin_chain_min_cnt is not None and cnt >= fanin_chain_min_cnt:
+                        # Chained: dst = dst + arrival, after the previous reduction of the slot.
+                        recv_op = _Op(receiver, src, step_idx, False, 'rrc', r_buf, r_off, r_buf, r_off, cnt,
+                                      list(dict.fromkeys(recv_depends + prior)))
                         writer = recv_op
                     else:
                         if instances > 1:

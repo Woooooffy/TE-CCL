@@ -1850,6 +1850,34 @@ def build_algorithm(schedule, name='teccl', topology=None, multicast=True):
             pacing_gates, gpu_rank_map)
 
 
+# A same-step fan-in partial at least this large (bytes) is reduced by a chained rrc instead of
+# scratch + `re` (taccl_ncclize.ncclize, teccl/reduction_design.md section 8.2.2). Measured on
+# the 3-node V100 testbed, 2026-11-28: the chain wins from 256 KB up and loses ~4 us at 16 KB;
+# 64 KB was not measured, so the crossover is somewhere in (16 KB, 256 KB].
+FANIN_CHAIN_MIN_BYTES = 256 * 1024
+FANIN_POLICIES = ('auto', 'chain', 'scratch')
+
+
+def fanin_chain_min_cnt(schedule, policy='auto', min_bytes=FANIN_CHAIN_MIN_BYTES):
+    """taccl_ncclize.ncclize's `fanin_chain_min_cnt` for this schedule: the smallest receive, in
+    XML chunks, whose same-step fan-in partials are chained rrc ops (None: never, 0: always).
+
+    `auto` chains a partial of at least `min_bytes`. One XML chunk of a reduction is one
+    "11-Reduces" record's (sub-)chunk, "9-Chunk_Size" GB (the solvers' decimal GB; the
+    hierarchical stitch writes its refined chunk), so a receive of cnt chunks is
+    cnt * 9-Chunk_Size * 1e9 bytes. Only reductions have fan-in partials; for anything else
+    the value is unused."""
+    if policy not in FANIN_POLICIES:
+        raise ValueError(f'fan-in policy {policy!r}; one of {FANIN_POLICIES}')
+    if policy == 'chain':
+        return 0
+    if policy == 'scratch' or '11-Reduces' not in schedule:
+        return None
+    chunk_bytes = schedule.get('9-Chunk_Size', 1.0) * 1e9
+    # A float hair under the threshold (e.g. 256 KiB written as 0.000262144 GB) still chains.
+    return max(1, math.ceil(min_bytes / chunk_bytes - 1e-9))
+
+
 def load_topology(name, chunk_size=1.0):
     """Construct a real fine Topology by class name or `.topo` DSL file path, for --topology.
 
@@ -1944,6 +1972,13 @@ def main():
                     help='emit every receiver of a multicast (switch-copy) send as its own unicast '
                          'send, with its own flow id -- the pre-multicast output, for a runtime that '
                          'cannot replicate. It oversubscribes the sender\'s uplink by the fan-out.')
+    p.add_argument('--fanin', choices=FANIN_POLICIES, default='auto',
+                    help='how a reduction lowers a further partial of one shard arriving in the '
+                         'same step: chain = an rrc after the previous one; scratch = a recv into '
+                         'scratch plus a local re; auto (default) = chain when the receive is at '
+                         'least --fanin-chain-min-bytes, else scratch')
+    p.add_argument('--fanin-chain-min-bytes', type=float, default=FANIN_CHAIN_MIN_BYTES,
+                    help=f'auto\'s threshold in bytes (default {FANIN_CHAIN_MIN_BYTES}, 256 KiB)')
     p.add_argument('--hierarchical', action='store_true',
                     help='this schedule came from the hierarchical (multi-level) solver, so the '
                          'flat-axis realizability feasibility check does not apply -- its epoch '
@@ -2000,6 +2035,7 @@ def main():
         piece_rate=piece_rate,
         pacing_gates=pacing_gates,
         logging=True,
+        fanin_chain_min_cnt=fanin_chain_min_cnt(schedule, args.fanin, args.fanin_chain_min_bytes),
     )
 
     if args.no_rate:
