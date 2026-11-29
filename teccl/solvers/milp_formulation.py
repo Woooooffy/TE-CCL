@@ -60,8 +60,18 @@ class MILPFormulation(BaseFormulation):
             # rows and the forest extraction consistent.
             self.copy_switches &= frozenset(getattr(topology, "reducing_switch_indices", ()) or ())
         # The switches whose streams are told apart as pass-through or copied (_add_role_vars):
-        # in the dual of a reduction, every copying switch is a reducing one.
-        self.reducing_switches = (self.copy_switches if user_input.instance.reduction_dual
+        # in the dual of a reduction, every copying switch is a reducing one -- but only when a
+        # merge costs something. With no reduction resource bounded (reduce_max_fanin,
+        # reduce_state_gb, reduce_throughput all unset) a merge is free, so two partials of one
+        # shard leaving the switch unmerged on one link in one class are dominated by merging them
+        # there: the same dominance that caps a copying switch's in-link at one copy per class
+        # (class_copies). The switch is then exactly an AllGather copying switch, and the role
+        # split would only triple its variables (rail_optimized_256gpu_dual_plane b4 RS: 917K
+        # columns against the AllGather's 319K, and no tier-1 incumbent in 50 min).
+        bounded = any(getattr(topology, name, None) is not None
+                      for name in ("reduce_max_fanin", "reduce_state_gb", "reduce_throughput"))
+        self.reducing_switches = (self.copy_switches
+                                  if user_input.instance.reduction_dual and bounded
                                   else frozenset())
         self.roles = {}
         self.solver_name = f"{user_input.instance.collective.name.title()}_MILP"

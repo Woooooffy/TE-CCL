@@ -7,7 +7,8 @@ and only copied streams count against the switch's reduction resources. Before t
 into a reducing switch carried one stream per class, so a bounded switch could not pass two
 partials of one shard through and the solve lost an epoch on mini_1gpu_1nic (4 against 3).
 
-  1. Structure: role variables and rows exist only under reduction_dual, only at reducing switches;
+  1. Structure: role variables and rows exist only under reduction_dual, only at reducing switches
+     with a resource bound (unbounded, a merge is free and the switch is an AllGather copier);
      an AllGather on the same topology builds none, and its in-links keep their old bound.
   2. mini_1gpu_1nic ReduceScatter, every leaf and spine reducing: with fan-in 1 (no merge at all)
      the makespan is the GPU-only one, 3 epochs, by passing partials through; with fan-in 2 and
@@ -62,7 +63,16 @@ def test_structure():
     assert not [v for v in ag.model.getVars() if v.VarName.startswith("role_")]
     assert ag.class_copies(0, 0, 4) == 1, "an AllGather keeps one stream per class into a copier"
 
-    rs = built(_ui(Collective.REDUCE_SCATTER, "", reducing_switch_indices=SWITCHES))
+    # Unbounded: a merge is free, so the switch is an AllGather copier -- no roles, one stream
+    # per class on an in-link, the plain copy rule.
+    free = built(_ui(Collective.REDUCE_SCATTER, "", reducing_switch_indices=SWITCHES))
+    assert free.copy_switches == frozenset(SWITCHES)
+    assert free.reducing_switches == frozenset() and free.roles == {}
+    assert free.class_copies(0, 0, 4) == 1
+    assert not [v for v in free.model.getVars() if v.VarName.startswith("role_")]
+
+    rs = built(_ui(Collective.REDUCE_SCATTER, "", reducing_switch_indices=SWITCHES,
+                   reduce_max_fanin=2))
     assert rs.reducing_switches == frozenset(SWITCHES)
     assert rs.class_copies(0, 0, 4) == rs.max_copies(0, 0), "pass-through needs several copies"
     assert {key[0] for key in rs.roles} == set(SWITCHES)
