@@ -1148,11 +1148,6 @@ class MILPFormulation(BaseFormulation):
         a LinExpr as a constant.
         """
         instance = self.user_input.instance
-        if instance.reduction_dual and instance.reduction_release_tier:
-            raise ValueError(
-                "reduction_release_tier flips the latency half of the MILP's last tier, which no "
-                "longer has one (the last tier is switch_chain alone); unset it")
-
         demanded = [(s, d, c) for s, d, c in product(self.sources, self.nodes, self.chunks)
                     if self.demand[s][d][c]]
         makespan = self.makespan_tier(

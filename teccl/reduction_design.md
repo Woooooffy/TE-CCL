@@ -674,7 +674,11 @@ SyCCL A100 AllToAll.
 parent) and extra row families (the reducing-switch state rows of §5.2). The core loop, the order,
 the precondition and the ledger are unchanged.
 
-### 6.3 Mirrored latency tier (opt-in; MILP levels)
+### 6.3 Mirrored latency tier (opt-in; MILP levels) -- REMOVED 2026-11-29
+
+*The MILP's last tier lost its latency half on 2026-11-28 (acfc4f6: makespan > switch_chain), so
+there is nothing left to flip, and `InstanceParams.reduction_release_tier` was removed with it. The
+left shift (§6.2) is what times a reduction early. Kept as the record of the design.*
 
 **Lemma.** Take a delivery of x to d that lands at Λ, so `sat[k] = 1` for k ≥ Λ − 1. Then
 Σ_k sat = T − Λ + 1 = ℓ + 1, where ℓ = T − Λ is d's release epoch in the mirror (Lemma 3).
@@ -1143,7 +1147,7 @@ Done the same way as `alltoall.py` → `lp_formulation.py` (9d4a844):
     `hierarchical_objective_tiers`, AllGather and AllToAll untouched. Solve time with one tier
     fewer needs a remote measurement on the rail inputs (P2/P3).
     **Extended 2026-11-28: dropped from the MILP altogether.** Measured locally on 16 topologies
-    (`Schedules/reduction_host_relay/RESULTS.md`): with the tier, makespan is equal or slightly
+    (a local run, kept out of the repository): with the tier, makespan is equal or slightly
     better, but wherever the tier-off solve converged the last tier is worse by 2 to 96 units --
     it charges forwards by GPUs that want the chunk, which replace a send from the source one for
     one and are much of what a solve is for. Its original purpose, a cell forwarding in its
@@ -1169,7 +1173,7 @@ Done the same way as `alltoall.py` → `lp_formulation.py` (9d4a844):
 | `transposed`, `check_forest`, `flip`, `reduction_joins`, `shift_reduction`, `serialize`, `check_reduce_schedule`, `refine`, `dual_budget`, `reduction_info` | `teccl/reduction.py` (Gurobi-free) |
 | `left_shift(..., joins=)`: a record waits for EVERY record it combines; the forward-frame path is unchanged | `retime.py` |
 | dispatch on `has_reduction`; MILP iff `has_multicast or has_reduction`; LP + copy or reducing switch raises; flat LP reduction raises | `scheduler.py` |
-| copy gate, `switch_reduction_constraints` (§5.2-5.4), host_relay dropped (all MILP solves since 2026-11-28), `reduction_release_tier` | `solvers/milp_formulation.py` |
+| copy gate, `switch_reduction_constraints` (§5.2-5.4), host_relay dropped (all MILP solves since 2026-11-28); `reduction_release_tier` removed 2026-11-29 (§6.3) | `solvers/milp_formulation.py` |
 | `reducing_switch_indices` + resources on `Topology`, carried by `abstract`, `induce`, `_CellView`; cell copy needs a reducing cell switch; coarse demand tagged `volumes` on LP levels | `topologies/topology.py`, `hierarchy/` |
 | tests: helpers on every §3.2 shape, flip/windows, Theorem 2, joins, 7 committed fixtures (flat MILP at real capacity, hierarchical MILP and LP), NDv2 | `teccl/reduction_test.py` |
 
