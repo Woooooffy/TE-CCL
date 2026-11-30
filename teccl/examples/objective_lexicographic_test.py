@@ -129,12 +129,17 @@ def objective_report(solver):
     (ObjNVal), not recomputed from the flows.
 
     This is the check that the formulation really installed the hierarchy: a single-objective
-    run reports NumObj == 1, a LEXICOGRAPHIC run reports 3 named tiers on either formulation.
+    run reports NumObj == 1, a LEXICOGRAPHIC run reports its named tiers (the MILP's from its
+    own one-tier-at-a-time solve, the LP's from Gurobi).
     Cross-read the tier values against the metrics below -- makespan is minus the epochs from
     the finish on, host_relay and switch_chain must match exactly, latency is the negated sum
     of total_demand_sat, and the MILP's latency_chain is latency + switch_chain.
     """
     model = solver.model
+    if getattr(solver, "objective_tier_values", None):
+        # The MILP solves its tiers one at a time (teccl/solvers/lns.py) and records them itself.
+        return {"num_obj": len(solver.objective_tier_values),
+                "tiers": list(solver.objective_tier_values)}
     num_obj = model.NumObj
     tiers = []
     if num_obj > 1:

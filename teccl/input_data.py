@@ -317,6 +317,10 @@ class InstanceParams:
     # where the incumbent is already provably optimal (e.g. at an ingress bound) -- this is what
     # lets the lower tiers get any time at all.
     objective_tier_time_limit: List[Optional[float]] = None
+    # MILP only, LEXICOGRAPHIC: after the makespan solve, reduce traffic -- the tiers below makespan
+    # (switch_chain) -- by a NoRel search and large-neighbourhood search (teccl/solvers/lns.py).
+    # False keeps the makespan solve's schedule as it is.
+    reduce_traffic: bool = True
     solution_method: SolutionMethod = SolutionMethod.ONE_SHOT
     schedule_output_file: str = "" # If not empty, the schedule is written to this file. Default is "Topology-Chunks-chunksize-timestamp.json"
     lower: bool = False # If true will use the lowering code from Meghan to lower the input.
