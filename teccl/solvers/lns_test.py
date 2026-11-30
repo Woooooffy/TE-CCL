@@ -118,7 +118,10 @@ def test_all():
             assert any(d.var.VarName.startswith(kind) for d in searched.lns_decisions()), \
                 f"{name}: no {kind}* variable among the LNS decisions"
         for x in (searched, exact, default):
-            assert _tiers(x)["makespan"] == _tiers(plain)["makespan"], \
+            # The pin row's 1e-6 slack can leave the continuous all_met indicators a hair below 1
+            # (-3.999999); the finish epoch itself cannot move.
+            assert (x.find_demand_satisfied_k() == plain.find_demand_satisfied_k() and
+                    abs(_tiers(x)["makespan"] - _tiers(plain)["makespan"]) < 0.5), \
                 f"{name}: the traffic tier moved the makespan ({_tiers(x)} vs {_tiers(plain)})"
         assert _tiers(default)["switch_chain"] <= start, (name, _tiers(default), start)
         assert found == best, f"{name}: LNS alone ended at {found}, the tier's optimum is {best}"

@@ -20,9 +20,9 @@ does not show. So the MILP solves its tiers itself (solve_lexicographic):
        b. LNS: fix every decision variable outside a neighbourhood at the incumbent, re-solve
           from the incumbent, keep the result, move on. Each re-solve is a small MIP whose
           symmetry is mostly broken, where the full model barely moves.
-     It stops at the tier's floor, after STALL_ROUNDS rounds of neighbourhoods with no
-     improvement, or
-     at the tier's time limit (TIER_TIME_LIMIT, or objective_tier_time_limit), within the run's.
+     It stops at the tier's floor, after STALL_SOLVES re-solves in a row without an improvement,
+     or at the tier's time limit (TIER_TIME_LIMIT, or objective_tier_time_limit), within the
+     run's.
 
 A re-solve starts from the incumbent and can only keep or improve it, so the model always ends
 holding the best schedule found; get_schedule reads it as before. There is no bound: the search
@@ -32,8 +32,13 @@ Neighbourhoods (only structure every MILP model has: the (s, i, j, c, k) of a fl
   chunks    a group of (source, chunk) commodities: all their flows, every link and epoch;
   epochs    a window of consecutive epochs: every flow sent in it;
   switches  a group of switches: every flow on a link at one of them.
-Each family's size starts near START_FRACTION of its range and adapts: a re-solve that finishes
-without improving grows it by GROW, one that runs out of time without improving shrinks it.
+The families take turns, and each draws a fresh random neighbourhood of its CURRENT size, so a
+size change applies to the very next re-solve. A size starts small (START_FRACTION of the range,
+at least one) and adapts: a re-solve that proves its neighbourhood optimal without improving
+grows it by GROW, up to MAX_FRACTION of the range; one that runs out of time without improving
+shrinks it. Starting small costs little where pieces are easy (SyCCL 32-GPU: 0.1-0.7 s each) and
+is the only thing that finishes where they are not (rail 256-GPU b4: a fifth of the decisions free
+did not finish in 30 s, and a first round drawn at that size took the tier's whole budget).
 """
 import logging
 import math
@@ -57,9 +62,12 @@ TIER_TIME_LIMIT = 900.0
 # 1376 s, 125 at 6430 s).
 NOREL_SHARE = 1 / 3
 NOREL_SECONDS_PER_NZ = 1e-3
-# LNS: seconds per re-solve, the starting share of each family's range, how a size adapts.
+# LNS: seconds per re-solve; a family's starting and largest size as shares of its range (chunks,
+# epochs or switches), and the factor a size grows or shrinks by. The cap keeps a neighbourhood
+# from becoming the whole model, which is only the full problem under a 30 s limit.
 SUB_TIME_LIMIT = 30.0
-START_FRACTION = 0.2
+START_FRACTION = 1 / 16
+MAX_FRACTION = 1 / 2
 GROW = 1.5
 # Root-LP algorithm of a re-solve while GurobiParams.method is automatic (-1): barrier alone. A
 # re-solve whose start is already optimal for its neighbourhood ends at "Objective cutoff
@@ -67,8 +75,9 @@ GROW = 1.5
 # its threads blocked until the 2 h cap; barrier alone finished.
 SUB_METHOD = 2
 SEED = 0
-# Rounds in a row without an improvement after which the search stops (sizes adapt in between).
-STALL_ROUNDS = 2
+# Re-solves in a row without an improvement after which the search stops (sizes adapt in
+# between): eight per family.
+STALL_SOLVES = 24
 # Half a unit: the MILP's cost tiers count whole copies (switch_chain), so their values are
 # integers up to the solver's tolerances, and only a whole unit is an improvement.
 EPS = 0.5
@@ -247,37 +256,35 @@ def improve_cost_tier(f, expr: gp.LinExpr, floor: float, budget: float, log: _Lo
     if method == -1:
         model.Params.Method = SUB_METHOD
     model.Params.OutputFlag = 0
-    rounds = solves = stalled = 0
-    while best > floor + EPS and stalled < STALL_ROUNDS and time.time() < deadline - 1:
-        rounds += 1
-        improved_in_round = False
-        for family, label, free in _round(families, rng):
-            left = deadline - time.time()
-            if left < 1 or best <= floor + EPS:
-                break
-            model.setAttr("LB", dec_vars, np.where(free, orig_lb, best_dec).tolist())
-            model.setAttr("UB", dec_vars, np.where(free, orig_ub, best_dec).tolist())
-            model.setAttr("Start", all_vars, best_all)
-            model.Params.TimeLimit = min(SUB_TIME_LIMIT, left)
-            t0 = time.time()
-            model.optimize()
-            solves += 1
-            status = model.Status
-            obj = model.ObjVal if model.SolCount else float("inf")
-            log(f"lns: round {rounds} {label} ({int(free.sum())} of {len(free)} decisions "
-                f"free): {best:g} -> {obj:g} "
-                f"[{_status(status)}, {time.time() - t0:.1f} s, at {time.time() - tier_start:.0f} s]")
-            if obj < best - EPS:
-                best = obj
-                best_all = model.getAttr("X", all_vars)
-                best_dec = np.round(np.asarray(best_all)[dec_pos])
-                improved_in_round = True
-            elif status in (GRB.OPTIMAL, GRB.USER_OBJ_LIMIT):
+    solves = stalled = 0
+    while (best > floor + EPS and stalled < STALL_SOLVES and families
+           and deadline - time.time() >= 1):
+        family = families[solves % len(families)]
+        label, free = family.draw(rng)
+        model.setAttr("LB", dec_vars, np.where(free, orig_lb, best_dec).tolist())
+        model.setAttr("UB", dec_vars, np.where(free, orig_ub, best_dec).tolist())
+        model.setAttr("Start", all_vars, best_all)
+        model.Params.TimeLimit = min(SUB_TIME_LIMIT, deadline - time.time())
+        t0 = time.time()
+        model.optimize()
+        solves += 1
+        status = model.Status
+        obj = model.ObjVal if model.SolCount else float("inf")
+        log(f"lns: {solves} {label} ({int(free.sum())} of {len(free)} decisions free): "
+            f"{best:g} -> {obj:g} [{_status(status)}, {time.time() - t0:.1f} s, "
+            f"{_search_state(model)}, at {time.time() - tier_start:.0f} s]")
+        if obj < best - EPS:
+            best = obj
+            best_all = model.getAttr("X", all_vars)
+            best_dec = np.round(np.asarray(best_all)[dec_pos])
+            stalled = 0
+        else:
+            stalled += 1
+            if status in (GRB.OPTIMAL, GRB.USER_OBJ_LIMIT):
                 family.grow()
             else:
                 family.shrink()
-            holds_best = obj <= best + EPS
-        stalled = 0 if improved_in_round else stalled + 1
+        holds_best = obj <= best + EPS
 
     if not holds_best:
         # The model holds no solution worth `best` (the last re-solve's start was refused, or no
@@ -292,10 +299,10 @@ def improve_cost_tier(f, expr: gp.LinExpr, floor: float, budget: float, log: _Lo
     model.Params.Method = method
     model.Params.BestObjStop = -GRB.INFINITY
     why = ("floor" if best <= floor + EPS else
-           f"{STALL_ROUNDS} rounds without improvement" if stalled >= STALL_ROUNDS else
+           f"{STALL_SOLVES} re-solves without improvement" if stalled >= STALL_SOLVES else
            "time limit")
-    log(f"lns: {best:g} after {solves} re-solves in {rounds} rounds, "
-        f"{time.time() - tier_start:.0f} s (stopped at {why})")
+    log(f"lns: {best:g} after {solves} re-solves, {time.time() - tier_start:.0f} s "
+        f"(stopped at {why})")
     return status, restore
 
 
@@ -305,29 +312,36 @@ def _value(expr: gp.LinExpr, values: Sequence[float]) -> float:
                                     for t in range(expr.size()))
 
 
+def _search_state(model: gp.Model) -> str:
+    """How far a re-solve got: its branch-and-bound nodes, simplex iterations and bound. Zero
+    nodes and no bound means it never finished the root LP."""
+    try:
+        bound = f"{model.ObjBound:g}"
+    except gp.GurobiError:
+        bound = "none"
+    return f"{int(model.NodeCount)} nodes, {int(model.IterCount)} its, bound {bound}"
+
+
 class _Family:
-    """One kind of neighbourhood: `groups(size, rng)` lists the neighbourhoods of a round, each a
-    (label, boolean mask over the decisions) pair."""
+    """One kind of neighbourhood over `span` units (chunks, epochs or switches): `draw(rng)` gives
+    a random neighbourhood of the current size, as (label, boolean mask over the decisions)."""
 
     def __init__(self, name: str, span: int,
-                 groups: Callable[[int, random.Random], List[Tuple[str, np.ndarray]]]):
+                 draw: Callable[[int, random.Random], Tuple[str, np.ndarray]]):
         self.name = name
         self.span = span
-        self.size = float(max(1, round(START_FRACTION * span)))
-        self._groups = groups
+        self.cap = max(1, math.floor(MAX_FRACTION * span))
+        self.size = float(min(self.cap, max(1, round(START_FRACTION * span))))
+        self._draw = draw
 
     def grow(self) -> None:
-        self.size = min(float(self.span), self.size * GROW)
+        self.size = min(float(self.cap), self.size * GROW)
 
     def shrink(self) -> None:
         self.size = max(1.0, self.size / GROW)
 
-    def groups(self, rng: random.Random) -> List[Tuple[str, np.ndarray]]:
-        return self._groups(max(1, min(self.span, round(self.size))), rng)
-
-
-def _chunked(items: Sequence, size: int) -> List[Sequence]:
-    return [items[a:a + size] for a in range(0, len(items), size)]
+    def draw(self, rng: random.Random) -> Tuple[str, np.ndarray]:
+        return self._draw(max(1, min(self.cap, round(self.size))), rng)
 
 
 def _families(f, index) -> List[_Family]:
@@ -338,36 +352,23 @@ def _families(f, index) -> List[_Family]:
     epochs = sorted(set(k.tolist()))
     switches = sorted(set(f.topology.switch_indices) & (set(i.tolist()) | set(j.tolist())))
 
-    def chunk_groups(size, rng):
-        order = list(range(len(commodities)))
-        rng.shuffle(order)
-        return [(f"{len(g)} chunks", np.isin(of_decision, g)) for g in _chunked(order, size)]
+    def chunks(size, rng):
+        group = rng.sample(range(len(commodities)), size)
+        return f"{size} chunks", np.isin(of_decision, group)
 
-    def epoch_groups(size, rng):
-        starts = list(range(epochs[0], epochs[-1] - size + 2))
-        rng.shuffle(starts)
-        return [(f"epochs {a}-{a + size - 1}", (k >= a) & (k < a + size)) for a in starts]
+    def window(size, rng):
+        a = rng.randint(epochs[0], epochs[-1] - size + 1)
+        return f"epochs {a}-{a + size - 1}", (k >= a) & (k < a + size)
 
-    def switch_groups(size, rng):
-        order = list(switches)
-        rng.shuffle(order)
-        return [(f"switches {','.join(map(str, g))}", np.isin(i, g) | np.isin(j, g))
-                for g in _chunked(order, size)]
+    def switch_group(size, rng):
+        group = rng.sample(switches, size)
+        return f"switches {','.join(map(str, sorted(group)))}", np.isin(i, group) | np.isin(j, group)
 
-    families = [_Family("chunks", len(commodities), chunk_groups),
-                _Family("epochs", len(epochs), epoch_groups)]
+    families = [_Family("chunks", len(commodities), chunks),
+                _Family("epochs", len(epochs), window)]
     if switches:
-        families.append(_Family("switches", len(switches), switch_groups))
-    return families
-
-
-def _round(families: List[_Family], rng: random.Random):
-    """One round: every family's neighbourhoods at its current size, interleaved."""
-    lists = [[(family, label, free) for label, free in family.groups(rng)] for family in families]
-    for n in range(max(len(x) for x in lists)):
-        for x in lists:
-            if n < len(x):
-                yield x[n]
+        families.append(_Family("switches", len(switches), switch_group))
+    return [x for x in families if x.span > 1]
 
 
 def _status(status: int) -> str:
