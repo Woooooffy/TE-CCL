@@ -137,7 +137,7 @@ def objective_report(solver):
     """
     model = solver.model
     if getattr(solver, "objective_tier_values", None):
-        # The MILP solves its tiers one at a time (teccl/solvers/lns.py) and records them itself.
+        # The MILP solves its tiers one at a time (teccl/solvers/lexicographic.py) and records them itself.
         return {"num_obj": len(solver.objective_tier_values),
                 "tiers": list(solver.objective_tier_values)}
     num_obj = model.NumObj

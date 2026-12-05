@@ -238,7 +238,8 @@ class BaseFormulation(ABC):
             f"{type(self).__name__} does not implement ObjectiveType.LEXICOGRAPHIC")
 
     # Whether ObjectiveType.LEXICOGRAPHIC is solved one tier at a time by the formulation itself
-    # (MILPFormulation, teccl/solvers/lns.py) instead of by one Gurobi multi-objective optimize().
+    # (MILPFormulation, teccl/solvers/lexicographic.py) instead of by one Gurobi multi-objective
+    # optimize().
     SEQUENTIAL_LEXICOGRAPHIC = False
 
     def apply_objective(self) -> None:
@@ -301,7 +302,7 @@ class BaseFormulation(ABC):
         passes in decreasing priority. Called last in set_gurobi_params because a pass environment
         is a copy of the model's settings at the time it is created -- created any earlier, it would
         miss the tolerances and limits set above. A sequential formulation reads the limits itself,
-        one solve per tier (teccl/solvers/lns.py).
+        one solve per tier (teccl/solvers/lexicographic.py).
         """
         instance = self.user_input.instance
         if instance.objective_type != ObjectiveType.LEXICOGRAPHIC:

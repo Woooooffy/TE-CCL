@@ -12,7 +12,7 @@ from gurobipy import GRB
 from teccl.gurobi_env import get_gurobi_env
 from teccl.input_data import *
 from teccl.sends import Branch, Send, delivery_index
-from teccl.solvers import lns
+from teccl.solvers import lexicographic
 from teccl.solvers.base_formulation import BaseFormulation
 from teccl.solvers.demand import has_multicast
 from teccl.topologies.topology import Topology
@@ -34,7 +34,7 @@ def _segment(send: Send, branch: Branch) -> str:
 
 
 class MILPFormulation(BaseFormulation):
-    # LEXICOGRAPHIC is solved one tier at a time, the cost tiers by NoRel + LNS (teccl/solvers/lns.py).
+    # LEXICOGRAPHIC is solved one tier at a time (teccl/solvers/lexicographic.py).
     SEQUENTIAL_LEXICOGRAPHIC = True
 
     def __init__(self, user_input: UserInputParams, topology: Topology) -> None:
@@ -1142,11 +1142,12 @@ class MILPFormulation(BaseFormulation):
         tier was guarding -- a cell forwarding in its arrival epoch -- is a constraint,
         forward_dwell_constraints.
 
-        The tiers are solved one at a time (SEQUENTIAL_LEXICOGRAPHIC, teccl/solvers/lns.py):
-        makespan first, then -- unless InstanceParams.reduce_traffic is off -- switch_chain with
-        makespan pinned. switch_chain has no negative coefficient, so it is a COST tier with a
-        floor: it is improved by a pre-root NoRel search and large-neighbourhood search, and stops
-        at the floor, when the search stalls, or after lns.TIER_TIME_LIMIT.
+        The tiers are solved one at a time (SEQUENTIAL_LEXICOGRAPHIC,
+        teccl/solvers/lexicographic.py): makespan first, then -- unless
+        InstanceParams.reduce_traffic is off -- switch_chain with makespan pinned. switch_chain
+        has no negative coefficient, so it is a COST tier: it gets a pre-root NoRel search, stops
+        the moment it reaches its floor, and as the last tier stops at
+        lexicographic.LAST_TIER_MIP_GAP or LAST_TIER_TIME_LIMIT, whichever comes first.
 
         Only variables that were actually created are read; the sparse flow container returns
         0.0 for the (s, i, j, c, k) combinations initialize_variables skipped, which add into
@@ -1214,7 +1215,7 @@ class MILPFormulation(BaseFormulation):
         solve_start = time.time()
         if (self.SEQUENTIAL_LEXICOGRAPHIC and
                 self.user_input.instance.objective_type == ObjectiveType.LEXICOGRAPHIC):
-            lns.solve_lexicographic(self)
+            lexicographic.solve_lexicographic(self)
         else:
             self.model.optimize()
         solve_end = time.time()
@@ -1241,29 +1242,6 @@ class MILPFormulation(BaseFormulation):
             logging.debug(
                 f"Epoch at the end of which all demands are satisfied: {self.find_demand_satisfied_k() + 1}")
         return self.model.Status
-
-    def lns_decisions(self) -> List["lns.Decision"]:
-        """The decision variables of the flows, each with its (s, i, j, c, k): every flow var, the
-        per-class pace vars of a paced send with several classes, and the switch-role vars of a
-        reducing switch. The large-neighbourhood search (teccl/solvers/lns.py) frees or fixes
-        these; everything else (buffers, demand flags, acyclicity orders) follows from them and
-        stays free."""
-        out = []
-        for s, by_i in self.flow.items():
-            for i, by_j in by_i.items():
-                for j, by_c in by_j.items():
-                    for c, by_k in by_c.items():
-                        for k, var in by_k.items():
-                            if isinstance(var, gp.Var):
-                                out.append(lns.Decision(var, s, i, j, c, k))
-                                for pace in self.pace[s][i][j][c].get(k, {}).values():
-                                    if not pace.sameAs(var):
-                                        out.append(lns.Decision(pace, s, i, j, c, k))
-        for (_, s, u, v, c, k), pair in self.roles.items():
-            for p, q in pair.values():
-                out.append(lns.Decision(p, s, u, v, c, k))
-                out.append(lns.Decision(q, s, u, v, c, k))
-        return out
 
     def get_flows_buffer_demand(self) -> Tuple[List[Tuple[int, int, int, int, int]], Dict[Tuple[int, int, int], int], Dict[Tuple[int, int, int], int], int]:
         """

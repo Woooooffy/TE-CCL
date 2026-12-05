@@ -318,7 +318,7 @@ class InstanceParams:
     # lets the lower tiers get any time at all.
     objective_tier_time_limit: List[Optional[float]] = None
     # MILP only, LEXICOGRAPHIC: after the makespan solve, reduce traffic -- the tiers below makespan
-    # (switch_chain) -- by a NoRel search and large-neighbourhood search (teccl/solvers/lns.py).
+    # (switch_chain) -- in a second solve with makespan pinned (teccl/solvers/lexicographic.py).
     # False keeps the makespan solve's schedule as it is.
     reduce_traffic: bool = True
     solution_method: SolutionMethod = SolutionMethod.ONE_SHOT
