@@ -39,6 +39,7 @@ Design notes in port_split_design.md. The two decisions worth knowing here:
 
 from __future__ import annotations
 
+import bisect
 import re
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -188,6 +189,10 @@ _FLOW_RE = re.compile(
 class Grid:
     """A schedule's packing grid: `step` fine epochs per grid epoch, plus the occupancy map.
 
+    Or, with `bounds`, grid epoch i is the interval [bounds[i], bounds[i + 1]) between two
+    consecutive send start / finish times (occupancy_grid's fallback for sends with no useful
+    common divisor).
+
     Callable, so it can be handed straight to `flow_loads`. `epoch_of` is exposed separately for
     a consumer that has only a raw epoch and no rate to feed an occupancy call.
     """
@@ -196,8 +201,11 @@ class Grid:
     chunk: float
     delta: float
     subdivision: int
+    bounds: Optional[Tuple[int, ...]] = None
 
     def epoch_of(self, epoch: int) -> int:
+        if self.bounds is not None:
+            return bisect.bisect_right(self.bounds, epoch) - 1
         return epoch // self.step
 
     def duration(self, rate: float, epoch: int) -> int:
@@ -205,8 +213,15 @@ class Grid:
                 or max(1, round(self.chunk / (self.subdivision * rate * self.delta))))
 
     def __call__(self, epoch: int, volume: float, rate: float) -> Tuple[int, ...]:
+        if self.bounds is not None:
+            return tuple(range(bisect.bisect_left(self.bounds, epoch),
+                               bisect.bisect_left(self.bounds, epoch + self.duration(rate, epoch))))
         return tuple(range(epoch // self.step,
                            (epoch + self.duration(rate, epoch)) // self.step))
+
+
+# occupancy_grid's fallback threshold: (send line, grid epoch) pairs the gcd grid would need.
+MAX_GRID_SPAN_ENTRIES = 20_000_000
 
 
 def occupancy_grid(schedule: dict, subdivision: int = 1) -> Grid:
@@ -224,13 +239,18 @@ def occupancy_grid(schedule: dict, subdivision: int = 1) -> Grid:
     flat schedule g is 1 and nothing changes.
 
     A schedule mixing levels with incommensurate pacing lands on g = 1 and pays the fine axis.
-    That is the honest cost of the case, not a silent degradation.
+    When that would take more than MAX_GRID_SPAN_ENTRIES (send line, grid epoch) pairs -- OptCCL's
+    steps on its own clock at rail256 K = 32: durations of 1860 and 28 fine epochs, g = 1, 6.5
+    billion -- the grid is instead the intervals between the distinct send start and finish
+    times. Occupancy changes only at those times, so it is just as exact, and a send spans as
+    many intervals as start or finish inside it (one, for a step-synchronous schedule).
     """
     from math import gcd
     delta = schedule['1-Epoch_Duration']
     chunk = schedule.get('9-Chunk_Size', 1.0)
     g = 0
     spans: Dict[Tuple[int, float], int] = {}
+    lines: List[Tuple[int, int]] = []
     for line in schedule['7-Flows']:
         m = _FLOW_RE.match(line)
         if m is None or m.group('rate') is None:
@@ -239,8 +259,13 @@ def occupancy_grid(schedule: dict, subdivision: int = 1) -> Grid:
         start = int(m.group('epoch'))
         dur = max(1, round(chunk / (subdivision * rate * delta)))
         spans[(start, rate)] = dur
+        lines.append((start, dur))
         g = gcd(g, start, dur)
-    return Grid(max(1, g), spans, chunk, delta, subdivision)
+    g = max(1, g)
+    if sum(dur // g for _, dur in lines) <= MAX_GRID_SPAN_ENTRIES:
+        return Grid(g, spans, chunk, delta, subdivision)
+    bounds = tuple(sorted({t for start, dur in lines for t in (start, start + dur)}))
+    return Grid(g, spans, chunk, delta, subdivision, bounds)
 
 
 def flow_loads(schedule: dict, grid: Optional[Grid] = None) -> List[FlowLoad]:

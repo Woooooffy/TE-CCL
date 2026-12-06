@@ -1,0 +1,123 @@
+// Rack-based, multi-pod, TAPERED-AGGREGATION cluster: a scaled-down model of Meta's 24K-GPU
+// RoCE training cluster (the one Llama 3 was trained on).
+// 4 pods x 4 racks x 2 hosts x 8 GPUs = 256 GPUs; 16 rack switches, 16 pod-spine switches,
+// 2 aggregation switches.
+//
+// Sources:
+//   [L3]   The Llama 3 Herd of Models, arXiv:2407.21783, S3.3.1 "Network topology":
+//          "each rack hosts 16 GPUs split between two servers and connected by a single
+//          Minipack2 top-of-the-rack (ToR) switch"; "192 such racks are connected by Cluster
+//          Switches to form a pod of 3,072 GPUs with full bisection bandwidth"; "eight such pods
+//          ... are connected via Aggregation Switches"; "network connectivity at the aggregation
+//          layer does not maintain full bisection bandwidth and instead has an oversubscription
+//          ratio of 1:7."
+//   [SIG]  Gangidi et al., RDMA over Ethernet for Distributed AI Training at Meta Scale,
+//          SIGCOMM '24 (doi:10.1145/3651890.3672233). S3.1: 8 GPUs on NVSwitch, "a 1:1 mapping
+//          between GPUs and NICs", 400G RDMA NICs. S3.3: rack switch = RTSW, pod spine = CTSW,
+//          pod = "AI Zone", aggregation = ATSW; "the cross-AI zone connectivity is
+//          oversubscribed by design".
+//   The two papers use different names for the tiers. Matching RTSW/CTSW/ATSW/AI Zone to
+//   ToR/Cluster/Aggregation/pod is our reading; neither paper states it.
+//
+// NOT rail-optimized: one rack switch carries all 8 rails of its 2 hosts, so any traffic between
+// hosts outside the rack goes through the pod spine. Within a pod the fabric is non-blocking, so
+// a single pod is NIC-ingress-bound just like rail_optimized_256gpu*.topo. The only cut tighter
+// than the NICs is the tapered aggregation layer between pods, and that cut is the point of the
+// file: a direct-unicast AllGather is spine-bound there (~5x the ingress bound at 7-8:1), while
+// a relay or switch-multicast schedule still reaches the ingress bound, with the multicast one
+// taking fewer hops.
+//
+// Departures from the source, all deliberate:
+//   * Scale. 8 hosts per pod, not 384, and 4 pods, not 8. 4 x 8 keeps the full-scale REGIME
+//     (direct unicast spine-bound, relay/multicast ingress-bound across the aggregation cut).
+//     8 pods x 4 hosts would not: at that pod size even relay is bound by the cut between pods.
+//   * Pod spine width. 4 CTSWs per pod is our choice; neither paper gives the CTSW count, and a
+//     real CTSW is a modular chassis.
+//   * Rack uplink 1:1. [L3] says the pod has full bisection bandwidth. [SIG] S6.2 runs the RTSW
+//     uplinks under-subscribed (1:2, then 1:1.125), but on an older 200G ZionEX AI Zone, not this
+//     cluster, so it is not modeled.
+//   * Aggregation taper 8:1 by default, not 7:1, so that every cable is a whole 400Gbps link.
+//     The knob is C, cables per (CTSW, ATSW) pair: taper = 8/C : 1, so C = 1, 2, 4, 8 gives
+//     8:1, 4:1, 2:1, 1:1. For [L3]'s exact ratio keep C = 1 and change the aggregation cable to
+//     457[Gbps] (8 x 457 = 3656 Gbps against 25600 Gbps of pod downlink = 7.002:1).
+//   * NVSwitch at 1800 GBps per GPU, the same as rail_optimized_256gpu*.topo, not H100's 900 GBps.
+//     NVLink is not the binding cut in this file.
+//
+// Port budget (C = cables per CTSW-ATSW pair):
+//   RTSW: 16 down (2 hosts x 8 NICs) + 16 up (4 CTSWs x 4)        = 32 ports, 1:1
+//   CTSW: 16 down (4 racks x 4)       + 2C up (2 ATSWs x C)       = 16 + 2C ports, 8/C : 1
+//   ATSW: 16C down (4 pods x 4 CTSWs x C)
+// Each bundle is cabled as parallel 400Gbps links rather than declared as one fat link, as in
+// rail_optimized_256gpu*.topo: the solver sees the same aggregate, but the cable count reaches
+// Topology.ports, so the post-solve packing (teccl/ncclize/port_split.py) pins each flow to one
+// cable.
+//
+// Hierarchy cells: only the hosts are marked `cell`. A rack or pod cannot be one: its switch
+// links outside it, and a cell's external links must be owned by its GPUs (DslTopology rejects
+// the file otherwise).
+//
+// Latency is a uniform 700 ns on every link, as in rail_optimized_256gpu*.topo.
+
+// One host (Grand Teton-like): 8 GPUs on one NVSwitch.
+module host() {
+    node nvsw type=nvswitch;
+    for g in (0, 7) {
+        node gpu{g} type=gpu;
+        link gpu{g} nvsw bandwidth=1800[GBps] latency=700[ns];
+    }
+}
+
+// One rack: one rack switch (RTSW) and 2 hosts; every GPU's 400Gbps NIC lands on the RTSW.
+module rack() {
+    node rtsw type=switch;
+    for h in (0, 1) {
+        use host() as host{h} cell;
+        for g in (0, 7) {
+            link rtsw host{h}.gpu{g} bandwidth=400[Gbps] latency=700[ns];
+        }
+    }
+}
+
+// One pod (AI Zone): 4 racks under 4 pod-spine switches (CTSW), non-blocking. Each RTSW sends
+// its 16 x 400Gbps of uplink to the 4 CTSWs, 4 cables each.
+module pod() {
+    for r in (0, 3) {
+        use rack() as rack{r};
+    }
+    for c in (0, 3) {
+        node ctsw{c} type=switch;
+    }
+    for r in (0, 3) {
+        for c in (0, 3) {
+            for k in (0, 3) {
+                link rack{r}.rtsw ctsw{c} bandwidth=400[Gbps] latency=700[ns];
+            }
+        }
+    }
+}
+
+module main() {
+    rdma L2AckInterval=0 L2ChunkSize=4000 Mtu=4096 CcMode=12;
+
+    for p in (0, 3) {
+        use pod() as pod{p};
+    }
+    for a in (0, 1) {
+        node atsw{a} type=switch;
+    }
+
+    // Aggregation layer (ATSW), tapered. Every CTSW reaches both ATSWs with C cables each, so a
+    // pod has 8C x 400Gbps of uplink against 64 x 400Gbps of GPU downlink: 8/C : 1.
+    // C is bound by a one-iteration loop because the DSL has no constants; edit both bounds.
+    for C in (1, 1) {
+        for p in (0, 3) {
+            for c in (0, 3) {
+                for a in (0, 1) {
+                    for k in (1, {C}) {
+                        link pod{p}.ctsw{c} atsw{a} bandwidth=400[Gbps] latency=700[ns];
+                    }
+                }
+            }
+        }
+    }
+}

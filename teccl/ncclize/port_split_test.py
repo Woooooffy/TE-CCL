@@ -389,6 +389,40 @@ def test_occupancy_grid_is_derived():
     ok("occupancy grid derived from the schedule (1728 fine epochs per grid epoch)")
 
 
+def test_occupancy_grid_falls_back_to_send_intervals():
+    """Sends whose starts and durations share no useful divisor (OptCCL's variable steps on its
+    own clock: 1860-epoch steps, then 31- and 28-epoch ones) would put the gcd grid on single
+    fine epochs. Past MAX_GRID_SPAN_ENTRIES the grid is the intervals between send start and
+    finish times instead: a step-synchronous send spans exactly one interval, and the load per
+    interval is the load per fine epoch, so the capacity check is unchanged."""
+    import teccl.ncclize.port_split as ps
+    lines, start = [], 0
+    for dur in (1860, 1860, 31, 28):
+        rate = 1.0 / dur                                 # chunk 1, delta 1: fills `dur` epochs
+        for c in range(3):
+            lines.append(f"Chunk {c} from 0 traveled over 0->1 with volume 1 in epoch {start} "
+                         f"at rate {rate!r} via switches 2")
+        start += dur
+    sched = {"1-Epoch_Duration": 1.0, "9-Chunk_Size": 1.0, "7-Flows": lines}
+    exact = occupancy_grid(sched)
+    assert exact.step == 1 and exact.bounds is None            # under the threshold: unchanged
+    saved = ps.MAX_GRID_SPAN_ENTRIES
+    ps.MAX_GRID_SPAN_ENTRIES = 100
+    try:
+        occ = occupancy_grid(sched)
+    finally:
+        ps.MAX_GRID_SPAN_ENTRIES = saved
+    assert occ.bounds == (0, 1860, 3720, 3751, 3779), occ.bounds
+    assert [occ(s, 1.0, 1.0 / d) for s, d in ((0, 1860), (1860, 1860), (3720, 31), (3751, 28))] \
+        == [(0,), (1,), (2,), (3,)]
+    assert occ.epoch_of(3730) == 2 and occ.epoch_of(0) == 0
+    # The same peak load per (link, port) either way: 3 sends of 1/dur each at every instant.
+    peak = lambda g: max(sum(p.rate for p in fl.pieces if e in p.span)
+                         for fl in flow_loads(sched, g) for e in {e for p in fl.pieces for e in p.span})
+    assert abs(peak(exact) - peak(occ)) < 1e-12
+    ok("occupancy grid falls back to the send intervals when the gcd grid is too fine")
+
+
 def test_sub_flow_key_round_trip():
     """A SubFlow's key is (switches, ports), and unqualify_path_key splits it back."""
     sub = SubFlow(Flow(0, (24, 28, 26), 10), (0, 1, 0, 0))
@@ -708,6 +742,7 @@ def main():
     test_sub_flow_key_round_trip()
     print(" regression -- two_pod_rail_hostbound_allgather_fast_epoch_flat")
     test_occupancy_grid_is_derived()
+    test_occupancy_grid_falls_back_to_send_intervals()
     test_reference_schedule()
     test_path_keys_unchanged()
     test_spine_bound_exercises_the_bucket_split()

@@ -1,0 +1,44 @@
+{
+    "_comment": "Hierarchical MILP AllGather on pod_tapered_256gpu (teccl/topologies/pod_tapered_256gpu.topo: 4 pods x 4 racks x 2 hosts x 8 GPUs; rack switch 1:1, pod spine non-blocking, aggregation 8:1; only the hosts are cells, so the root level is 66 nodes: 32 hosts, 16 rack, 16 pod-spine and 2 aggregation switches). milp_chunking 2 (one MILP chunk = 2 of a host's 8 identities, 4 per host), switch_copy [true, false] (every network switch copies; the NVSwitches do not), switch_no_drop, switch_pipeline, LEXICOGRAPHIC (makespan > switch_chain), symmetry false, Gurobi 6 h. EPOCHS: SLOWEST_LINK at every level (2026-12-05). The slowest coarse link is a pod-spine <-> aggregation cable, 50 GB/s, so the epoch is one 2 GB bundle on it = 0.04 s, and every per-epoch capacity is a whole number, so nothing is floored: host <-> rack switch 8 (8 x 50 GB/s), rack switch <-> each pod spine 4 (4 cables), aggregation cable 1. Cuts: a host takes in 124 bundles at 8/epoch = 15.5 epochs; a pod takes in 96 once (switches copy) over 8 cables = 12; a rack takes in 120 over 16/epoch = 7.5. num_epochs 16 IS the host-ingress bound (15.5 rounded up, 4 spare slots per host link), so any schedule found is makespan-optimal. QUANTIZATION: 16 x 0.04 s = 0.64 s against the continuous 248 GB / 400 GB/s = 0.62 s, 1.032x (31 identities per host link is prime, so no milp_chunking > 1 lands 0.62 s exactly under SLOWEST_LINK). Why not pin the root epoch at 0.31 s, which makes 0.62 s exactly 2 epochs: that model (~94K binaries, horizon 3) found NO makespan incumbent in 6 h, AllGather and ReduceScatter alike (2026-11-30). Its capacities are 62 / 31 / 7.75 (floored to 7) bundles per epoch and the 2-epoch target fills every host link exactly (124 of 124), so the root bound (-2) never moved and the search dove for a zero-slack packing in which fixing one binary tightens almost nothing. SLOWEST_LINK is the regime of rail_optimized_256gpu_dual_plane b4 (links at ~1 chunk/epoch), whose makespan incumbent came at the root in 180 s; this model is about 5x the 0.31 s one's epochs, ~0.5M binaries, near that run's 276K binaries / 6.5M nonzeros.",
+    "TopologyParams": {
+        "topo_file": "teccl/topologies/pod_tapered_256gpu.topo",
+        "name": "PodTapered256",
+        "chassis": 1,
+        "chunk_size": 1
+    },
+    "GurobiParams": {
+        "time_limit": 6,
+        "output_flag": 1,
+        "log_to_console": 0,
+        "log_file": "_pod_tapered_256gpu_hierarchical_allgather_milp_b2",
+        "mip_gap": 0.0001,
+        "mip_focus": 1,
+        "feasibility_tol": 0.0001,
+        "intfeas_tol": 0.0001,
+        "optimality_tol": 0.0001
+    },
+    "InstanceParams": {
+        "collective": 1,
+        "formulation": 1,
+        "num_chunks": 1,
+        "epoch_type": 2,
+        "epoch_multiplier": 1,
+        "epoch_duration": -1,
+        "num_epochs": 16,
+        "alpha_threshold": 0.1,
+        "switch_copy": [
+            true,
+            false
+        ],
+        "switch_pipeline": true,
+        "symmetry": false,
+        "switch_no_drop": true,
+        "objective_type": 6,
+        "solution_method": 1,
+        "hierarchical": true,
+        "hierarchy_prefix": "pod_tapered_256gpu_hierarchical_allgather_milp_b2",
+        "hierarchy_side_outputs": true,
+        "schedule_output_file": "Schedules/pod_tapered_256gpu_hierarchical_allgather_milp_b2_flat.json",
+        "milp_chunking": 2
+    }
+}
