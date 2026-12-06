@@ -6,17 +6,23 @@ Gurobi's multi-objective optimize() would run both inside one call, with every p
 in a pass environment the log does not show, and its last pass hung in concurrent LP on the
 256-GPU model. So the MILP solves its tiers itself (solve_lexicographic):
 
-  1. Tier 0 (makespan): one MIP solve to the run's gap, as the first multi-objective pass was.
+  1. Tier 0 (makespan): one MIP solve to the run's gap, with the same pre-root search and floor
+     stop as every tier (below; not the last-tier gap or method). The first tier has no previous
+     solution to start the search from, but NoRel needs none: on pod_tapered_256gpu the 256-GPU
+     AllGather found no incumbent in 6 h (0.31 s epochs, 450K nodes) or never left a root LP
+     whose crossover ran 5.9 h (SLOWEST_LINK), and no heuristic ran before the root in either.
   2. Every later tier, unless InstanceParams.reduce_traffic is off: the tier above is PINNED at
      its value (a row, expr <= value + max(rel_tol * |value|, 1e-6), as Gurobi's own reltol),
      the tier is installed as THE objective, and the previous tier's solution is the start.
-     The solve gets (_tier_params):
+  Every tier's solve gets (_tier_params):
        - a pre-root NoRel search (Gurobi's only heuristic before the root LP), which on large
          coarse levels does all the useful work -- the root LP of rail 256-GPU b4 gives the
          trivial bound 64 and its cut loop has never improved an incumbent;
-       - a COST tier (no negative coefficient, so its value with every variable at its lower
-         bound is a true lower bound) stops the moment an incumbent reaches that floor
-         (BestObjStop);
+       - a stop the moment an incumbent reaches the tier's FLOOR (BestObjStop), its value with
+         every variable at the bound its coefficient prefers (bound_floor): a true lower bound,
+         so a schedule there is optimal. For a COST tier (no negative coefficient: switch_chain)
+         it is 0; for makespan it is -(num_epochs - ingress_earliest_epoch), because the
+         indicators the ingress count rules out are fixed at 0 (makespan_tier);
        - the LAST tier stops at LAST_TIER_MIP_GAP or after LAST_TIER_TIME_LIMIT, whichever comes
          first, and solves its root LP with barrier alone (LAST_TIER_METHOD). It pins nothing for
          a later tier, so closing it only buys a certificate on a secondary cost.
@@ -70,20 +76,21 @@ LAST_TIER_NOREL_SECONDS_PER_NZ = 1e-3
 NOREL_SHARE_OF_LIMIT = 0.9
 
 
-def cost_floor(model: gp.Model, expr: gp.LinExpr) -> Optional[float]:
-    """expr's value with every variable at its lower bound, if no term can go below that (every
-    coefficient >= 0 on a variable with a finite lower bound); else None. A tier with a floor is a
-    COST tier: any schedule at the floor is optimal."""
+def bound_floor(model: gp.Model, expr: gp.LinExpr) -> Optional[float]:
+    """The least value expr can take within its variables' bounds: each term at the bound its
+    coefficient prefers (lower bound for a positive coefficient, upper for a negative one), or None
+    if one of those bounds is infinite. A true lower bound on the tier, so any schedule that reaches
+    it is optimal. For a COST tier (no negative coefficient) it is the all-at-lower-bound value."""
     size = expr.size()
     if size == 0:
         return float(expr.getConstant())
+    variables = [expr.getVar(t) for t in range(size)]
     coeffs = np.array([expr.getCoeff(t) for t in range(size)])
-    if (coeffs < 0).any():
+    bounds = np.where(coeffs >= 0, np.array(model.getAttr("LB", variables)),
+                      np.array(model.getAttr("UB", variables)))
+    if np.isinf(bounds).any() or (np.abs(bounds) >= GRB.INFINITY).any():
         return None
-    lbs = np.array(model.getAttr("LB", [expr.getVar(t) for t in range(size)]))
-    if (lbs <= -GRB.INFINITY).any():
-        return None
-    return float(expr.getConstant() + coeffs @ lbs)
+    return float(expr.getConstant() + coeffs @ bounds)
 
 
 def solve_lexicographic(f) -> int:
@@ -102,8 +109,11 @@ def solve_lexicographic(f) -> int:
         return max(0.0, run_limit - (time.time() - start))
 
     name, expr, _ = tiers[0]
-    model.Params.TimeLimit = min(remaining(), _hours(limits[0], run_limit))
-    _log(model, f"lexicographic: tier 1 ({name}), time limit {model.Params.TimeLimit:g} s")
+    model.update()                    # NumNZs and the bounds bound_floor reads
+    earliest = getattr(f, "makespan_earliest", None)
+    _log(model, f"lexicographic: tier 1 ({name})"
+                + (f", earliest finish epoch {earliest} by ingress count" if earliest else "")
+                + ", " + _tier_params(model, expr, limits[0], len(tiers) == 1, remaining()))
     model.optimize()
     status = model.Status
     if model.SolCount == 0:
@@ -151,7 +161,7 @@ def solve_lexicographic(f) -> int:
 
 def _tier_params(model: gp.Model, expr: gp.LinExpr, hours: Optional[float], last: bool,
                  remaining: float) -> str:
-    """Set the parameters of one tier after the first (module docstring); returns them as text."""
+    """Set the parameters of one tier's solve (module docstring); returns them as text."""
     size_budget = min(NOREL_MAX_SECONDS, NOREL_SECONDS_PER_NZ * model.NumNZs)
     if last:
         limit = min(remaining, _hours(hours, LAST_TIER_TIME_LIMIT))
@@ -171,7 +181,10 @@ def _tier_params(model: gp.Model, expr: gp.LinExpr, hours: Optional[float], last
     model.Params.TimeLimit = limit
     model.Params.NoRelHeurTime = norel
     text = f"time limit {limit:.0f} s, {norel:.0f} s of pre-root NoRel search"
-    floor = cost_floor(model, expr)
+    floor = bound_floor(model, expr)
+    # Reset first: a parameter keeps its value across solves, and the previous tier's floor
+    # (makespan's -(num_epochs - earliest)) is meaningless for this one.
+    model.Params.BestObjStop = -GRB.INFINITY
     if floor is not None:
         model.Params.BestObjStop = floor
         text += f", stop at the floor {floor:g}"

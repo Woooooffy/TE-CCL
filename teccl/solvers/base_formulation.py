@@ -205,7 +205,7 @@ class BaseFormulation(ABC):
             if self.topology.capacity[i][j] > 0
         ]
 
-    def makespan_tier(self, met_fractions) -> gp.LinExpr:
+    def makespan_tier(self, met_fractions, earliest: int = 0) -> gp.LinExpr:
         """
             Tier 0 of ObjectiveType.LEXICOGRAPHIC: the collective's finish time, as an expression
             to MINIMIZE. One indicator per epoch, all_met[k] <= every demand's met indicator at
@@ -218,9 +218,19 @@ class BaseFormulation(ABC):
             With continuous met fractions it would reward a fraction of every demand early over
             finishing them all sooner; see LPFormulation.hierarchical_objective_tiers for why
             the LP has no tier 0.
+
+            earliest: the first epoch by whose end every demand can possibly be met (the MILP's
+            ingress_earliest_epoch). The indicators of the epochs before it are fixed at 0 (upper
+            bound 0, no rows), which only states what every schedule already satisfies; the tier's
+            lower bound from variable bounds is then -(num_epochs - earliest)
+            (lexicographic.bound_floor).
         """
         tier = gp.LinExpr(0.0)
         for k in self.epochs:
+            if k < earliest:
+                tier.add(self.model.addVar(0, 0, vtype=GRB.CONTINUOUS, name=f'makespan_met_{k}'),
+                         -1.0)
+                continue
             all_met = self.model.addVar(0, 1, vtype=GRB.CONTINUOUS, name=f'makespan_met_{k}')
             for n, met in enumerate(met_fractions(k)):
                 self.model.addConstr(all_met <= met, name=f'makespan_met_{k}_{n}')
@@ -289,6 +299,7 @@ class BaseFormulation(ABC):
         self.model.Params.Crossover = self.user_input.gurobi.crossover
         self.model.Params.MIPFocus = self.user_input.gurobi.mip_focus
         self.model.Params.Method = self.user_input.gurobi.method
+        self.model.Params.NodeMethod = self.user_input.gurobi.node_method
         self.model.Params.Heuristics = self.user_input.gurobi.heuristics
         self.model.Params.Presolve = self.user_input.gurobi.presolve
         self.model.Params.SolutionLimit = self.user_input.gurobi.solution_limit

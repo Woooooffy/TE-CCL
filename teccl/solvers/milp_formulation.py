@@ -1118,11 +1118,86 @@ class MILPFormulation(BaseFormulation):
         logging.debug(f'Finished adding objective in {time.time() - start}')
         return objective
 
+    def ingress_landing_bound(self, j: int, d: int, k: int) -> float:
+        """
+            At most how many chunks link (j, d) can land in non-switch d's buffer by the END of
+            epoch k (so that total_demand_sat[.][d][.][k] can read them), read off the model's own
+            capacity rows; math.inf when this method cannot bound it.
+
+            A send started in epoch t lands by the end of t + alpha + beta (the buffer recurrence
+            reads an unpaced send at t + alpha + 1 + beta; a paced one by _paced_landing), so the
+            sends that count started in [0, T], T = k - alpha - beta. The capacity row of epoch e
+            caps the sends started in [e - beta, e] at (beta + 1) * epoch_capacity, each with
+            coefficient 1, and the flows are integers, so at floor((beta + 1) * epoch_capacity)
+            (plus FeasibilityTol, which is what Gurobi accepts). Tiling [0, T] with windows ending
+            at T, T - (beta + 1), ... gives ceil((T + 1) / (beta + 1)) windows; a window reaching
+            below epoch 0 is inside the row of epoch beta (rows below beta are not written), which
+            covers [0, beta].
+
+            Only a link whose sends all have coefficient 1 is bounded this way: an unpaced link, or
+            a paced one whose only pace class is its own beta (every SLOWEST_LINK model, and any
+            fabric whose paced links share one class). A slower class charges a row less than 1
+            per send, so on a link with several classes this returns math.inf (no bound).
+        """
+        alpha = self.get_alpha_num_back(j, d)
+        beta = self.get_beta_num_back(j, d)
+        if self._paced(j, d) and self.pace_classes(j, d) != [beta]:
+            return math.inf
+        if beta > self.num_epochs - 1:
+            return math.inf                     # no capacity row at all on this link
+        last_start = k - alpha - beta
+        if last_start < 0:
+            return 0
+        epoch_capacity = self.topology.capacity[j][d] * self.epoch_duration
+        per_window = math.floor((beta + 1) * epoch_capacity +
+                                self.user_input.gurobi.feasibility_tol)
+        return math.ceil((last_start + 1) / (beta + 1)) * per_window
+
+    def ingress_earliest_epoch(self) -> int:
+        """
+            The first epoch k by the end of which every demand COULD be met, by counting each
+            destination's ingress: d needs every chunk it demands to land in its buffer, each
+            landing comes over one of d's in-links, and ingress_landing_bound caps what an in-link
+            can land by the end of k. If even all of d's in-links together land fewer chunks than
+            d demands, no schedule meets d's demand by k, so all_met[k] is 0 in every schedule.
+
+            Exact, not a heuristic: makespan_tier fixes all_met[k] = 0 only for k before this epoch,
+            which removes no schedule. What it removes is the LP relaxation's partial credit: with
+            continuous met indicators the relaxation lands a fraction of every chunk each epoch and
+            scores those epochs as partly done. On pod_tapered_256gpu b2 (SLOWEST_LINK, 16 epochs)
+            a host takes in 8 bundles per epoch against the 124 it needs, so this returns 15 and the
+            makespan tier is the constant -1 -- a pure feasibility problem, where the root LP gave
+            -8.742 (= 1 + 8 * 120 / 124) against that -1.
+
+            Duplicate deliveries only use more capacity, so they do not weaken the count. A
+            destination with an in-link that cannot be bounded is skipped, and the result is capped
+            at the last epoch: a demand that cannot be met even there is infeasible anyway
+            (dest_final), and the tier keeps its last indicator.
+        """
+        earliest = 0
+        for d in self.nodes:
+            if d in self.topology.switch_indices:
+                continue
+            need = sum(1 for s, c in product(self.sources, self.chunks)
+                       if s != d and self.demand[s][d][c])
+            if need == 0:
+                continue
+            in_nbrs = [j for j in self.nodes if self.topology.capacity[j][d] > 0]
+            k = 0
+            while k < self.num_epochs - 1:
+                landed = sum(self.ingress_landing_bound(j, d, k) for j in in_nbrs)
+                if landed >= need:
+                    break
+                k += 1
+            earliest = max(earliest, k)
+        return earliest
+
     def hierarchical_objective_tiers(self) -> List[Tuple[str, gp.LinExpr, float]]:
         """
         The tiers of ObjectiveType.LEXICOGRAPHIC (highest priority first):
 
-          tier 0, makespan:     the epoch by which every demand is met (makespan_tier).
+          tier 0, makespan:     the epoch by which every demand is met (makespan_tier), with the
+                                epochs before ingress_earliest_epoch fixed as not done.
           tier 1, switch_chain: flow on every link INTO a switch (switch_ingress_links), one unit
                                 per hop: 0 for a direct GPU link, 1 for gpu -> switch -> gpu, 3 for
                                 leaf -> spine -> leaf. The LP's switch_chain tier counts the same.
@@ -1156,8 +1231,10 @@ class MILPFormulation(BaseFormulation):
         instance = self.user_input.instance
         demanded = [(s, d, c) for s, d, c in product(self.sources, self.nodes, self.chunks)
                     if self.demand[s][d][c]]
+        self.makespan_earliest = self.ingress_earliest_epoch()
         makespan = self.makespan_tier(
-            lambda k: (self.total_demand_sat[s][d][c][k] for s, d, c in demanded))
+            lambda k: (self.total_demand_sat[s][d][c][k] for s, d, c in demanded),
+            earliest=self.makespan_earliest)
 
         switch_chain = gp.LinExpr(0.0)
         for (i, j) in self.switch_ingress_links():

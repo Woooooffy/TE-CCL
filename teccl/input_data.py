@@ -49,6 +49,7 @@ class GurobiParams:
     mip_focus: int = 0              # https://www.gurobi.com/documentation/10.0/refman/mipfocus.html    
     crossover: int = -1             # https://www.gurobi.com/documentation/10.0/refman/crossover.html
     method: int = -1                # https://www.gurobi.com/documentation/10.0/refman/method.html
+    node_method: int = -1           # https://docs.gurobi.com/projects/optimizer/en/current/reference/parameters.html#nodemethod (with method 2 + crossover 0, the only way to skip crossover at a MIP root)
     heuristics: float = 0.05        # https://www.gurobi.com/documentation/9.5/refman/heuristics.html
     presolve: int = -1              # https://www.gurobi.com/documentation/9.5/refman/presolve.html
     solution_limit: int = 2000000 # https://www.gurobi.com/documentation/9.5/refman/solutionlimit.html
