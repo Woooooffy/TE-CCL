@@ -942,3 +942,308 @@ Solution count 0
 
 Time limit reached
 Best objective -, best bound -1.000000000000e+00, gap -
+
+Gurobi 13.0.2 (linux64) logging started Sat Dec 12 15:21:28 2026
+
+Set parameter LogFile to value "Logs/Allgather_MILP_PodTapered256_66-nodes_4-chunks_16-epochs_0.04-epochduration_ObjectiveType.LEXICOGRAPHIC_pod_tapered_256gpu_hierarchical_allgather_milp_b2.log"
+Set parameter LogToConsole to value 0
+Set parameter OutputFlag to value 1
+Set parameter TimeLimit to value 21600
+Set parameter FeasibilityTol to value 0.0001
+Set parameter IntFeasTol to value 0.0001
+Set parameter OptimalityTol to value 0.0001
+Set parameter MIPGap to value 0.0001
+Set parameter Crossover to value -1
+Set parameter MIPFocus to value 1
+Set parameter Method to value -1
+Set parameter NodeMethod to value -1
+Set parameter Heuristics to value 0.05
+Set parameter Presolve to value -1
+Set parameter SolutionLimit to value 2000000
+Set parameter PreSOS1BigM to value 1000000
+Set parameter TimeLimit to value 2.1599187484264374e+04
+Set parameter NoRelHeurTime to value 1.9439268735837937e+04
+Set parameter Cuts to value 0
+Set parameter BestObjStop to value -1e+100
+Set parameter BestObjStop to value -1
+lexicographic: tier 1 (makespan), earliest finish epoch 15 by ingress count = the horizon's last, so a pure feasibility search, time limit 21599 s, 19439 s of pre-root NoRel search, Cuts 0, stop at the floor -1
+Gurobi Optimizer version 13.0.2 build v13.0.2rc1 (linux64 - "Ubuntu 22.04.5 LTS")
+
+CPU model: Intel(R) Xeon(R) Platinum 8180 CPU @ 2.50GHz, instruction set [SSE2|AVX|AVX2|AVX512]
+Thread count: 112 physical cores, 224 logical processors, using up to 32 threads
+
+Non-default parameters:
+SolutionLimit  2000000
+TimeLimit  2.1599187484264374e+04
+BestObjStop  -1
+FeasibilityTol  0.0001
+IntFeasTol  0.0001
+OptimalityTol  0.0001
+MIPFocus  1
+NoRelHeurTime  1.9439268735837937e+04
+Cuts  0
+LogToConsole  0
+PreSOS1BigM  1000000
+
+Academic license 2766017 - for non-commercial use only - registered to wa___@mit.edu
+Optimize a model with 1265504 rows, 790544 columns and 7553664 nonzeros (Min)
+Model fingerprint: 0x49ecd2ff
+Model has 16 linear objective coefficients
+Variable types: 69648 continuous, 720896 integer (0 binary)
+Coefficient statistics:
+  Matrix range     [1e+00, 3e+01]
+  Objective range  [1e+00, 1e+00]
+  Bounds range     [1e+00, 3e+01]
+  RHS range        [1e+00, 3e+01]
+
+Presolve removed 157088 rows and 151056 columns (presolve time = 5s)...
+Presolve removed 174944 rows and 168912 columns (presolve time = 10s)...
+Presolve removed 174944 rows and 168912 columns (presolve time = 15s)...
+Presolve removed 174944 rows and 168912 columns (presolve time = 20s)...
+Presolve removed 174944 rows and 168912 columns (presolve time = 25s)...
+Presolve removed 174944 rows and 168912 columns (presolve time = 30s)...
+Presolve removed 174944 rows and 168912 columns (presolve time = 35s)...
+Presolve removed 174944 rows and 168912 columns (presolve time = 40s)...
+Presolve removed 174944 rows and 168912 columns
+Presolve time: 40.47s
+Presolved: 1090560 rows, 621632 columns, 7238414 nonzeros
+Variable types: 69632 continuous, 552000 integer (552000 binary)
+Starting NoRel heuristic
+Found phase-1 solution: relaxation 793
+Found phase-1 solution: relaxation 789
+Found phase-1 solution: relaxation 785
+Found phase-1 solution: relaxation 781
+Elapsed time for NoRel heuristic: 8s (best bound -1)
+Found phase-1 solution: relaxation 684
+Found phase-1 solution: relaxation 682
+Found phase-1 solution: relaxation 681
+Found phase-1 solution: relaxation 680
+Found phase-1 solution: relaxation 679
+Elapsed time for NoRel heuristic: 23s (best bound -1)
+Found phase-1 solution: relaxation 660
+Found phase-1 solution: relaxation 645
+Found phase-1 solution: relaxation 641
+Found phase-1 solution: relaxation 640
+Found phase-1 solution: relaxation 639
+Elapsed time for NoRel heuristic: 35s (best bound -1)
+Found phase-1 solution: relaxation 559
+Found phase-1 solution: relaxation 515
+Found phase-1 solution: relaxation 510
+Elapsed time for NoRel heuristic: 42s (best bound -1)
+Found phase-1 solution: relaxation 509
+Found phase-1 solution: relaxation 507
+Found phase-1 solution: relaxation 504
+Found phase-1 solution: relaxation 495
+Found phase-1 solution: relaxation 494
+Elapsed time for NoRel heuristic: 54s (best bound -1)
+Found phase-1 solution: relaxation 478
+Found phase-1 solution: relaxation 472
+Elapsed time for NoRel heuristic: 61s (best bound -1)
+Found phase-1 solution: relaxation 464
+Found phase-1 solution: relaxation 461
+Found phase-1 solution: relaxation 456
+Elapsed time for NoRel heuristic: 73s (best bound -1)
+Found phase-1 solution: relaxation 434
+Found phase-1 solution: relaxation 433
+Elapsed time for NoRel heuristic: 85s (best bound -1)
+Found phase-1 solution: relaxation 426
+Found phase-1 solution: relaxation 416
+Elapsed time for NoRel heuristic: 94s (best bound -1)
+Found phase-1 solution: relaxation 405
+Elapsed time for NoRel heuristic: 100s (best bound -1)
+Found phase-1 solution: relaxation 398
+Found phase-1 solution: relaxation 395
+Elapsed time for NoRel heuristic: 107s (best bound -1)
+Found phase-1 solution: relaxation 392
+Found phase-1 solution: relaxation 388
+Elapsed time for NoRel heuristic: 116s (best bound -1)
+Found phase-1 solution: relaxation 380
+Found phase-1 solution: relaxation 379
+Found phase-1 solution: relaxation 373
+Elapsed time for NoRel heuristic: 128s (best bound -1)
+Found phase-1 solution: relaxation 366
+Found phase-1 solution: relaxation 359
+Elapsed time for NoRel heuristic: 137s (best bound -1)
+Found phase-1 solution: relaxation 354
+Found phase-1 solution: relaxation 348
+Elapsed time for NoRel heuristic: 147s (best bound -1)
+Found phase-1 solution: relaxation 347
+Found phase-1 solution: relaxation 345
+Found phase-1 solution: relaxation 342
+Elapsed time for NoRel heuristic: 157s (best bound -1)
+Found phase-1 solution: relaxation 338
+Elapsed time for NoRel heuristic: 168s (best bound -1)
+Found phase-1 solution: relaxation 331
+Found phase-1 solution: relaxation 327
+Elapsed time for NoRel heuristic: 181s (best bound -1)
+Found phase-1 solution: relaxation 320
+Found phase-1 solution: relaxation 319
+Elapsed time for NoRel heuristic: 194s (best bound -1)
+Found phase-1 solution: relaxation 317
+Found phase-1 solution: relaxation 316
+Elapsed time for NoRel heuristic: 207s (best bound -1)
+Found phase-1 solution: relaxation 313
+Found phase-1 solution: relaxation 312
+Elapsed time for NoRel heuristic: 228s (best bound -1)
+Found phase-1 solution: relaxation 300
+Elapsed time for NoRel heuristic: 243s (best bound -1)
+Found phase-1 solution: relaxation 299
+Found phase-1 solution: relaxation 298
+Elapsed time for NoRel heuristic: 262s (best bound -1)
+Found phase-1 solution: relaxation 294
+Found phase-1 solution: relaxation 293
+Elapsed time for NoRel heuristic: 299s (best bound -1)
+Found phase-1 solution: relaxation 291
+Elapsed time for NoRel heuristic: 317s (best bound -1)
+Found phase-1 solution: relaxation 289
+Found phase-1 solution: relaxation 288
+Found phase-1 solution: relaxation 287
+Elapsed time for NoRel heuristic: 334s (best bound -1)
+Found phase-1 solution: relaxation 284
+Elapsed time for NoRel heuristic: 350s (best bound -1)
+Found phase-1 solution: relaxation 282
+Found phase-1 solution: relaxation 279
+Elapsed time for NoRel heuristic: 368s (best bound -1)
+Found phase-1 solution: relaxation 276
+Elapsed time for NoRel heuristic: 380s (best bound -1)
+Found phase-1 solution: relaxation 275
+Found phase-1 solution: relaxation 273
+Found phase-1 solution: relaxation 271
+Elapsed time for NoRel heuristic: 399s (best bound -1)
+Found phase-1 solution: relaxation 265
+Found phase-1 solution: relaxation 264
+Elapsed time for NoRel heuristic: 423s (best bound -1)
+Found phase-1 solution: relaxation 263
+Found phase-1 solution: relaxation 262
+Elapsed time for NoRel heuristic: 452s (best bound -1)
+Found phase-1 solution: relaxation 259
+Found phase-1 solution: relaxation 258
+Elapsed time for NoRel heuristic: 480s (best bound -1)
+Found phase-1 solution: relaxation 256
+Found phase-1 solution: relaxation 254
+Elapsed time for NoRel heuristic: 491s (best bound -1)
+Elapsed time for NoRel heuristic: 499s (best bound -1)
+Found phase-1 solution: relaxation 253
+Elapsed time for NoRel heuristic: 541s (best bound -1)
+Found phase-1 solution: relaxation 251
+Found phase-1 solution: relaxation 250
+Elapsed time for NoRel heuristic: 590s (best bound -1)
+Found phase-1 solution: relaxation 249
+Found phase-1 solution: relaxation 248
+Found phase-1 solution: relaxation 247
+Elapsed time for NoRel heuristic: 618s (best bound -1)
+Found phase-1 solution: relaxation 242
+Found phase-1 solution: relaxation 238
+Elapsed time for NoRel heuristic: 653s (best bound -1)
+Found phase-1 solution: relaxation 234
+Found phase-1 solution: relaxation 233
+Found phase-1 solution: relaxation 230
+Elapsed time for NoRel heuristic: 691s (best bound -1)
+Found phase-1 solution: relaxation 226
+Elapsed time for NoRel heuristic: 729s (best bound -1)
+Found phase-1 solution: relaxation 223
+Elapsed time for NoRel heuristic: 772s (best bound -1)
+Found phase-1 solution: relaxation 222
+Found phase-1 solution: relaxation 221
+Found phase-1 solution: relaxation 217
+Elapsed time for NoRel heuristic: 809s (best bound -1)
+Found phase-1 solution: relaxation 212
+Elapsed time for NoRel heuristic: 832s (best bound -1)
+Found phase-1 solution: relaxation 211
+Elapsed time for NoRel heuristic: 867s (best bound -1)
+Found phase-1 solution: relaxation 210
+Found phase-1 solution: relaxation 209
+Elapsed time for NoRel heuristic: 954s (best bound -1)
+Found phase-1 solution: relaxation 207
+Found phase-1 solution: relaxation 206
+Found phase-1 solution: relaxation 205
+Elapsed time for NoRel heuristic: 1019s (best bound -1)
+Found phase-1 solution: relaxation 199
+Found phase-1 solution: relaxation 193
+Elapsed time for NoRel heuristic: 1070s (best bound -1)
+Found phase-1 solution: relaxation 192
+Elapsed time for NoRel heuristic: 1133s (best bound -1)
+Found phase-1 solution: relaxation 191
+Elapsed time for NoRel heuristic: 1215s (best bound -1)
+Found phase-1 solution: relaxation 190
+Found phase-1 solution: relaxation 185
+Elapsed time for NoRel heuristic: 1264s (best bound -1)
+Found phase-1 solution: relaxation 184
+Elapsed time for NoRel heuristic: 1314s (best bound -1)
+Found phase-1 solution: relaxation 182
+Elapsed time for NoRel heuristic: 1383s (best bound -1)
+Elapsed time for NoRel heuristic: 1459s (best bound -1)
+Found phase-1 solution: relaxation 181
+Elapsed time for NoRel heuristic: 1587s (best bound -1)
+Found phase-1 solution: relaxation 180
+Elapsed time for NoRel heuristic: 1649s (best bound -1)
+Found phase-1 solution: relaxation 179
+Found phase-1 solution: relaxation 176
+Elapsed time for NoRel heuristic: 1775s (best bound -1)
+Found phase-1 solution: relaxation 175
+Found phase-1 solution: relaxation 174
+Elapsed time for NoRel heuristic: 1863s (best bound -1)
+Found phase-1 solution: relaxation 173
+Found phase-1 solution: relaxation 167
+Elapsed time for NoRel heuristic: 1958s (best bound -1)
+Found phase-1 solution: relaxation 166
+Elapsed time for NoRel heuristic: 2037s (best bound -1)
+Found phase-1 solution: relaxation 164
+Elapsed time for NoRel heuristic: 2219s (best bound -1)
+Found phase-1 solution: relaxation 163
+Found phase-1 solution: relaxation 162
+Elapsed time for NoRel heuristic: 2301s (best bound -1)
+Found phase-1 solution: relaxation 161
+Found phase-1 solution: relaxation 160
+Elapsed time for NoRel heuristic: 2389s (best bound -1)
+Found phase-1 solution: relaxation 159
+Found phase-1 solution: relaxation 158
+Elapsed time for NoRel heuristic: 2506s (best bound -1)
+Found phase-1 solution: relaxation 157
+Elapsed time for NoRel heuristic: 2625s (best bound -1)
+Found phase-1 solution: relaxation 156
+Elapsed time for NoRel heuristic: 2741s (best bound -1)
+Found phase-1 solution: relaxation 155
+Found phase-1 solution: relaxation 153
+Found phase-1 solution: relaxation 152
+Elapsed time for NoRel heuristic: 2959s (best bound -1)
+Found phase-1 solution: relaxation 151
+Found phase-1 solution: relaxation 149
+Elapsed time for NoRel heuristic: 3108s (best bound -1)
+Found phase-1 solution: relaxation 146
+Found phase-1 solution: relaxation 145
+Elapsed time for NoRel heuristic: 3258s (best bound -1)
+Found phase-1 solution: relaxation 140
+Found phase-1 solution: relaxation 138
+Elapsed time for NoRel heuristic: 3382s (best bound -1)
+Found phase-1 solution: relaxation 136
+Elapsed time for NoRel heuristic: 3544s (best bound -1)
+Found phase-1 solution: relaxation 134
+Found phase-1 solution: relaxation 133
+Elapsed time for NoRel heuristic: 3705s (best bound -1)
+Found phase-1 solution: relaxation 125
+Found phase-1 solution: relaxation 123
+Elapsed time for NoRel heuristic: 3870s (best bound -1)
+Found phase-1 solution: relaxation 121
+Elapsed time for NoRel heuristic: 4037s (best bound -1)
+Found phase-1 solution: relaxation 120
+Elapsed time for NoRel heuristic: 4211s (best bound -1)
+Found phase-1 solution: relaxation 119
+Elapsed time for NoRel heuristic: 4588s (best bound -1)
+Found phase-1 solution: relaxation 117
+Elapsed time for NoRel heuristic: 4905s (best bound -1)
+Found phase-1 solution: relaxation 113
+Elapsed time for NoRel heuristic: 5136s (best bound -1)
+Found phase-1 solution: relaxation 111
+Elapsed time for NoRel heuristic: 5412s (best bound -1)
+Found phase-1 solution: relaxation 110
+Elapsed time for NoRel heuristic: 5653s (best bound -1)
+Elapsed time for NoRel heuristic: 6174s (best bound -1)
+Found phase-1 solution: relaxation 109
+Found phase-1 solution: relaxation 108
+Elapsed time for NoRel heuristic: 6611s (best bound -1)
+Found phase-1 solution: relaxation 106
+Found phase-1 solution: relaxation 103
+Elapsed time for NoRel heuristic: 6735s (best bound -1)
+Elapsed time for NoRel heuristic: 7026s (best bound -1)
+Elapsed time for NoRel heuristic: 7413s (best bound -1)
