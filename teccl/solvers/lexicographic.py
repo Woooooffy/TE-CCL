@@ -23,6 +23,13 @@ in a pass environment the log does not show, and its last pass hung in concurren
          so a schedule there is optimal. For a COST tier (no negative coefficient: switch_chain)
          it is 0; for makespan it is -(num_epochs - ingress_earliest_epoch), because the
          indicators the ingress count rules out are fixed at 0 (makespan_tier);
+       - a PURE-FEASIBILITY makespan solve (feasibility_tier: the earliest finish epoch is the
+         horizon's last, so every schedule is at the floor and the first one found is optimal)
+         gives the NoRel search NOREL_SHARE_OF_LIMIT of its limit and turns cuts off. Its bound
+         is the floor from the start, so cuts cannot move it: on pod_tapered_256gpu b2 (earliest
+         15 of 16) the root cut loop took 5.6 h (barrier root) and 4.4 h (dual simplex root) of a
+         6 h run with no incumbent, while the 600 s NoRel search was still cutting its phase-1
+         infeasibility (781 -> 230) when its budget ran out;
        - the LAST tier stops at LAST_TIER_MIP_GAP or after LAST_TIER_TIME_LIMIT, whichever comes
          first, and solves its root LP with barrier alone (LAST_TIER_METHOD). It pins nothing for
          a later tier, so closing it only buys a certificate on a secondary cost.
@@ -74,6 +81,8 @@ NOREL_SECONDS_PER_NZ = 1e-4
 NOREL_MAX_SECONDS = 600.0
 LAST_TIER_NOREL_SECONDS_PER_NZ = 1e-3
 NOREL_SHARE_OF_LIMIT = 0.9
+# Cuts of a pure-feasibility makespan solve (feasibility_tier): off. Its bound is already the floor.
+FEASIBILITY_CUTS = 0
 
 
 def bound_floor(model: gp.Model, expr: gp.LinExpr) -> Optional[float]:
@@ -111,9 +120,12 @@ def solve_lexicographic(f) -> int:
     name, expr, _ = tiers[0]
     model.update()                    # NumNZs and the bounds bound_floor reads
     earliest = getattr(f, "makespan_earliest", None)
+    feasibility = feasibility_tier(f)
     _log(model, f"lexicographic: tier 1 ({name})"
                 + (f", earliest finish epoch {earliest} by ingress count" if earliest else "")
-                + ", " + _tier_params(model, expr, limits[0], len(tiers) == 1, remaining()))
+                + (" = the horizon's last, so a pure feasibility search" if feasibility else "")
+                + ", " + _tier_params(model, expr, limits[0], len(tiers) == 1, remaining(),
+                                      feasibility=feasibility))
     model.optimize()
     status = model.Status
     if model.SolCount == 0:
@@ -159,8 +171,16 @@ def solve_lexicographic(f) -> int:
     return status
 
 
+def feasibility_tier(f) -> bool:
+    """Whether f's makespan tier is pure feasibility: the ingress count puts the earliest finish at
+    the horizon's last epoch, so the tier's only indicator left is the last one, which dest_final
+    lets every schedule set to 1. Every schedule is then at the floor, -1."""
+    earliest = getattr(f, "makespan_earliest", None)
+    return earliest is not None and earliest == f.num_epochs - 1
+
+
 def _tier_params(model: gp.Model, expr: gp.LinExpr, hours: Optional[float], last: bool,
-                 remaining: float) -> str:
+                 remaining: float, feasibility: bool = False) -> str:
     """Set the parameters of one tier's solve (module docstring); returns them as text."""
     size_budget = min(NOREL_MAX_SECONDS, NOREL_SECONDS_PER_NZ * model.NumNZs)
     if last:
@@ -170,7 +190,7 @@ def _tier_params(model: gp.Model, expr: gp.LinExpr, hours: Optional[float], last
             model.Params.Method = LAST_TIER_METHOD
     else:
         limit = min(remaining, _hours(hours, remaining))
-    if hours is not None:
+    if hours is not None or feasibility:
         norel = NOREL_SHARE_OF_LIMIT * limit
     elif last:
         norel = max(min(LAST_TIER_NOREL_SECONDS_PER_NZ * model.NumNZs,
@@ -180,7 +200,11 @@ def _tier_params(model: gp.Model, expr: gp.LinExpr, hours: Optional[float], last
     norel = min(norel, limit)
     model.Params.TimeLimit = limit
     model.Params.NoRelHeurTime = norel
+    # Reset every solve: a parameter keeps its value across solves.
+    model.Params.Cuts = FEASIBILITY_CUTS if feasibility else -1
     text = f"time limit {limit:.0f} s, {norel:.0f} s of pre-root NoRel search"
+    if feasibility:
+        text += f", Cuts {FEASIBILITY_CUTS}"
     floor = bound_floor(model, expr)
     # Reset first: a parameter keeps its value across solves, and the previous tier's floor
     # (makespan's -(num_epochs - earliest)) is meaningless for this one.
