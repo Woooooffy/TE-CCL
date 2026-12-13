@@ -26,6 +26,16 @@ is one mechanism, not two: partitioning across epochs yields subflows alive at d
 partitioning within an epoch yields concurrent subflows at finer rates. Same object, same key,
 same downstream treatment.
 
+Two rules pick the port, tried in order for the whole schedule:
+
+    spread   each flow whole, on the EMPTIEST port that fits it
+    pack     each flow on the FULLEST port that still fits, split only if it fits nowhere
+
+Both respect every port's bandwidth, so on the planned timing they finish together. Spreading is
+tried first because a program's sends drift off that timing: on a lightly loaded bundle, packing
+puts them all on a few ports, where they queue while the others idle. Packing is what keeps flows
+whole on nearly full links, so it takes over when spreading would not.
+
 Design notes in port_split_design.md. The two decisions worth knowing here:
 
   * The port a flow occupies at hop k is decided by its own hop k-1 (leaving u on port p of
@@ -307,7 +317,28 @@ def assign_ports(loads: Sequence[FlowLoad],
                  port_count: Callable[[int, int], int],
                  port_capacity: Callable[[int, int], float],
                  tol: float = 1e-6) -> PortAssignment:
-    """Assign every piece a port on every hop of its flow, sweeping by HOP INDEX.
+    """Assign every piece a port on every hop of its flow: spread the flows over the ports if that
+    keeps every one of them whole, else pack them (the module docstring's two rules).
+
+    The choice is per schedule, not per link: a port a later hop needs whole may have been broken
+    up by spreading at an earlier one, so falling back has to redo the earlier hops too.
+    """
+    for fl in loads:
+        p = fl.flow.path()
+        if len(set(p)) != len(p):
+            raise AssertionError(
+                f"flow {fl.flow} repeats a node in its path; hop index is then not strictly "
+                f"increasing along the flow and the hop sweep is not well-founded")
+    try:
+        return _sweep(loads, port_count, port_capacity, tol, _spread_link)
+    except _NotWhole:
+        return _sweep(loads, port_count, port_capacity, tol, _pack_link)
+
+
+def _sweep(loads: Sequence[FlowLoad], port_count: Callable[[int, int], int],
+           port_capacity: Callable[[int, int], float], tol: float,
+           solve_link: Callable) -> PortAssignment:
+    """One pass over the schedule under one rule, sweeping by HOP INDEX.
 
     Hop k is decided for every flow before hop k+1 is touched for any flow, so a piece's in-port
     is always already known when its out-port is chosen. That ordering is well-founded by
@@ -316,13 +347,6 @@ def assign_ports(loads: Sequence[FlowLoad],
     Within a hop each out-link is solved independently against the residual left by earlier hops,
     which is what makes a link used at several hop indices pack incrementally rather than jointly.
     """
-    for fl in loads:
-        p = fl.flow.path()
-        if len(set(p)) != len(p):
-            raise AssertionError(
-                f"flow {fl.flow} repeats a node in its path; hop index is then not strictly "
-                f"increasing along the flow and the hop sweep is not well-founded")
-
     # (flow, hop) -> piece address -> port. Working state; subflows are built from it below.
     chosen: Dict[Tuple[Flow, Link], Dict[Address, int]] = defaultdict(dict)
     used: Dict[Link, Dict[int, Dict[int, float]]] = defaultdict(
@@ -337,8 +361,10 @@ def assign_ports(loads: Sequence[FlowLoad],
             if k < len(hops):
                 at_hop[hops[k]].append(fl)
         for link in sorted(at_hop):
-            _solve_link(link, k, at_hop[link], chosen, used[link], combos,
-                        port_count(*link), port_capacity(*link), tol)
+            nports = port_count(*link)
+            (_single_port if nports == 1 else solve_link)(
+                link, k, at_hop[link], chosen, used[link], combos, nports,
+                port_capacity(*link), tol)
 
     return _build(loads, chosen, combos)
 
@@ -357,10 +383,83 @@ def _in_port(fl: FlowLoad, piece: Piece, k: int,
     return (prev, chosen[(fl.flow, prev)][piece.address])
 
 
-def _solve_link(link: Link, hop: int, flows: Sequence[FlowLoad],
-                chosen: Dict[Tuple[Flow, Link], Dict[Address, int]],
-                used: Dict[int, Dict[int, float]], combos: Dict[Tuple[Link, int], int],
-                nports: int, cap: float, tol: float) -> None:
+def _fit(load: Dict[int, float], on_port: Dict[int, float], cap: float,
+         tol: float) -> Optional[float]:
+    """Resulting max relative load on a port if `load` joins it, or None if it does not fit.
+
+    Max over epochs, not sum: epochs are independent capacity pools and a port is bound by its
+    worst one. Evaluated per candidate port because the binding epoch differs per port as packing
+    proceeds.
+    """
+    worst = 0.0
+    for e, r in load.items():
+        v = on_port[e] + r
+        if v > cap + tol:
+            return None
+        worst = max(worst, v / cap)
+    return worst
+
+
+def _single_port(link: Link, hop: int, flows: Sequence[FlowLoad],
+                 chosen: Dict[Tuple[Flow, Link], Dict[Address, int]],
+                 used: Dict[int, Dict[int, float]], combos: Dict[Tuple[Link, int], int],
+                 nports: int, cap: float, tol: float) -> None:
+    """Nothing to choose: every piece gets port 0, recorded like any other choice, and the link
+    gets a combo count, which keeps the sweep uniform."""
+    inports = set()
+    for fl in flows:
+        for p in fl.pieces:
+            inports.add(_in_port(fl, p, hop, chosen))
+            chosen[(fl.flow, link)][p.address] = 0
+            for e in p.span:
+                used[0][e] += p.rate
+    combos[(link, hop)] = len(inports)
+
+
+class _NotWhole(Exception):
+    """Spreading found a flow that fits no port whole."""
+
+
+def _spread_link(link: Link, hop: int, flows: Sequence[FlowLoad],
+                 chosen: Dict[Tuple[Flow, Link], Dict[Address, int]],
+                 used: Dict[int, Dict[int, float]], combos: Dict[Tuple[Link, int], int],
+                 nports: int, cap: float, tol: float) -> None:
+    """Heavy-first, each flow whole on the port it leaves least loaded.
+
+    "Least loaded" is the port's worst epoch among those the flow is active in, then the port's
+    total over the schedule (which separates flows that are never active together: they would not
+    collide on time, but do once sends drift), then the in-port's own index, then the lowest.
+    Flow by flow rather than in-port bucket by bucket: a bucket is everything that arrived on one
+    port, and moving it as a unit leaves the load as lumpy as it came in.
+    """
+    total = [sum(used[q].values()) for q in range(nports)]
+    loads = [(fl, fl.load()) for fl in flows]
+    loads.sort(key=lambda x: (-max(x[1].values(), default=0.0), -sum(x[1].values()),
+                              str(x[0].flow)))
+    realized = set()
+    for fl, load in loads:
+        # One in-port per flow: under this rule every earlier hop kept it whole.
+        inport = _in_port(fl, fl.pieces[0], hop, chosen)
+        prefer = inport[1] % nports
+        # Rounded, so summation order cannot decide between ports that are equally loaded.
+        cand = [(round(f, 9), round(total[q] / cap, 6), q != prefer, q) for q in range(nports)
+                for f in (_fit(load, used[q], cap, tol),) if f is not None]
+        if not cand:
+            raise _NotWhole(f"flow {fl.flow} fits no port of {link[0]}->{link[1]} whole")
+        q = min(cand)[-1]
+        for p in fl.pieces:
+            chosen[(fl.flow, link)][p.address] = q
+        for e, r in load.items():
+            used[q][e] += r
+        total[q] += sum(load.values())
+        realized.add((inport, q))
+    combos[(link, hop)] = len(realized)
+
+
+def _pack_link(link: Link, hop: int, flows: Sequence[FlowLoad],
+               chosen: Dict[Tuple[Flow, Link], Dict[Address, int]],
+               used: Dict[int, Dict[int, float]], combos: Dict[Tuple[Link, int], int],
+               nports: int, cap: float, tol: float) -> None:
     """One local problem, solved in three tiers of the SAME rule: heavy-first, best-fit.
 
         tier 1  the whole in-port bucket on one port      -- one combo, no flow partitioned
@@ -370,35 +469,9 @@ def _solve_link(link: Link, hop: int, flows: Sequence[FlowLoad],
     Descending only on failure is what keeps subflow counts at one wherever that is possible.
     The tiers are the same placement rule at different grain, which is why a partition across
     epochs and a partition within one are the same mechanism rather than two.
-
-    A single-port link still runs through here so its pieces get a recorded port (0) and the
-    link gets a combo count, keeping the sweep uniform.
     """
     items = [(fl, p) for fl in flows for p in fl.pieces]
     inport = {(fl.flow, p.address): _in_port(fl, p, hop, chosen) for fl, p in items}
-
-    if nports == 1:
-        for fl, p in items:
-            chosen[(fl.flow, link)][p.address] = 0
-            for e in p.span:
-                used[0][e] += p.rate
-        combos[(link, hop)] = len(set(inport.values()))
-        return
-
-    def fit(load: Dict[int, float], q: int) -> Optional[float]:
-        """Resulting max relative load on port q, or None if it does not fit.
-
-        Max over epochs, not sum: epochs are independent capacity pools and a port is bound by
-        its worst one. Evaluated per candidate port because the binding epoch differs per port
-        as packing proceeds.
-        """
-        worst = 0.0
-        for e, r in load.items():
-            v = used[q][e] + r
-            if v > cap + tol:
-                return None
-            worst = max(worst, v / cap)
-        return worst
 
     def best(pieces: Sequence[Piece], prefer: int) -> Optional[int]:
         """Best-fit: the FULLEST port that still fits.
@@ -409,7 +482,8 @@ def _solve_link(link: Link, hop: int, flows: Sequence[FlowLoad],
         the result is deterministic across runs.
         """
         load = _load(pieces)
-        cand = [(q, f) for q in range(nports) for f in (fit(load, q),) if f is not None]
+        cand = [(q, f) for q in range(nports)
+                for f in (_fit(load, used[q], cap, tol),) if f is not None]
         if not cand:
             return None
         return min(cand, key=lambda qf: (-qf[1], 0 if qf[0] == prefer else 1, qf[0]))[0]

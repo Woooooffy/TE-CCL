@@ -19,7 +19,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 from teccl.input_data import TopologyParams                                  # noqa: E402
 from teccl.ncclize.port_split import (Flow, FlowLoad, Piece, SubFlow,        # noqa: E402
                                       assign_ports, assert_port_capacity, flow_loads,
-                                      occupancy_grid, port_loads, unqualify_path_key)
+                                      occupancy_grid, port_loads, unqualify_path_key,
+                                      _NotWhole, _pack_link, _spread_link, _sweep)
 from teccl.topologies.dual_plane_hetero_cluster import (                    # noqa: E402
     DualPlaneHeteroCluster)
 from teccl.topologies.two_pod_rail import (TwoPodRail, TwoPodRailHostBound,  # noqa: E402
@@ -73,6 +74,24 @@ def ports_of(a, fl, link):
     return {a.subflow_of(fl.flow, *p.address).ports[i] for p in fl.pieces}
 
 
+def pack(flows, pc, cap):
+    """The packing rule alone. assign_ports reaches it only when spreading would split a flow."""
+    return _sweep(flows, pc, cap, 1e-6, _pack_link)
+
+
+def spread(flows, pc, cap):
+    """The spreading rule alone. Raises _NotWhole where assign_ports falls back to packing."""
+    return _sweep(flows, pc, cap, 1e-6, _spread_link)
+
+
+def spreads(flows, pc, cap):
+    try:
+        spread(flows, pc, cap)
+    except _NotWhole:
+        return False
+    return True
+
+
 # ----------------------------------------------------------------------------------------------
 def test_single_port_is_identity():
     """A topology declaring no ports must behave exactly as it does today."""
@@ -108,32 +127,36 @@ def test_heavy_first_is_load_bearing():
 
     Best-fit alone is not enough: arrival order 4,4,6,6 fills one port to 8 and then neither 6
     fits anywhere, forcing a split. Sorting heavy-first (6,6,4,4) packs both ports exactly.
-    Deleting the sort in _solve_link makes this test fail, which is its whole purpose.
+    Deleting the sort in _pack_link makes this test fail, which is its whole purpose; the second
+    half asks the same of whichever rule assign_ports settles on.
     """
     sizes = [4.0, 4.0, 6.0, 6.0]
     flows = [load(Flow(i, (10,), 11), e0=s) for i, s in enumerate(sizes)]
     pc, cap = fixed({(10, 11): 2}, {(10, 11): 20.0})
-    a = assign_ports(flows, pc, cap)
-    assert_port_capacity(flows, a, pc, cap)
-    pl = port_loads(flows, a, (10, 11))
-    assert sorted(v[0] for v in pl.values()) == [10.0, 10.0], pl
-    assert not a.split_flows, a.split_flows
+    for rule in (pack, assign_ports):
+        a = rule(flows, pc, cap)
+        assert_port_capacity(flows, a, pc, cap)
+        pl = port_loads(flows, a, (10, 11))
+        assert sorted(v[0] for v in pl.values()) == [10.0, 10.0], (rule, pl)
+        assert not a.split_flows, (rule, a.split_flows)
     ok("heavy-first packs {4,4,6,6} into 2x10 with no splits")
 
 
 def test_best_fit_compacts_across_hops():
-    """The fit rule, tested through the consequence it exists for.
+    """The packing rule and the fallback to it, through the consequence they exist for.
 
     Nine ports of 100. Seven are filled at hop 0, then two half-port buckets arrive, then a
     full-port flow arrives at hop 2 on the SAME link. Best-fit compacts the two halves onto one
-    port and leaves the last port whole, so the hop-2 flow fits intact. Emptiest-fit would
-    scatter them onto the two free ports and the hop-2 flow would have to be split.
+    port and leaves the last port whole, so the hop-2 flow fits intact. Spreading
+    scatters them onto the two free ports and the hop-2 flow would have to be split, so
+    assign_ports must notice and redo the hop-0 choice too, not just the hop that failed.
     """
     pc, cap = fixed({(10, 11): 9}, {(10, 11): 900.0})
     early = [at(Flow(100 + i, (10,), 11), {0: 100.0}) for i in range(7)]
     halves = [at(Flow(200 + i, (10,), 11), {0: 50.0}) for i in range(2)]
     late = [at(Flow(300, (301, 10), 11), {0: 100.0})]   # link (10,11) at hop index 2
     flows = early + halves + late
+    assert not spreads(flows, pc, cap), "spreading should have nowhere whole for the hop-2 flow"
     a = assign_ports(flows, pc, cap)
     assert_port_capacity(flows, a, pc, cap)
     assert not a.split_flows, f"best-fit should leave a whole port free; got {a.split_flows}"
@@ -145,16 +168,52 @@ def test_best_fit_compacts_across_hops():
     ok("best-fit compacts, leaving a whole port for a later hop")
 
 
+def test_spread_uses_every_port_of_a_lightly_loaded_link():
+    """The reason spreading is tried first. 32 small flows on 16 ports, all active at once.
+
+    They would fit on two ports, and packing puts them there: valid on the planned timing, but
+    every send that starts late then queues behind the others while 14 ports idle. Seen on
+    OptCCL's rail256 AllToAll (1 to 8 of 16 cables used) and our own on the tapered 4-pod fabric
+    (1 of 4).
+    """
+    pc, cap = fixed({(10, 11): 16}, {(10, 11): 800.0})      # 50 per port
+    flows = [at(Flow(100 + i, (10,), 11), {0: 3.0}) for i in range(32)]
+    packed = port_loads(flows, pack(flows, pc, cap), (10, 11))
+    assert sorted(v[0] for v in packed.values()) == [48.0, 48.0], packed
+    a = assign_ports(flows, pc, cap)
+    assert_port_capacity(flows, a, pc, cap)
+    pl = port_loads(flows, a, (10, 11))
+    assert [pl[q][0] for q in range(16)] == [6.0] * 16, pl
+    assert not a.split_flows
+    ok("a lightly loaded link is spread over all 16 ports, where packing used 2")
+
+
+def test_spread_separates_flows_never_active_together():
+    """Four flows in four different epochs, on four ports: on the planned timing any port is
+    equally free for each, so only the port's total tells them apart. They must still take a port
+    each, since a late send overlaps the next epoch's."""
+    pc, cap = fixed({(10, 11): 4}, {(10, 11): 200.0})
+    flows = [at(Flow(i, (10,), 11), {i: 30.0}) for i in range(4)]
+    a = assign_ports(flows, pc, cap)
+    assert {a.only(f.flow).ports[1] for f in flows} == {0, 1, 2, 3}, a.subflows
+    ok("flows active in different epochs are spread by the ports' totals")
+
+
 def test_vector_not_scalar():
     """Two flows with IDENTICAL totals pack differently depending on when they are active.
 
     Both halves use two flows of total 10 against ports of 10, so a scalar size model sees the
     same instance twice and must get one of them wrong. Disjoint in time -> they share a port.
-    Overlapping -> they cannot.
+    Overlapping -> they cannot. And spreading needs the vector too: four such flows, two per
+    epoch, fit two ports whole although each port then carries twice its scalar size.
     """
     pc, cap = fixed({(10, 11): 2}, {(10, 11): 20.0})
+    four = [at(Flow(i, (10,), 11), {i % 2: 10.0}) for i in range(4)]
+    a4 = spread(four, pc, cap)
+    assert_port_capacity(four, a4, pc, cap)
+    assert port_loads(four, a4, (10, 11)) == {q: {0: 10.0, 1: 10.0} for q in (0, 1)}
     disjoint = [at(Flow(1, (10,), 11), {0: 10.0}), at(Flow(2, (10,), 11), {1: 10.0})]
-    a = assign_ports(disjoint, pc, cap)
+    a = pack(disjoint, pc, cap)
     assert_port_capacity(disjoint, a, pc, cap)
     assert not a.split_flows
     assert len({a.only(f.flow).ports for f in disjoint}) == 1, \
@@ -436,22 +495,26 @@ def test_sub_flow_key_round_trip():
 
 def test_reference_schedule():
     topo, loads = _reference()
-    a = assign_ports(loads, topo.port_count, topo.port_capacity)
-    assert_port_capacity(loads, a, topo.port_count, topo.port_capacity)
-    assert not a.split_flows, f"expected every flow to keep one subflow, got {a.split_flows}"
     # The schedule's rate token is 6 significant digits (0.520833, not 0.5208333...), so a port
     # the solver saturated exactly reads 24.999984. Compare with tolerance, not equality.
     expect = {0: 25.0, 1: 25.0, 2: 25.0, 3: 25.0, 4: 0.0, 5: 25.0, 6: 12.5}
-    for leaf in range(24, 28):
-        for link in ((leaf, 28), (28, leaf)):
-            pl = port_loads(loads, a, link)
-            for q in (0, 1):
-                got = {e: pl.get(q, {}).get(e, 0.0) for e in expect}
-                assert all(abs(got[e] - v) < 1e-3 for e, v in expect.items()), \
-                    f"{link} port {q}: {got}"
-            hop = 1 if link[1] == 28 else 2
-            assert a.combos[(link, hop)] == 4, (link, a.combos[(link, hop)])
-    ok("reference schedule: exact 25/25 GB/s per port, 0 splits, 4 combos per link")
+    # Full links leave no slack, so both rules give every port the same load; packing also keeps
+    # each in-port's traffic together (the floor of 4 combos), which spreading does not aim for.
+    for rule in (assign_ports, pack):
+        a = rule(loads, topo.port_count, topo.port_capacity)
+        assert_port_capacity(loads, a, topo.port_count, topo.port_capacity)
+        assert not a.split_flows, f"expected every flow to keep one subflow, got {a.split_flows}"
+        for leaf in range(24, 28):
+            for link in ((leaf, 28), (28, leaf)):
+                pl = port_loads(loads, a, link)
+                for q in (0, 1):
+                    got = {e: pl.get(q, {}).get(e, 0.0) for e in expect}
+                    assert all(abs(got[e] - v) < 1e-3 for e, v in expect.items()), \
+                        f"{link} port {q}: {got}"
+                hop = 1 if link[1] == 28 else 2
+                assert rule is assign_ports or a.combos[(link, hop)] == 4, \
+                    (link, a.combos[(link, hop)])
+    ok("reference schedule: exact 25/25 GB/s per port, 0 splits, packing at 4 combos per link")
 
 
 def test_path_keys_unchanged():
@@ -481,7 +544,7 @@ def test_spine_bound_exercises_the_bucket_split():
     topo = TwoPodRailSplitPorts(TopologyParams())
     sched = json.load(open(SPINE_BOUND))
     loads = flow_loads(sched, occupancy_grid(sched))
-    a = assign_ports(loads, topo.port_count, topo.port_capacity)
+    a = pack(loads, topo.port_count, topo.port_capacity)
     assert_port_capacity(loads, a, topo.port_count, topo.port_capacity)
     assert not a.split_flows, a.split_flows
     for leaf in range(24, 28):
@@ -728,6 +791,8 @@ def main():
     test_single_port_is_identity()
     test_fan_in_hits_combo_floor()
     test_heavy_first_is_load_bearing()
+    test_spread_uses_every_port_of_a_lightly_loaded_link()
+    test_spread_separates_flows_never_active_together()
     test_best_fit_compacts_across_hops()
     test_vector_not_scalar()
     test_sub_flows_become_distinct_routes()

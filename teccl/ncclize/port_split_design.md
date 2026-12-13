@@ -134,11 +134,24 @@ nothing across them, so there is no coupling between a flow's choice at one hop 
 >
 > **minimizing** (1) flows split across ports, then (2) distinct `(rho(f), q(f))` combos.
 
-Load spread across ports is deliberately NOT an objective. It was in an earlier draft as a
-proxy for downstream feasibility, and that proxy is wrong: whether a downstream link can pack
-its flows depends only on its own flow set and capacities, both fixed by the solve. In-port
-labels enter only the bucket heuristic and the combo count. Optimizing for spread costs real
-splits (see section 4) and buys nothing.
+Load spread across ports is not part of this feasibility problem: whether a downstream link can
+pack its flows depends only on its own flow set and capacities, both fixed by the solve, and on
+nearly full links optimizing for spread costs real splits (see section 4). In-port labels enter
+only the bucket heuristic and the combo count.
+
+It does matter once the program runs, which an earlier version of this note missed. `C(e)` holds
+on the PLANNED timing, and sends drift off it. OptCCL's rail256 AllToAll (K = 32) loads its
+16-cable bundles lightly, and packing put them on 1 to 8 cables: valid per epoch, but with the
+net gates off the late sends queued there while the other cables idled, and the run took 17% longer
+(1582 us against 1356 us at 128 KB per pair, 2026-12-12). So `assign_ports` first tries to spread:
+
+> **Take flows heavy-first. Place each whole on the port it leaves least loaded: by worst epoch,
+> then by total over the schedule.** (`_spread_link`)
+
+No buckets: moving everything that arrived on one port as a unit keeps the load as lumpy as it
+came in. If any flow fits no port whole, the WHOLE schedule is redone with the packing of section
+4, because the port a later hop needed may have been broken up at an earlier one. Spreading
+therefore never costs a split.
 
 ### It is VECTOR bin packing
 
@@ -162,7 +175,9 @@ proportional, and two pairs are perfectly disjoint in time (`(0,0,0,6,0,3)` neve
   12145 fine epochs), then drop epochs where the link is not near capacity -- they constrain
   nothing. `L0->S0` has 5 binding epochs, not 8.
 
-## 4. The algorithm
+## 4. The packing algorithm
+
+Used when spreading would split a flow.
 
 > **Bucket flows by in-port. Process buckets heavy-first by peak relative load. Place into the
 > FULLEST port that still fits (best-fit).**
@@ -306,6 +321,8 @@ Two consumers need it, and both get it for free from the key:
   (at 100% utilization all fit rules and both orderings give identical output there):
   the fragmentation case (best-fit vs emptiest-fit across hops) and the {4,4,6,6} case
   (heavy-first vs arbitrary).
+* Unit tests for spreading: a lightly loaded link uses every port, flows active in different
+  epochs still separate, and a schedule spreading cannot keep whole falls back to packing.
 * Negative control: a random per-`(flow, link)` port hash is 0/20000 feasible, median max port
   load 72/48 = **1.50x** makespan inflation. The pass must produce <= 48.
 * Emission: channels per edge, route count and pacing-gate count all unchanged, and every
@@ -357,12 +374,13 @@ not compete. On an unsplit link that port is 0 for every send, so the grouping i
 
 ## 9. What is NOT covered
 
-The fit rule and the bucket ordering are still only discriminated by the synthetic tests. The
+Packing's fit rule and bucket ordering are still only discriminated by the synthetic tests. The
 spine-bound instance exercises the bucket-split path, but every spine0 link in every schedule
 here runs at exactly 100%, so per-port balance is forced by capacity and no fit rule can do
-worse. A topology with sustained partial utilisation on a multi-port link -- or a link used at
-several hop indices AND declaring more than one port, which none of these have -- is what would
-first distinguish them on real data.
+worse. Schedules with partly loaded multi-port links have since appeared (OptCCL's rail256 AllToAll, our
+own AllToAll on the tapered 4-pod fabric), and spreading keeps every flow of both whole, so they
+never reach the packing. A link used at several hop indices AND declaring more than one port is
+what would first distinguish the packing rules on real data.
 
 6. DONE -- real port NUMBERING (section 1's second layer). `Topology.port_map` plus
    `port_order` / `radix` / `physical_port`, built for every topology at construction and
