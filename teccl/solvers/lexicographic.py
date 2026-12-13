@@ -117,10 +117,14 @@ def solve_lexicographic(f) -> int:
     def remaining() -> float:
         return max(0.0, run_limit - (time.time() - start))
 
+    layered = getattr(f, "switch_level", None) is not None
+    if hasattr(f, "loop_rule"):
+        _log(model, f"switch loops: {f.loop_rule()}")
     name, expr, _ = tiers[0]
     model.update()                    # NumNZs and the bounds bound_floor reads
     earliest = getattr(f, "makespan_earliest", None)
     feasibility = feasibility_tier(f)
+    floor = bound_floor(model, expr)
     _log(model, f"lexicographic: tier 1 ({name})"
                 + (f", earliest finish epoch {earliest} by ingress count" if earliest else "")
                 + (" = the horizon's last, so a pure feasibility search" if feasibility else "")
@@ -129,8 +133,15 @@ def solve_lexicographic(f) -> int:
     model.optimize()
     status = model.Status
     if model.SolCount == 0:
+        if layered and status in (GRB.INFEASIBLE, GRB.INF_OR_UNBD):
+            _log(model, "lexicographic: no schedule in this horizon without a same-epoch path that "
+                        "goes down and then up or sideways again (switch_levels.py)")
         f.objective_tier_values = []
         return status
+    if layered and floor is not None and expr.getValue() > floor + 0.5:
+        _log(model, f"lexicographic: {name} {expr.getValue():g} is above its floor {floor:g}; a "
+                    f"same-epoch path that goes down and then up or sideways again, which the loop "
+                    f"rule leaves out (switch_levels.py), might do better")
 
     for index in range(1, len(tiers)):
         if not instance.reduce_traffic:

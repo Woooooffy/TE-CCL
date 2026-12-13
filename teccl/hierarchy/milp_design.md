@@ -63,6 +63,9 @@ alltoall) instead of the LP. Branch `hierarchical-milp`, cut from
 >   assignment, the forwarding ledger, `_assert_rate_within_capacity` and
 >   `flat_schedule.assert_link_capacity` (copy-aware levels only; the LP still counts per piece).
 >   `IdentityResolution.copy_aware` carries the semantics to the stitch.
+> * Since 2026-12-13 loops are ruled out by direction (a switch sends up only what came from
+>   below, teccl/solvers/switch_levels.py) wherever that costs the fabric no max-flow; the MTZ
+>   rows below remain on sideways links, and on every switch link in the fallback.
 > * The MTZ switch-acyclicity constraint (folded from `forbid-same-epoch-switch-cycles`) stops
 >   copy + cut-through from conjuring chunks out of same-epoch switch loops.
 > * Verified: hetero allgather with copy runs end to end through `check_implements`, with 3
