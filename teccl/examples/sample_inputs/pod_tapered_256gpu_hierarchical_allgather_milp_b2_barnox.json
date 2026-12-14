@@ -1,0 +1,47 @@
+{
+    "_comment": "Root-LP A/B variant of pod_tapered_256gpu_hierarchical_allgather_milp_b2.json (read its _comment for the fabric, chunking and SLOWEST_LINK epochs); only GurobiParams differ (2026-12-06). Why: the b2 run never left its root LP -- barrier took 452 s, then crossover ran 21,147 s to the 6 h cap. With the makespan ingress bound (MILPFormulation.ingress_earliest_epoch, earliest epoch 15 of 16) the makespan tier is the constant -1, so the first schedule found ends it; the pre-root NoRel search may find it without any root LP, and this variant decides what happens if it does not. method 2 + crossover 0 + node_method 2: barrier with NO crossover at the root, which Gurobi honours for a MIP only when every node relaxation is also solved by barrier (node_method 2). Each node is then a full barrier solve, so this only pays if the incumbent comes from heuristics at or near the root -- which a constant makespan tier ends on. Applies to the switch_chain tier too.",
+    "TopologyParams": {
+        "topo_file": "teccl/topologies/pod_tapered_256gpu.topo",
+        "name": "PodTapered256",
+        "chassis": 1,
+        "chunk_size": 1
+    },
+    "GurobiParams": {
+        "time_limit": 6,
+        "output_flag": 1,
+        "log_to_console": 0,
+        "log_file": "_pod_tapered_256gpu_hierarchical_allgather_milp_b2_barnox",
+        "mip_gap": 0.0001,
+        "mip_focus": 1,
+        "feasibility_tol": 0.0001,
+        "intfeas_tol": 0.0001,
+        "optimality_tol": 0.0001,
+        "method": 2,
+        "crossover": 0,
+        "node_method": 2
+    },
+    "InstanceParams": {
+        "collective": 1,
+        "formulation": 1,
+        "num_chunks": 1,
+        "epoch_type": 2,
+        "epoch_multiplier": 1,
+        "epoch_duration": -1,
+        "num_epochs": 16,
+        "alpha_threshold": 0.1,
+        "switch_copy": [
+            true,
+            false
+        ],
+        "switch_pipeline": true,
+        "symmetry": false,
+        "switch_no_drop": true,
+        "objective_type": 6,
+        "solution_method": 1,
+        "hierarchical": true,
+        "hierarchy_prefix": "pod_tapered_256gpu_hierarchical_allgather_milp_b2_barnox",
+        "hierarchy_side_outputs": true,
+        "schedule_output_file": "Schedules/pod_tapered_256gpu_hierarchical_allgather_milp_b2_barnox_flat.json",
+        "milp_chunking": 2
+    }
+}

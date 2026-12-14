@@ -1,0 +1,50 @@
+{
+    "_comment": "Hierarchical MILP AllGather on pod_tapered_256gpu, the b2 input's settings but the ROOT epoch pinned at 0.31 s (epoch_type [3, 2] / epoch_duration [0.31, -1]: USER_INPUT at the root, SLOWEST_LINK inside the hosts) and num_epochs 3. At 0.31 s a host's link to its rack switch carries 400 x 0.31 / 2 = 62 bundles per epoch, so a host's 124 incoming bundles take exactly 2 epochs = 0.62 s, the continuous bound; an aggregation cable carries 7 of its 7.75 bundles (the capacity row floors). The original (experiments repo, AllGather job 31137415 and its ReduceScatter dual 31137416, 2026-11-30) found NO makespan incumbent in 6 h: the root bound -2 (= the 2-epoch bound) held from the start, ~450K nodes, no heuristic before the root. Kept here to re-run with the tier-0 pre-root NoRel search and floor stop (teccl/solvers/lexicographic.py); the ingress bound fixes epoch 0 only (earliest 1, floor -2), which the root LP already reached.",
+    "TopologyParams": {
+        "topo_file": "teccl/topologies/pod_tapered_256gpu.topo",
+        "name": "PodTapered256",
+        "chassis": 1,
+        "chunk_size": 1
+    },
+    "GurobiParams": {
+        "time_limit": 6,
+        "output_flag": 1,
+        "log_to_console": 0,
+        "log_file": "_pod_tapered_256gpu_hierarchical_allgather_milp_b2_e031",
+        "mip_gap": 0.0001,
+        "mip_focus": 1,
+        "feasibility_tol": 0.0001,
+        "intfeas_tol": 0.0001,
+        "optimality_tol": 0.0001
+    },
+    "InstanceParams": {
+        "collective": 1,
+        "formulation": 1,
+        "num_chunks": 1,
+        "epoch_type": [
+            3,
+            2
+        ],
+        "epoch_multiplier": 1,
+        "epoch_duration": [
+            0.31,
+            -1
+        ],
+        "num_epochs": 3,
+        "alpha_threshold": 0.1,
+        "switch_copy": [
+            true,
+            false
+        ],
+        "switch_pipeline": true,
+        "symmetry": false,
+        "switch_no_drop": true,
+        "objective_type": 6,
+        "solution_method": 1,
+        "hierarchical": true,
+        "hierarchy_prefix": "pod_tapered_256gpu_hierarchical_allgather_milp_b2_e031",
+        "hierarchy_side_outputs": true,
+        "schedule_output_file": "Schedules/pod_tapered_256gpu_hierarchical_allgather_milp_b2_e031_flat.json",
+        "milp_chunking": 2
+    }
+}

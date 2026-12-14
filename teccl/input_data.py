@@ -49,6 +49,7 @@ class GurobiParams:
     mip_focus: int = 0              # https://www.gurobi.com/documentation/10.0/refman/mipfocus.html    
     crossover: int = -1             # https://www.gurobi.com/documentation/10.0/refman/crossover.html
     method: int = -1                # https://www.gurobi.com/documentation/10.0/refman/method.html
+    node_method: int = -1           # https://docs.gurobi.com/projects/optimizer/en/current/reference/parameters.html#nodemethod (with method 2 + crossover 0, the only way to skip crossover at a MIP root)
     heuristics: float = 0.05        # https://www.gurobi.com/documentation/9.5/refman/heuristics.html
     presolve: int = -1              # https://www.gurobi.com/documentation/9.5/refman/presolve.html
     solution_limit: int = 2000000 # https://www.gurobi.com/documentation/9.5/refman/solutionlimit.html
@@ -317,6 +318,10 @@ class InstanceParams:
     # where the incumbent is already provably optimal (e.g. at an ingress bound) -- this is what
     # lets the lower tiers get any time at all.
     objective_tier_time_limit: List[Optional[float]] = None
+    # MILP only, LEXICOGRAPHIC: after the makespan solve, reduce traffic -- the tiers below makespan
+    # (switch_chain) -- in a second solve with makespan pinned (teccl/solvers/lexicographic.py).
+    # False keeps the makespan solve's schedule as it is.
+    reduce_traffic: bool = True
     solution_method: SolutionMethod = SolutionMethod.ONE_SHOT
     schedule_output_file: str = "" # If not empty, the schedule is written to this file. Default is "Topology-Chunks-chunksize-timestamp.json"
     lower: bool = False # If true will use the lowering code from Meghan to lower the input.

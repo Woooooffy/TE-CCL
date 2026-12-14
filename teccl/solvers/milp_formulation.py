@@ -12,8 +12,10 @@ from gurobipy import GRB
 from teccl.gurobi_env import get_gurobi_env
 from teccl.input_data import *
 from teccl.sends import Branch, Send, delivery_index
+from teccl.solvers import lexicographic
 from teccl.solvers.base_formulation import BaseFormulation
 from teccl.solvers.demand import has_multicast
+from teccl.solvers.switch_levels import layered_levels
 from teccl.topologies.topology import Topology
 
 
@@ -33,6 +35,9 @@ def _segment(send: Send, branch: Branch) -> str:
 
 
 class MILPFormulation(BaseFormulation):
+    # LEXICOGRAPHIC is solved one tier at a time (teccl/solvers/lexicographic.py).
+    SEQUENTIAL_LEXICOGRAPHIC = True
+
     def __init__(self, user_input: UserInputParams, topology: Topology) -> None:
         super().__init__(user_input, topology)
         # The chunk-level integer program is demand-tensor driven and never branches on the
@@ -83,6 +88,7 @@ class MILPFormulation(BaseFormulation):
             lambda: defaultdict(dict))))
         self._flow_ub = {}
         self._init_pace_levels()
+        self.switch_level = self._switch_level()
 
     # ------------------------------------------------------------------------------------------
     # Pipelined (cut-through) switch timing: PACE CLASSES
@@ -185,6 +191,35 @@ class MILPFormulation(BaseFormulation):
         """Whether `switch` may replicate a chunk to several out-links: switch copy is on at this
         level AND the switch is programmable (see copy_switches in __init__)."""
         return switch in self.copy_switches
+
+    def _switch_links(self) -> List[Tuple[int, int]]:
+        switches = sorted(self.topology.switch_indices)
+        return [(a, b) for a in switches for b in switches
+                if a != b and self.topology.capacity[a][b] > 0]
+
+    def _switch_level(self) -> Optional[Dict[int, int]]:
+        """Node levels for the loop rule of teccl/solvers/switch_levels.py, or None where the
+        ordering rows on every switch link do that job (switch_acyclicity_constraints): when the
+        rule would cost the fabric some max-flow, and at reducing switches with a bounded budget,
+        whose two streams (_reducing_switch_constr) the rule is not written for. Also None where no
+        loop can form at all."""
+        if (not (self.user_input.instance.switch_pipeline and self.copy_switches)
+                or self.reducing_switches or not self._switch_links()):
+            return None
+        return layered_levels(self.topology.capacity, self.topology.switch_indices)
+
+    def loop_rule(self) -> str:
+        """How this model keeps same-epoch switch loops out, as a line for the log."""
+        if not (self.user_input.instance.switch_pipeline and self.copy_switches
+                and self._switch_links()):
+            return "no same-epoch switch loop can form"
+        if self.switch_level is None:
+            return "ordering rows on every switch link"
+        sideways = sum(self.switch_level[a] == self.switch_level[b]
+                       for a, b in self._switch_links())
+        return (f"a switch sends up only what came from below "
+                f"({max(self.switch_level.values())} switch levels, ordering rows on {sideways} "
+                f"sideways links)")
 
     def class_copies(self, s: int, c: int, j: int) -> int:
         """Copies of chunk (s, c) one paced send on a link INTO node `j` may carry in ONE pace
@@ -505,17 +540,28 @@ class MILPFormulation(BaseFormulation):
             if i in self.reducing_switches:
                 self._reducing_switch_constr(s, i, c, k)
                 return
+            # The loop rule (switch_level): an up out-link may draw only on what came from below, a
+            # sideways one on what came from below or sideways.
+            level = self.switch_level
             inflow = defaultdict(lambda: gp.LinExpr(0.0))
+            from_below = defaultdict(lambda: gp.LinExpr(0.0))
+            not_from_above = defaultdict(lambda: gp.LinExpr(0.0))
             for j in self.nodes:
                 if self.topology.capacity[j][i] > 0:
                     alpha_num_back = self.get_alpha_num_back(j, i)
                     for b, var in self._pace(s, j, i, c, k - alpha_num_back).items():
                         inflow[b].add(var)
+                        if level is not None and level[j] <= level[i]:
+                            not_from_above[b].add(var)
+                            if level[j] < level[i]:
+                                from_below[b].add(var)
             outflow = defaultdict(list)
+            rises = defaultdict(list)       # per class, aligned with outflow: up 1, sideways 0, down -1
             for v in self.nodes:
                 if self.topology.capacity[i][v] > 0:
                     for b, var in self._pace(s, i, v, c, k).items():
                         outflow[b].append(var)
+                        rises[b].append(-1 if level is None else int(np.sign(level[v] - level[i])))
             classes = sorted(outflow)
             out_bound = {}
             if self.user_input.instance.switch_no_drop:
@@ -530,7 +576,9 @@ class MILPFormulation(BaseFormulation):
             for b in classes:
                 self._switch_egress_constr(inflow[b], outflow.get(b, []),
                                            "s_%d_i_%d_c_%d_k_%d_b_%d" % (s, i, c, k, b),
-                                           switch=i, out_bound=out_bound.get(b, 1))
+                                           switch=i, out_bound=out_bound.get(b, 1),
+                                           rises=rises.get(b), from_below=from_below[b],
+                                           not_from_above=not_from_above[b])
         else:
             # Store-and-forward switch: it sends what fully arrived in earlier epochs and rounds.
             switch_node_constr = gp.LinExpr(0.0)
@@ -549,7 +597,9 @@ class MILPFormulation(BaseFormulation):
                 "s_%d_i_%d_c_%d_k_%d" % (s, i, c, k), switch=i)
 
     def _switch_egress_constr(self, inflow: gp.LinExpr, outs: List, tag: str, switch: int,
-                              out_bound: int = 1) -> None:
+                              out_bound: int = 1, rises: Optional[List[int]] = None,
+                              from_below: Optional[gp.LinExpr] = None,
+                              not_from_above: Optional[gp.LinExpr] = None) -> None:
         """What `switch` may send in one epoch given what reaches it (`inflow`): conservation, or
         a copy to every out-link when the switch may copy (copies_at).
 
@@ -569,9 +619,17 @@ class MILPFormulation(BaseFormulation):
                     An out-link into a switch that cannot copy may carry several copies
                     (`out_bound` > 1); then the max_ itself is used, as under `symmetry`.
 
+        Under the loop rule (switch_level) `rises` holds each out-link's direction: one that goes
+        up (1) may draw only on `from_below`, a sideways one (0) only on `not_from_above`.
+
         A reducing switch (the dual of a reduction) takes _reducing_switch_constr instead.
         """
         no_drop = self.user_input.instance.switch_no_drop
+        rises = rises or [-1] * len(outs)
+
+        def source(rise: int) -> gp.LinExpr:
+            return inflow if rise < 0 else from_below if rise > 0 else not_from_above
+
         if not self.copies_at(switch):
             '''
                 switch no-copy version. For every outgoing chunk there has to be a corresponding incoming chunk.
@@ -585,6 +643,13 @@ class MILPFormulation(BaseFormulation):
                 # We allow the switch to drop the chunks with ">=" as we found it to be faster.
                 # If we use "==" then in allgather case, it will result in no unnecessary flows.
                 self.model.addConstr(inflow >= switch_outgoing_links, name="switch_flow_" + tag)
+            # One copy out per copy in, so links share what they draw on. Up links are counted
+            # against the sideways links' source too: what came from below feeds either, once.
+            for name, rise in (("up", 1), ("sideways", 0)):
+                if any(r == rise for r in rises):
+                    self.model.addConstr(
+                        source(rise) >= gp.quicksum(o for o, r in zip(outs, rises) if r >= rise),
+                        name=f"switch_{name}_{tag}")
         else:
             '''
                 switch copy version. The switch can copy the incoming chunk to multiple outgoing links.
@@ -599,14 +664,18 @@ class MILPFormulation(BaseFormulation):
                                      name="node_switch_flow_" + tag)
                 self.model.addConstr(inflow == self.aux_var[len(self.aux_var) - 1],
                                      name="switch_flow_" + tag)
+                for n, (out, rise) in enumerate(zip(outs, rises)):
+                    if rise >= 0 and isinstance(out, gp.Var):
+                        self.model.addConstr(source(rise) >= out, name="switch_rise_%s_%d" % (tag, n))
             else:
                 # inflow >= max(outs), written out one row per out-link: the same feasible set
                 # without an aux var or a max_ for presolve to linearize. A skipped out-link is 0,
                 # and inflow (a sum of nonnegative vars) is >= 0 already.
                 sent = []
-                for n, out in enumerate(outs):
+                for n, (out, rise) in enumerate(zip(outs, rises)):
                     if isinstance(out, gp.Var):
-                        self.model.addConstr(inflow >= out, name="switch_flow_%s_%d" % (tag, n))
+                        self.model.addConstr(source(rise) >= out,
+                                             name="switch_flow_%s_%d" % (tag, n))
                         sent.append(out)
                 if no_drop and (inflow.size() or inflow.getConstant()):
                     self.model.addConstr(inflow <= gp.quicksum(sent), name="switch_nodrop_" + tag)
@@ -800,6 +869,16 @@ class MILPFormulation(BaseFormulation):
             sent one direction never needs to complete a same-epoch loop, so this removes no
             realizable optimum. Potentials are created lazily, only for (s, c, k) that carry
             a switch->switch flow, keeping the added model small.
+
+            The rows are big-M and weak: for a fractional flow they forbid next to nothing, and on
+            a fabric with many switch links there are many of them (31% of the rows of
+            pod_tapered_256gpu b4, 4% of rail_optimized_256gpu_dual_plane b4). So wherever it costs
+            the fabric no max-flow, direction rules the loops out instead (switch_level: the switch
+            rows let a chunk go up only if it came from below), and only the sideways links, where
+            it cannot, are ordered here. See teccl/solvers/switch_levels.py. Measured 2026-12-13 on
+            8 threads, makespan tier: pod_tapered_256gpu b4 from no schedule in 240 s (nor in 2.8 h
+            on the remote) to one in 645 s; pods of 24 hosts from none in 240 s to 49-154 s; rail
+            b4 unchanged (11 s).
         """
         # Needed only when switches BOTH cut through and copy:
         #  - without cut-through (switch_pipeline), a switch->switch hop advances the epoch,
@@ -815,12 +894,12 @@ class MILPFormulation(BaseFormulation):
         # whole switch fabric, which is conservative and cheap.
         if not (self.user_input.instance.switch_pipeline and self.copy_switches):
             return
-        switches = set(self.topology.switch_indices)
-        ss_links = [(a, b) for a in switches for b in switches
-                    if a != b and self.topology.capacity[a][b] > 0]
+        ss_links = self._switch_links()
+        if self.switch_level is not None:
+            ss_links = [(a, b) for a, b in ss_links if self.switch_level[a] == self.switch_level[b]]
         fabric = sorted({v for link in ss_links for v in link})
         if len(fabric) < 2:
-            # No switch<->switch pair -> no same-epoch switch cycle is possible.
+            # No switch<->switch pair left -> no same-epoch switch cycle is possible.
             return
         logging.debug('Adding switch acyclicity (MTZ) constraints')
         start = time.time()
@@ -1114,11 +1193,86 @@ class MILPFormulation(BaseFormulation):
         logging.debug(f'Finished adding objective in {time.time() - start}')
         return objective
 
+    def ingress_landing_bound(self, j: int, d: int, k: int) -> float:
+        """
+            At most how many chunks link (j, d) can land in non-switch d's buffer by the END of
+            epoch k (so that total_demand_sat[.][d][.][k] can read them), read off the model's own
+            capacity rows; math.inf when this method cannot bound it.
+
+            A send started in epoch t lands by the end of t + alpha + beta (the buffer recurrence
+            reads an unpaced send at t + alpha + 1 + beta; a paced one by _paced_landing), so the
+            sends that count started in [0, T], T = k - alpha - beta. The capacity row of epoch e
+            caps the sends started in [e - beta, e] at (beta + 1) * epoch_capacity, each with
+            coefficient 1, and the flows are integers, so at floor((beta + 1) * epoch_capacity)
+            (plus FeasibilityTol, which is what Gurobi accepts). Tiling [0, T] with windows ending
+            at T, T - (beta + 1), ... gives ceil((T + 1) / (beta + 1)) windows; a window reaching
+            below epoch 0 is inside the row of epoch beta (rows below beta are not written), which
+            covers [0, beta].
+
+            Only a link whose sends all have coefficient 1 is bounded this way: an unpaced link, or
+            a paced one whose only pace class is its own beta (every SLOWEST_LINK model, and any
+            fabric whose paced links share one class). A slower class charges a row less than 1
+            per send, so on a link with several classes this returns math.inf (no bound).
+        """
+        alpha = self.get_alpha_num_back(j, d)
+        beta = self.get_beta_num_back(j, d)
+        if self._paced(j, d) and self.pace_classes(j, d) != [beta]:
+            return math.inf
+        if beta > self.num_epochs - 1:
+            return math.inf                     # no capacity row at all on this link
+        last_start = k - alpha - beta
+        if last_start < 0:
+            return 0
+        epoch_capacity = self.topology.capacity[j][d] * self.epoch_duration
+        per_window = math.floor((beta + 1) * epoch_capacity +
+                                self.user_input.gurobi.feasibility_tol)
+        return math.ceil((last_start + 1) / (beta + 1)) * per_window
+
+    def ingress_earliest_epoch(self) -> int:
+        """
+            The first epoch k by the end of which every demand COULD be met, by counting each
+            destination's ingress: d needs every chunk it demands to land in its buffer, each
+            landing comes over one of d's in-links, and ingress_landing_bound caps what an in-link
+            can land by the end of k. If even all of d's in-links together land fewer chunks than
+            d demands, no schedule meets d's demand by k, so all_met[k] is 0 in every schedule.
+
+            Exact, not a heuristic: makespan_tier fixes all_met[k] = 0 only for k before this epoch,
+            which removes no schedule. What it removes is the LP relaxation's partial credit: with
+            continuous met indicators the relaxation lands a fraction of every chunk each epoch and
+            scores those epochs as partly done. On pod_tapered_256gpu b2 (SLOWEST_LINK, 16 epochs)
+            a host takes in 8 bundles per epoch against the 124 it needs, so this returns 15 and the
+            makespan tier is the constant -1 -- a pure feasibility problem, where the root LP gave
+            -8.742 (= 1 + 8 * 120 / 124) against that -1.
+
+            Duplicate deliveries only use more capacity, so they do not weaken the count. A
+            destination with an in-link that cannot be bounded is skipped, and the result is capped
+            at the last epoch: a demand that cannot be met even there is infeasible anyway
+            (dest_final), and the tier keeps its last indicator.
+        """
+        earliest = 0
+        for d in self.nodes:
+            if d in self.topology.switch_indices:
+                continue
+            need = sum(1 for s, c in product(self.sources, self.chunks)
+                       if s != d and self.demand[s][d][c])
+            if need == 0:
+                continue
+            in_nbrs = [j for j in self.nodes if self.topology.capacity[j][d] > 0]
+            k = 0
+            while k < self.num_epochs - 1:
+                landed = sum(self.ingress_landing_bound(j, d, k) for j in in_nbrs)
+                if landed >= need:
+                    break
+                k += 1
+            earliest = max(earliest, k)
+        return earliest
+
     def hierarchical_objective_tiers(self) -> List[Tuple[str, gp.LinExpr, float]]:
         """
         The tiers of ObjectiveType.LEXICOGRAPHIC (highest priority first):
 
-          tier 0, makespan:     the epoch by which every demand is met (makespan_tier).
+          tier 0, makespan:     the epoch by which every demand is met (makespan_tier), with the
+                                epochs before ingress_earliest_epoch fixed as not done.
           tier 1, switch_chain: flow on every link INTO a switch (switch_ingress_links), one unit
                                 per hop: 0 for a direct GPU link, 1 for gpu -> switch -> gpu, 3 for
                                 leaf -> spine -> leaf. The LP's switch_chain tier counts the same.
@@ -1138,10 +1292,12 @@ class MILPFormulation(BaseFormulation):
         tier was guarding -- a cell forwarding in its arrival epoch -- is a constraint,
         forward_dwell_constraints.
 
-        switch_chain has no negative coefficient, so it is a COST tier: it stops at its floor and
-        gets the pre-root NoRel search, and as the last tier it stops at
-        BaseFormulation.LAST_TIER_MIP_GAP or LAST_TIER_TIME_LIMIT, whichever comes first (see
-        _set_cost_tier_stops and _set_last_tier_gap).
+        The tiers are solved one at a time (SEQUENTIAL_LEXICOGRAPHIC,
+        teccl/solvers/lexicographic.py): makespan first, then -- unless
+        InstanceParams.reduce_traffic is off -- switch_chain with makespan pinned. switch_chain
+        has no negative coefficient, so it is a COST tier: it gets a pre-root NoRel search, stops
+        the moment it reaches its floor, and as the last tier stops at
+        lexicographic.LAST_TIER_MIP_GAP or LAST_TIER_TIME_LIMIT, whichever comes first.
 
         Only variables that were actually created are read; the sparse flow container returns
         0.0 for the (s, i, j, c, k) combinations initialize_variables skipped, which add into
@@ -1150,8 +1306,10 @@ class MILPFormulation(BaseFormulation):
         instance = self.user_input.instance
         demanded = [(s, d, c) for s, d, c in product(self.sources, self.nodes, self.chunks)
                     if self.demand[s][d][c]]
+        self.makespan_earliest = self.ingress_earliest_epoch()
         makespan = self.makespan_tier(
-            lambda k: (self.total_demand_sat[s][d][c][k] for s, d, c in demanded))
+            lambda k: (self.total_demand_sat[s][d][c][k] for s, d, c in demanded),
+            earliest=self.makespan_earliest)
 
         switch_chain = gp.LinExpr(0.0)
         for (i, j) in self.switch_ingress_links():
@@ -1207,7 +1365,11 @@ class MILPFormulation(BaseFormulation):
             self.model.read(self.user_input.instance.warmstart)
 
         solve_start = time.time()
-        self.model.optimize()
+        if (self.SEQUENTIAL_LEXICOGRAPHIC and
+                self.user_input.instance.objective_type == ObjectiveType.LEXICOGRAPHIC):
+            lexicographic.solve_lexicographic(self)
+        else:
+            self.model.optimize()
         solve_end = time.time()
         logging.debug(
             f'Finished model optimization {log_file} in {solve_end - solve_start} ')
