@@ -38,7 +38,9 @@ in a pass environment the log does not show, and its last pass hung in concurren
          first, and solves its root LP with barrier alone (LAST_TIER_METHOD). It pins nothing for
          a later tier, so closing it only buys a certificate on a secondary cost.
      objective_tier_time_limit (hours per tier) overrides a tier's limit, and the run's own time
-     limit covers all tiers together.
+     limit covers all tiers together. A tier the run has no time left for is skipped, and one that
+     ends before Gurobi has even read its start gives that start back: the schedule in hand is
+     never lost.
 
 Large-neighbourhood search was tried as the traffic tier's improvement step (commits 98f9a4f,
 8dd2f73) and dropped: on SyCCL 32-GPU it matched or nearly matched branch-and-bound (AllGather
@@ -157,6 +159,10 @@ def solve_lexicographic(f) -> int:
             _log(model, f"lexicographic: SolutionLimit {model.Params.SolutionLimit}, tiers after "
                         f"{tiers[0][0]} not optimized")
             break
+        if remaining() <= 0:
+            _log(model, f"lexicographic: time limit reached, tiers after {tiers[index - 1][0]} not "
+                        f"optimized")
+            break
         # Read everything off the solution first: any change to the model discards it.
         all_vars = model.getVars()
         x = model.getAttr("X", all_vars)
@@ -175,14 +181,30 @@ def solve_lexicographic(f) -> int:
                     + _tier_params(model, expr, limits[index], last, remaining()))
         model.optimize()
         status = model.Status
-        if model.SolCount == 0:      # cannot happen with a feasible start
-            raise RuntimeError(f"lexicographic tier {name} lost its start schedule "
-                               f"(status {status})")
+        if model.SolCount == 0:
+            _log(model, f"lexicographic: {name} ended before reading its start (status {status}); "
+                        f"keeping the schedule of the tier before")
+            _load_start(model, all_vars, x)
+            if model.SolCount == 0:      # cannot happen: x is feasible
+                raise RuntimeError(f"lexicographic tier {name} lost its start schedule "
+                                   f"(status {model.Status})")
+            break
 
     f.objective_tier_values = [(n, e.getValue()) for n, e, _ in tiers]
     _log(model, "lexicographic: " + ", ".join(f"{n} {v:g}" for n, v in f.objective_tier_values) +
                 f" after {time.time() - start:.0f} s")
     return status
+
+
+def _load_start(model: gp.Model, variables, values) -> None:
+    """Make the feasible point `values` the model's solution again: a solve that stops at it."""
+    limit = model.Params.SolutionLimit
+    model.setAttr("Start", variables, values)
+    model.Params.TimeLimit = GRB.INFINITY
+    model.Params.NoRelHeurTime = 0
+    model.Params.SolutionLimit = 1
+    model.optimize()
+    model.Params.SolutionLimit = limit
 
 
 def epoch_probe(model: gp.Model) -> bool:

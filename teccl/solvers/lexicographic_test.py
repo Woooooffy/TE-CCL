@@ -8,6 +8,8 @@ with switch copy and on a ReduceScatter's dual with bounded reducing switches:
       (the same tier solved with gap 0).
   [3] the schedule the model ends holding is a real one: every demand traced, every path and
       send valid under milp_trace_test's independent validator.
+  [4] a tier that runs out of time before it has its start, or that the run has no time for, leaves
+      the previous tier's schedule in place.
 
 Each model solves in seconds. Models over the size-limited Gurobi license are SKIPPED (run
 `source ~/gurobi.sh` first for all of them). Run from the repo root (in the teccl env):
@@ -18,6 +20,7 @@ import io
 import logging
 import os
 import tempfile
+from types import SimpleNamespace
 
 from teccl.input_data import (Collective, EpochType, Formulation, InstanceParams, ObjectiveType,
                               SolutionMethod, TopologyParams, UserInputParams)
@@ -76,9 +79,20 @@ def _tiers(f):
     return dict(f.objective_tier_values)
 
 
-def test_all():
+def _check_schedule(f, name):
     from teccl.solvers.milp_trace_test import validate_paths, validate_sends
 
+    f.get_schedule()
+    raw, met, _buf, _k = f.get_flows_buffer_demand()
+    demanded = {(s, d, c) for s in f.nodes for d in f.nodes for c in f.chunks
+                if f.demand[s][d][c]}
+    assert f.untraced_demands == [] and set(f.per_demand_paths) == demanded, \
+        f"{name}: traced {len(f.per_demand_paths)} of {len(demanded)} demands"
+    problems = validate_paths(f, raw, met) + validate_sends(f, met)
+    assert not problems, f"{name}: {problems[:5]}"
+
+
+def test_all():
     gap = lexicographic.LAST_TIER_MIP_GAP
     ran = 0
     for name, build, ui in _instances():
@@ -108,14 +122,7 @@ def test_all():
         assert best <= found <= best / (1 - gap) + 1e-6, \
             f"{name}: switch_chain {found} is not within {gap:.0%} of the optimum {best}"
 
-        solved.get_schedule()
-        raw, met, _buf, _k = solved.get_flows_buffer_demand()
-        demanded = {(s, d, c) for s in solved.nodes for d in solved.nodes for c in solved.chunks
-                    if solved.demand[s][d][c]}
-        assert solved.untraced_demands == [] and set(solved.per_demand_paths) == demanded, \
-            f"{name}: traced {len(solved.per_demand_paths)} of {len(demanded)} demands"
-        problems = validate_paths(solved, raw, met) + validate_sends(solved, met)
-        assert not problems, f"{name}: {problems[:5]}"
+        _check_schedule(solved, name)
         print(f"  {name}: makespan {_tiers(plain)['makespan']:g}; switch_chain {start:g} after the "
               f"makespan solve, {found:g} after the traffic tier (optimum {best:g}); schedule "
               f"traces")
@@ -123,7 +130,29 @@ def test_all():
     assert ran, "every model was skipped"
 
 
+def test_out_of_time():
+    build = lambda: _dsl("mini_1gpu_1nic")
+    plain = _solve(build, reduce_traffic=False)
+    limit, after = lexicographic.LAST_TIER_TIME_LIMIT, lexicographic.time
+    try:
+        # A tier too short for Gurobi to read its start.
+        lexicographic.LAST_TIER_TIME_LIMIT = 0.0
+        short = _solve(build)
+        # No time left at all after the makespan solve: a clock that jumps past the run's limit.
+        ticks = iter([0.0, 0.0])
+        lexicographic.time = SimpleNamespace(time=lambda: next(ticks, 1e9))
+        none = _solve(build, num_epochs=plain.num_epochs)
+    finally:
+        lexicographic.LAST_TIER_TIME_LIMIT, lexicographic.time = limit, after
+    for f, what in ((short, "a tier of 0 s"), (none, "no time left")):
+        assert f.find_demand_satisfied_k() == plain.find_demand_satisfied_k(), what
+        _check_schedule(f, what)
+    print("  mini_1gpu_1nic: the makespan solve's schedule survives a traffic tier of 0 s and a run "
+          "with no time left for it")
+
+
 if __name__ == "__main__":
     print("one-tier-at-a-time lexicographic MILP:")
     test_all()
+    test_out_of_time()
     print("lexicographic tests OK")
