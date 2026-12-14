@@ -86,6 +86,16 @@ def test_feasibility_tier():
     lexicographic._tier_params(model, f.objective_tiers[1][1], None, 100.0, after_makespan=True,
                                 last=True)
     assert model.Params.Cuts == -1, "a later tier must get cuts back"
+
+    # The same model as an epoch probe (the scheduler's horizon search): no NoRel search, which could
+    # only delay the proof that a horizon is too short, and default cuts.
+    ui = _ui(num_epochs=2)
+    ui.gurobi.solution_limit = 1
+    with contextlib.redirect_stdout(io.StringIO()):
+        probe = solve_on_topology(ui, _dsl("mini_1gpu_1nic")).best_solver
+    assert lexicographic.epoch_probe(probe.model) and not lexicographic.epoch_probe(model)
+    assert probe.model.Params.NoRelHeurTime == 0 and probe.model.Params.Cuts == -1, \
+        (probe.model.Params.NoRelHeurTime, probe.model.Params.Cuts)
     print(f"  mini_1gpu_1nic, 2 epochs: pure feasibility (earliest {f.makespan_earliest}), finishes "
           f"in epoch {f.find_demand_satisfied_k()}; tier-1 settings: {text}")
 
