@@ -38,7 +38,12 @@ in a pass environment the log does not show, and its last pass hung in concurren
        - every tier after makespan stops after LAST_TIER_TIME_LIMIT at the latest, with most of it
          for the pre-root search, and solves its root LP with barrier alone (LAST_TIER_METHOD):
          closing it only buys a certificate on a secondary cost. The LAST one, which pins nothing
-         for a later tier, also stops at LAST_TIER_MIP_GAP.
+         for a later tier, also stops within LAST_TIER_MIP_GAP of the optimum. Gurobi has no bound
+         to measure that gap by until its root LP, after the pre-root search, so the tier's LP
+         relaxation is solved first (relaxation_bound) and the search stops by itself at an
+         incumbent within the gap of it (BestObjStop). Without it the search ran its whole budget:
+         on the 256-GPU pod and rail b4 with host_relay, 810 s, against incumbents within 5% of the
+         optimum after 124 s and 669 s.
      objective_tier_time_limit (hours per tier) overrides a tier's limit, and the run's own time
      limit covers all tiers together. A tier the run has no time left for is skipped, and one that
      ends before Gurobi has even read its start gives that start back: the schedule in hand is
@@ -70,8 +75,11 @@ from teccl.input_data import GurobiParams
 #     reachable and the time limit decides; the NoRel search is at ~240 after 810 s (~150 at
 #     4000 s, 125 at 6430 s), and the flat finish moves by at most 2-3 fine epochs (~0.5%) across
 #     those incumbents.
-LAST_TIER_MIP_GAP = 0.10
+# Since 2026-12-15 the gap is 5%, not the 10% of those runs, and is measured from the tier's LP
+# relaxation, solved first with at most RELAXATION_SHARE_OF_LIMIT of the tier's limit on top of it.
+LAST_TIER_MIP_GAP = 0.05
 LAST_TIER_TIME_LIMIT = 900.0
+RELAXATION_SHARE_OF_LIMIT = 0.1
 # Root-LP algorithm of the tiers after makespan while GurobiParams.method is automatic (-1): barrier
 # alone. On rail_optimized_256gpu_dual_plane b4 concurrent LP (deterministic and not) proved the gap
 # at ~1040 s ("Objective cutoff exceeded") and then sat in "Waiting for other threads to finish"
@@ -178,12 +186,20 @@ def solve_lexicographic(f) -> int:
                         name=f"lex_pin_{prev_name}")
         model.setObjective(expr)
         model.update()
-        model.setAttr("Start", all_vars, x)
         last = index == len(tiers) - 1
+        bound = None
+        if last:
+            began = time.time()
+            bound = relaxation_bound(model, RELAXATION_SHARE_OF_LIMIT * min(
+                remaining(), _hours(limits[index], LAST_TIER_TIME_LIMIT)))
+            _log(model, f"lexicographic: {name} is at least "
+                        + ("unknown" if bound is None else f"{bound:g}")
+                        + f" (LP relaxation, {time.time() - began:.0f} s)")
+        model.setAttr("Start", all_vars, x)
         _log(model, f"lexicographic: tier {index + 1} ({name}), {prev_name} pinned at "
                     f"{prev_value:g}, start {start_value:g}, "
                     + _tier_params(model, expr, limits[index], remaining(),
-                                   after_makespan=True, last=last))
+                                   after_makespan=True, last=last, bound=bound))
         model.optimize()
         status = model.Status
         if model.SolCount == 0:
@@ -194,11 +210,30 @@ def solve_lexicographic(f) -> int:
                 raise RuntimeError(f"lexicographic tier {name} lost its start schedule "
                                    f"(status {model.Status})")
             break
+        if bound is not None and expr.getValue() > 0:
+            value = expr.getValue()
+            best = max(bound, model.ObjBound)
+            _log(model, f"lexicographic: {name} {value:g}, at least {best:g}: gap "
+                        f"{max(0.0, 1 - best / value):.1%}")
 
     f.objective_tier_values = [(n, e.getValue()) for n, e, _ in tiers]
     _log(model, "lexicographic: " + ", ".join(f"{n} {v:g}" for n, v in f.objective_tier_values) +
                 f" after {time.time() - start:.0f} s")
     return status
+
+
+def relaxation_bound(model: gp.Model, limit: float) -> Optional[float]:
+    """The value of the model's LP relaxation, a lower bound on its objective, or None if barrier
+    does not finish in `limit` seconds."""
+    relaxed = model.relax()
+    try:
+        relaxed.Params.Method = LAST_TIER_METHOD
+        relaxed.Params.Crossover = 0            # the value is enough, no basis
+        relaxed.Params.TimeLimit = limit
+        relaxed.optimize()
+        return relaxed.ObjVal if relaxed.Status == GRB.OPTIMAL else None
+    finally:
+        relaxed.dispose()
 
 
 def _load_start(model: gp.Model, variables, values) -> None:
@@ -228,8 +263,9 @@ def feasibility_tier(f) -> bool:
 
 def _tier_params(model: gp.Model, expr: gp.LinExpr, hours: Optional[float], remaining: float,
                  after_makespan: bool, last: bool, feasibility: bool = False,
-                 probe: bool = False) -> str:
-    """Set the parameters of one tier's solve (module docstring); returns them as text."""
+                 probe: bool = False, bound: Optional[float] = None) -> str:
+    """Set the parameters of one tier's solve (module docstring); returns them as text.
+    bound: a lower bound on the last tier's objective (relaxation_bound)."""
     size_budget = min(NOREL_MAX_SECONDS, NOREL_SECONDS_PER_NZ * model.NumNZs)
     limit = min(remaining, _hours(hours, LAST_TIER_TIME_LIMIT if after_makespan else remaining))
     if last:
@@ -260,6 +296,12 @@ def _tier_params(model: gp.Model, expr: gp.LinExpr, hours: Optional[float], rema
     if floor is not None:
         model.Params.BestObjStop = floor
         text += f", stop at the floor {floor:g}"
+    if bound is not None and bound > 0:
+        # Gurobi's gap is (incumbent - bound) / incumbent.
+        within = bound / (1 - model.Params.MIPGap)
+        if floor is None or within > floor:
+            model.Params.BestObjStop = within
+            text += f", or at {within:g}, within the gap of the LP relaxation"
     if last:
         text += f", MIPGap {model.Params.MIPGap:g}"
     if after_makespan:
