@@ -30,6 +30,10 @@ in a pass environment the log does not show, and its last pass hung in concurren
          15 of 16) the root cut loop took 5.6 h (barrier root) and 4.4 h (dual simplex root) of a
          6 h run with no incumbent, while the 600 s NoRel search was still cutting its phase-1
          infeasibility (781 -> 230) when its budget ran out;
+       - an EPOCH PROBE (epoch_probe: the scheduler's search for a horizon, which asks for any
+         schedule) gets neither: no NoRel search, default cuts. Many probes are of horizons too
+         short for any schedule, and only the root can prove that. NoRel cannot, so it would spend
+         its whole budget there: on dual_plane_spine_down the root proves them in 2-3 s;
        - the LAST tier stops at LAST_TIER_MIP_GAP or after LAST_TIER_TIME_LIMIT, whichever comes
          first, and solves its root LP with barrier alone (LAST_TIER_METHOD). It pins nothing for
          a later tier, so closing it only buys a certificate on a secondary cost.
@@ -123,13 +127,14 @@ def solve_lexicographic(f) -> int:
     name, expr, _ = tiers[0]
     model.update()                    # NumNZs and the bounds bound_floor reads
     earliest = getattr(f, "makespan_earliest", None)
-    feasibility = feasibility_tier(f)
+    probe = epoch_probe(model)
+    feasibility = feasibility_tier(f) and not probe
     floor = bound_floor(model, expr)
     _log(model, f"lexicographic: tier 1 ({name})"
                 + (f", earliest finish epoch {earliest} by ingress count" if earliest else "")
                 + (" = the horizon's last, so a pure feasibility search" if feasibility else "")
                 + ", " + _tier_params(model, expr, limits[0], len(tiers) == 1, remaining(),
-                                      feasibility=feasibility))
+                                      feasibility=feasibility, probe=probe))
     model.optimize()
     status = model.Status
     if model.SolCount == 0:
@@ -148,9 +153,7 @@ def solve_lexicographic(f) -> int:
             _log(model, f"lexicographic: reduce_traffic off, tiers after {tiers[0][0]} not "
                         f"optimized")
             break
-        if model.Params.SolutionLimit < GurobiParams.solution_limit:
-            # A feasibility search (the scheduler's epoch searches set SolutionLimit 1): any
-            # schedule will do.
+        if probe:                         # any schedule will do
             _log(model, f"lexicographic: SolutionLimit {model.Params.SolutionLimit}, tiers after "
                         f"{tiers[0][0]} not optimized")
             break
@@ -182,6 +185,12 @@ def solve_lexicographic(f) -> int:
     return status
 
 
+def epoch_probe(model: gp.Model) -> bool:
+    """Whether this solve only asks if the horizon holds a schedule at all: the scheduler's epoch
+    searches (feasible_solution_search, the ITERATIVE method) set SolutionLimit 1."""
+    return model.Params.SolutionLimit < GurobiParams.solution_limit
+
+
 def feasibility_tier(f) -> bool:
     """Whether f's makespan tier is pure feasibility: the ingress count puts the earliest finish at
     the horizon's last epoch, so the tier's only indicator left is the last one, which dest_final
@@ -191,7 +200,7 @@ def feasibility_tier(f) -> bool:
 
 
 def _tier_params(model: gp.Model, expr: gp.LinExpr, hours: Optional[float], last: bool,
-                 remaining: float, feasibility: bool = False) -> str:
+                 remaining: float, feasibility: bool = False, probe: bool = False) -> str:
     """Set the parameters of one tier's solve (module docstring); returns them as text."""
     size_budget = min(NOREL_MAX_SECONDS, NOREL_SECONDS_PER_NZ * model.NumNZs)
     if last:
@@ -201,7 +210,9 @@ def _tier_params(model: gp.Model, expr: gp.LinExpr, hours: Optional[float], last
             model.Params.Method = LAST_TIER_METHOD
     else:
         limit = min(remaining, _hours(hours, remaining))
-    if hours is not None or feasibility:
+    if probe:
+        norel = 0.0
+    elif hours is not None or feasibility:
         norel = NOREL_SHARE_OF_LIMIT * limit
     elif last:
         norel = max(min(LAST_TIER_NOREL_SECONDS_PER_NZ * model.NumNZs,
