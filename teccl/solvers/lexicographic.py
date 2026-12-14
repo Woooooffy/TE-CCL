@@ -1,7 +1,8 @@
 """
 ObjectiveType.LEXICOGRAPHIC for the MILP, solved one tier at a time.
 
-The MILP's tiers are makespan > switch_chain (MILPFormulation.hierarchical_objective_tiers).
+The MILP's tiers are makespan > switch_chain, or with InstanceParams.reduce_relay makespan >
+host_relay > switch_chain (MILPFormulation.hierarchical_objective_tiers).
 Gurobi's multi-objective optimize() would run both inside one call, with every per-tier setting
 in a pass environment the log does not show, and its last pass hung in concurrent LP on the
 256-GPU model. So the MILP solves its tiers itself (solve_lexicographic):
@@ -30,9 +31,10 @@ in a pass environment the log does not show, and its last pass hung in concurren
          15 of 16) the root cut loop took 5.6 h (barrier root) and 4.4 h (dual simplex root) of a
          6 h run with no incumbent, while the 600 s NoRel search was still cutting its phase-1
          infeasibility (781 -> 230) when its budget ran out;
-       - the LAST tier stops at LAST_TIER_MIP_GAP or after LAST_TIER_TIME_LIMIT, whichever comes
-         first, and solves its root LP with barrier alone (LAST_TIER_METHOD). It pins nothing for
-         a later tier, so closing it only buys a certificate on a secondary cost.
+       - every tier after makespan stops after LAST_TIER_TIME_LIMIT at the latest, with most of it
+         for the pre-root search, and solves its root LP with barrier alone (LAST_TIER_METHOD):
+         closing it only buys a certificate on a secondary cost. The LAST one, which pins nothing
+         for a later tier, also stops at LAST_TIER_MIP_GAP.
      objective_tier_time_limit (hours per tier) overrides a tier's limit, and the run's own time
      limit covers all tiers together.
 
@@ -52,7 +54,8 @@ import numpy as np
 from gurobipy import GRB
 from teccl.input_data import GurobiParams
 
-# The last tier stops at this relative gap or after this many seconds, whichever comes first.
+# The last tier stops at this relative gap or after this many seconds, whichever comes first; a
+# tier between makespan and it (host_relay) after as many seconds.
 # Measured on the makespan > switch_chain tiers, 2026-11-28/29:
 #   SyCCL 32-GPU AllGather / ReduceScatter: the gap fell below 10% about 170 s / 430 s into the
 #     tier (AllGather at 238 against its final 232; ReduceScatter at its final 352), and the last
@@ -63,14 +66,14 @@ from teccl.input_data import GurobiParams
 #     those incumbents.
 LAST_TIER_MIP_GAP = 0.10
 LAST_TIER_TIME_LIMIT = 900.0
-# Root-LP algorithm of the last tier while GurobiParams.method is automatic (-1): barrier alone. On
-# rail_optimized_256gpu_dual_plane b4 concurrent LP (deterministic and not) proved the gap at ~1040 s
-# ("Objective cutoff exceeded") and then sat in "Waiting for other threads to finish" until the 2 h
-# cap, its threads blocked, not computing; barrier alone finished.
+# Root-LP algorithm of the tiers after makespan while GurobiParams.method is automatic (-1): barrier
+# alone. On rail_optimized_256gpu_dual_plane b4 concurrent LP (deterministic and not) proved the gap
+# at ~1040 s ("Objective cutoff exceeded") and then sat in "Waiting for other threads to finish"
+# until the 2 h cap, its threads blocked, not computing; barrier alone finished.
 LAST_TIER_METHOD = 2
-# Pre-root NoRel search: seconds per model nonzero. A tier with tiers after it gets
+# Pre-root NoRel search: seconds per model nonzero. The makespan tier gets
 # NOREL_SECONDS_PER_NZ per nonzero, at most NOREL_MAX_SECONDS, so the loss stays small next to the
-# root LP it is racing when the search misses the floor. The last tier gets LAST_TIER_NOREL_
+# root LP it is racing when the search misses the floor. A later tier gets LAST_TIER_NOREL_
 # SECONDS_PER_NZ per nonzero, at most NOREL_SHARE_OF_LIMIT of its own limit, and never less than
 # the first rule: on rail 256-GPU b4 (6.5M nonzeros) that is 810 s of 900, where the search took
 # 1317 -> 267 in its first 600 s and was still falling while the root LP never helped; on the
@@ -128,7 +131,8 @@ def solve_lexicographic(f) -> int:
     _log(model, f"lexicographic: tier 1 ({name})"
                 + (f", earliest finish epoch {earliest} by ingress count" if earliest else "")
                 + (" = the horizon's last, so a pure feasibility search" if feasibility else "")
-                + ", " + _tier_params(model, expr, limits[0], len(tiers) == 1, remaining(),
+                + ", " + _tier_params(model, expr, limits[0], remaining(),
+                                      after_makespan=False, last=False,
                                       feasibility=feasibility))
     model.optimize()
     status = model.Status
@@ -169,7 +173,8 @@ def solve_lexicographic(f) -> int:
         last = index == len(tiers) - 1
         _log(model, f"lexicographic: tier {index + 1} ({name}), {prev_name} pinned at "
                     f"{prev_value:g}, start {start_value:g}, "
-                    + _tier_params(model, expr, limits[index], last, remaining()))
+                    + _tier_params(model, expr, limits[index], remaining(),
+                                   after_makespan=True, last=last))
         model.optimize()
         status = model.Status
         if model.SolCount == 0:      # cannot happen with a feasible start
@@ -190,20 +195,18 @@ def feasibility_tier(f) -> bool:
     return earliest is not None and earliest == f.num_epochs - 1
 
 
-def _tier_params(model: gp.Model, expr: gp.LinExpr, hours: Optional[float], last: bool,
-                 remaining: float, feasibility: bool = False) -> str:
+def _tier_params(model: gp.Model, expr: gp.LinExpr, hours: Optional[float], remaining: float,
+                 after_makespan: bool, last: bool, feasibility: bool = False) -> str:
     """Set the parameters of one tier's solve (module docstring); returns them as text."""
     size_budget = min(NOREL_MAX_SECONDS, NOREL_SECONDS_PER_NZ * model.NumNZs)
+    limit = min(remaining, _hours(hours, LAST_TIER_TIME_LIMIT if after_makespan else remaining))
     if last:
-        limit = min(remaining, _hours(hours, LAST_TIER_TIME_LIMIT))
         model.Params.MIPGap = max(LAST_TIER_MIP_GAP, model.Params.MIPGap)
-        if model.Params.Method == -1:
-            model.Params.Method = LAST_TIER_METHOD
-    else:
-        limit = min(remaining, _hours(hours, remaining))
+    if after_makespan and model.Params.Method == -1:
+        model.Params.Method = LAST_TIER_METHOD
     if hours is not None or feasibility:
         norel = NOREL_SHARE_OF_LIMIT * limit
-    elif last:
+    elif after_makespan:
         norel = max(min(LAST_TIER_NOREL_SECONDS_PER_NZ * model.NumNZs,
                         NOREL_SHARE_OF_LIMIT * limit), size_budget)
     else:
@@ -224,7 +227,9 @@ def _tier_params(model: gp.Model, expr: gp.LinExpr, hours: Optional[float], last
         model.Params.BestObjStop = floor
         text += f", stop at the floor {floor:g}"
     if last:
-        text += f", MIPGap {model.Params.MIPGap:g}, root LP Method {model.Params.Method}"
+        text += f", MIPGap {model.Params.MIPGap:g}"
+    if after_makespan:
+        text += f", root LP Method {model.Params.Method}"
     return text
 
 

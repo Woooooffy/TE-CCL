@@ -1,0 +1,46 @@
+{
+    "_comment": "rail_optimized_256gpu_dual_plane_hierarchical_allgather_milp_b4_twostep.json with reduce_relay: after the makespan solve, host_relay (the sends hosts forward for others, at most 900 s, stops at 0) runs before switch_chain, for shorter dependency chains -- what sets the finish at small sizes. Everything else as there; see its _comment.",
+    "_expected": "No run yet. Without the tier: 53 relays among 168 coarse sends, longest chain 3 host sends (9 GPU sends after lowering), switch_chain 168, flat 0.3417 s. 0 relays means every host receives straight from the source.",
+    "TopologyParams": {
+        "topo_file": "teccl/topologies/topology-dsl-frontend/examples/rail_optimized_256gpu_dual_plane.topo",
+        "name": "RailOptimizedDualPlane",
+        "chassis": 1,
+        "chunk_size": 1
+    },
+    "GurobiParams": {
+        "time_limit": 2,
+        "output_flag": 1,
+        "log_to_console": 0,
+        "log_file": "_rail_optimized_256gpu_dual_plane_hierarchical_allgather_milp_b4_relay",
+        "mip_gap": 0.0001,
+        "mip_focus": 1,
+        "feasibility_tol": 0.0001,
+        "intfeas_tol": 0.0001,
+        "optimality_tol": 0.0001
+    },
+    "InstanceParams": {
+        "collective": 1,
+        "formulation": 1,
+        "num_chunks": 1,
+        "epoch_type": 2,
+        "epoch_multiplier": 1,
+        "epoch_duration": -1,
+        "num_epochs": 8,
+        "alpha_threshold": 0.1,
+        "switch_copy": [
+            true,
+            false
+        ],
+        "switch_pipeline": true,
+        "symmetry": false,
+        "switch_no_drop": true,
+        "objective_type": 6,
+        "solution_method": 1,
+        "hierarchical": true,
+        "hierarchy_prefix": "rail_optimized_256gpu_dual_plane_hierarchical_allgather_milp_b4_relay",
+        "hierarchy_side_outputs": true,
+        "schedule_output_file": "Schedules/rail_optimized_256gpu_dual_plane_hierarchical_allgather_milp_b4_relay_flat.json",
+        "milp_chunking": 4,
+        "reduce_relay": true
+    }
+}

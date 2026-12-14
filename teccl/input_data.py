@@ -70,21 +70,19 @@ class ObjectiveType(Enum):
             multi-objective support, in strictly decreasing priority. The tiers differ by
             formulation (LPFormulation / MILPFormulation.hierarchical_objective_tiers):
               LP    latency > host relay > switch chain
-              MILP  makespan > latency + switch chain (weight 1)
+              MILP  makespan > host relay (only with InstanceParams.reduce_relay) > switch chain
             where
               makespan       MILP only: the epoch by which EVERY demand is met (the collective's
                              finish time), so the tiers below only choose among the fastest
                              schedules,
-              latency        the demand-weighted completion time,
-              host relay     LP only: the volume a GPU forwards on behalf of another GPU (relay
-                             through a host burns that host's link bandwidth and its copy
-                             engines); the MILP has no such tier, see
+              latency        LP only: the demand-weighted completion time,
+              host relay     the volume a GPU forwards on behalf of another GPU. On the LP it
+                             burns that host's link bandwidth and its copy engines; on the MILP it
+                             is what makes dependency chains long, see
                              MILPFormulation.hierarchical_objective_tiers,
               switch chain   the number of switch hops the volume takes (flow entering a switch):
                              a direct link over a one-switch path, and a one-switch path over a
                              leaf->spine->leaf detour.
-            On the MILP, latency and switch hops share the last tier so a hop can be traded
-            against landing time; see MILPFormulation.hierarchical_objective_tiers.
             Unlike option 5 -- which folds the switch-hop term into ONE objective with a hand
             tuned GAMMA and so depends on that constant being small enough -- the tiers here
             are enforced by the solver: a lower tier can never degrade a higher one by more
@@ -319,9 +317,12 @@ class InstanceParams:
     # lets the lower tiers get any time at all.
     objective_tier_time_limit: List[Optional[float]] = None
     # MILP only, LEXICOGRAPHIC: after the makespan solve, reduce traffic -- the tiers below makespan
-    # (switch_chain) -- in a second solve with makespan pinned (teccl/solvers/lexicographic.py).
-    # False keeps the makespan solve's schedule as it is.
+    # (host_relay if reduce_relay, switch_chain) -- in a second step with makespan pinned
+    # (teccl/solvers/lexicographic.py). False keeps the makespan solve's schedule as it is.
     reduce_traffic: bool = True
+    # MILP only, LEXICOGRAPHIC: start that second step by minimizing the sends GPUs forward for
+    # others, before switch_chain, for shorter dependency chains. Nothing with reduce_traffic off.
+    reduce_relay: bool = False
     solution_method: SolutionMethod = SolutionMethod.ONE_SHOT
     schedule_output_file: str = "" # If not empty, the schedule is written to this file. Default is "Topology-Chunks-chunksize-timestamp.json"
     lower: bool = False # If true will use the lowering code from Meghan to lower the input.
