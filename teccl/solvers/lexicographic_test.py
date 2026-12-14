@@ -11,6 +11,8 @@ with switch copy and on a ReduceScatter's dual with bounded reducing switches:
   [4] reduce_relay puts host_relay between the two: the finish epoch is the same, the tier's value
       is the number of sends GPUs forward for others, it is no larger than without the tier, the
       traffic tier after it does not raise it, and [3] holds. With reduce_traffic off neither runs.
+  [5] a tier that runs out of time before it has its start, or that the run has no time for, leaves
+      the previous tier's schedule in place.
 
 Each model solves in seconds. Models over the size-limited Gurobi license are SKIPPED (run
 `source ~/gurobi.sh` first for all of them). Run from the repo root (in the teccl env):
@@ -21,6 +23,7 @@ import io
 import logging
 import os
 import tempfile
+from types import SimpleNamespace
 
 from teccl.input_data import (Collective, EpochType, Formulation, InstanceParams, ObjectiveType,
                               SolutionMethod, TopologyParams, UserInputParams)
@@ -161,7 +164,29 @@ def test_all():
     assert ran, "every model was skipped"
 
 
+def test_out_of_time():
+    build = lambda: _dsl("mini_1gpu_1nic")
+    plain = _solve(build, reduce_traffic=False)
+    limit, after = lexicographic.LAST_TIER_TIME_LIMIT, lexicographic.time
+    try:
+        # A tier too short for Gurobi to read its start.
+        lexicographic.LAST_TIER_TIME_LIMIT = 0.0
+        short = _solve(build)
+        # No time left at all after the makespan solve: a clock that jumps past the run's limit.
+        ticks = iter([0.0, 0.0])
+        lexicographic.time = SimpleNamespace(time=lambda: next(ticks, 1e9))
+        none = _solve(build, num_epochs=plain.num_epochs)
+    finally:
+        lexicographic.LAST_TIER_TIME_LIMIT, lexicographic.time = limit, after
+    for f, what in ((short, "a tier of 0 s"), (none, "no time left")):
+        assert f.find_demand_satisfied_k() == plain.find_demand_satisfied_k(), what
+        _check_schedule(f, what)
+    print("  mini_1gpu_1nic: the makespan solve's schedule survives a traffic tier of 0 s and a run "
+          "with no time left for it")
+
+
 if __name__ == "__main__":
     print("one-tier-at-a-time lexicographic MILP:")
     test_all()
+    test_out_of_time()
     print("lexicographic tests OK")

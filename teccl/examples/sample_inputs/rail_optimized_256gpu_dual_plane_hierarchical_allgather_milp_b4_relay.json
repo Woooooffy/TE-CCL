@@ -1,6 +1,6 @@
 {
     "_comment": "rail_optimized_256gpu_dual_plane_hierarchical_allgather_milp_b4_twostep.json with reduce_relay: after the makespan solve, host_relay (the sends hosts forward for others, at most 900 s, stops at 0) runs before switch_chain, for shorter dependency chains -- what sets the finish at small sizes. Everything else as there; see its _comment.",
-    "_expected": "No run yet. Without the tier: 53 relays among 168 coarse sends, longest chain 3 host sends (9 GPU sends after lowering), switch_chain 168, flat 0.3417 s. 0 relays means every host receives straight from the source.",
+    "_expected": "Measured 2026-12-15 (remote, 32 threads): makespan 8 of 8 epochs in 21 s; host_relay 265 -> 0 in 34 s; switch_chain 1280 -> 66 (optimum 64), stopped by the 10% gap at 849 s; total 907 s; flat 612 fine epochs, 0.3400 s; longest chain 1 host send, 5 GPU sends after lowering. Without the tier: 53 relays, switch_chain 168, longest chain 3 host sends (9 GPU sends), flat 0.3417 s.",
     "TopologyParams": {
         "topo_file": "teccl/topologies/topology-dsl-frontend/examples/rail_optimized_256gpu_dual_plane.topo",
         "name": "RailOptimizedDualPlane",
