@@ -30,6 +30,18 @@ in a pass environment the log does not show, and its last pass hung in concurren
          15 of 16) the root cut loop took 5.6 h (barrier root) and 4.4 h (dual simplex root) of a
          6 h run with no incumbent, while the 600 s NoRel search was still cutting its phase-1
          infeasibility (781 -> 230) when its budget ran out;
+       - a makespan solve with ROOM ABOVE ITS FLOOR (the horizon runs past the ingress count's
+         earliest finish, so schedules of several lengths exist) searches in two steps
+         (_first_schedule_then_branch): first the NoRel search, with NOREL_SHARE_OF_LIMIT of the
+         limit, until its first schedule; then, from that schedule, the root LP, cuts and
+         branch-and-bound for the rest of the limit, with no NoRel search. The first tier has no
+         schedule to start from, and only NoRel finds one on the large coarse levels: on
+         pod_tapered_256gpu b4 without switch copies (num_epochs 10, earliest finish 7) a 64 s
+         search left phase-1 infeasibility at 51, and the root and 1,873 nodes after it found no
+         schedule in 9,147 s, the bound at the floor throughout. Once a schedule is in hand, the
+         root is what can prove the shorter horizons empty: on 4 pods x 2 racks x 2 hosts without
+         copies (num_epochs 5, earliest 3) it proved 4 epochs impossible 13 s in, which a NoRel
+         search left running to its budget cannot do;
        - an EPOCH PROBE (epoch_probe: the scheduler's search for a horizon, which asks for any
          schedule) gets neither: no NoRel search, default cuts. Many probes are of horizons too
          short for any schedule, and only the root can prove that. NoRel cannot, so it would spend
@@ -132,12 +144,16 @@ def solve_lexicographic(f) -> int:
     probe = epoch_probe(model)
     feasibility = feasibility_tier(f) and not probe
     floor = bound_floor(model, expr)
+    two_step = earliest is not None and not feasibility and not probe
     _log(model, f"lexicographic: tier 1 ({name})"
                 + (f", earliest finish epoch {earliest} by ingress count" if earliest else "")
                 + (" = the horizon's last, so a pure feasibility search" if feasibility else "")
                 + ", " + _tier_params(model, expr, limits[0], len(tiers) == 1, remaining(),
-                                      feasibility=feasibility, probe=probe))
-    model.optimize()
+                                      feasibility=feasibility, probe=probe, two_step=two_step))
+    if two_step:
+        _first_schedule_then_branch(model, expr)
+    else:
+        model.optimize()
     status = model.Status
     if model.SolCount == 0:
         if layered and status in (GRB.INFEASIBLE, GRB.INF_OR_UNBD):
@@ -196,6 +212,35 @@ def solve_lexicographic(f) -> int:
     return status
 
 
+def _stop_at_first_schedule(model: gp.Model, where: int) -> None:
+    """Gurobi callback: end the solve at its first schedule (NoRel's included)."""
+    if where == GRB.Callback.MIPSOL:
+        model.terminate()
+
+
+def _first_schedule_then_branch(model: gp.Model, expr: gp.LinExpr) -> None:
+    """The makespan solve with room above its floor (module docstring): the NoRel search _tier_
+    params set up, ended at its first schedule, then the root and branch-and-bound from that
+    schedule with what is left of the limit and no NoRel search."""
+    limit = model.Params.TimeLimit
+    began = time.time()
+    model.optimize(_stop_at_first_schedule)
+    left = limit - (time.time() - began)
+    if model.Status != GRB.INTERRUPTED or model.SolCount == 0 or left <= 0:
+        return                      # at the floor (BestObjStop), out of time, or no schedule
+    all_vars = model.getVars()
+    x = model.getAttr("X", all_vars)
+    _log(model, f"lexicographic: first schedule {expr.getValue():g} after "
+                f"{time.time() - began:.0f} s; root and branch-and-bound from it, {left:.0f} s, "
+                f"no NoRel search")
+    model.Params.TimeLimit = left
+    model.Params.NoRelHeurTime = 0
+    model.setAttr("Start", all_vars, x)
+    model.optimize()
+    if model.SolCount == 0:         # ended before reading the start: keep the schedule in hand
+        _load_start(model, all_vars, x)
+
+
 def _load_start(model: gp.Model, variables, values) -> None:
     """Make the feasible point `values` the model's solution again: a solve that stops at it."""
     limit = model.Params.SolutionLimit
@@ -222,7 +267,8 @@ def feasibility_tier(f) -> bool:
 
 
 def _tier_params(model: gp.Model, expr: gp.LinExpr, hours: Optional[float], last: bool,
-                 remaining: float, feasibility: bool = False, probe: bool = False) -> str:
+                 remaining: float, feasibility: bool = False, probe: bool = False,
+                 two_step: bool = False) -> str:
     """Set the parameters of one tier's solve (module docstring); returns them as text."""
     size_budget = min(NOREL_MAX_SECONDS, NOREL_SECONDS_PER_NZ * model.NumNZs)
     if last:
@@ -234,7 +280,7 @@ def _tier_params(model: gp.Model, expr: gp.LinExpr, hours: Optional[float], last
         limit = min(remaining, _hours(hours, remaining))
     if probe:
         norel = 0.0
-    elif hours is not None or feasibility:
+    elif hours is not None or feasibility or two_step:
         norel = NOREL_SHARE_OF_LIMIT * limit
     elif last:
         norel = max(min(LAST_TIER_NOREL_SECONDS_PER_NZ * model.NumNZs,
@@ -249,6 +295,8 @@ def _tier_params(model: gp.Model, expr: gp.LinExpr, hours: Optional[float], last
     text = f"time limit {limit:.0f} s, {norel:.0f} s of pre-root NoRel search"
     if feasibility:
         text += f", Cuts {FEASIBILITY_CUTS}"
+    if two_step:
+        text += " (until the first schedule; then the root and branch-and-bound)"
     floor = bound_floor(model, expr)
     # Reset first: a parameter keeps its value across solves, and the previous tier's floor
     # (makespan's -(num_epochs - earliest)) is meaningless for this one.
