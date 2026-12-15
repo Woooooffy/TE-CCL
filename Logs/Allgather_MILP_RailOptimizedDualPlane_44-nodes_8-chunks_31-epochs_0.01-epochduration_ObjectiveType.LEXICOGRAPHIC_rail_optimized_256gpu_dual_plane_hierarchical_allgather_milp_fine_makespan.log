@@ -1,0 +1,711 @@
+
+Gurobi 13.0.2 (linux64) logging started Tue Dec 15 09:19:17 2026
+
+Set parameter LogFile to value "Logs/Allgather_MILP_RailOptimizedDualPlane_44-nodes_8-chunks_31-epochs_0.01-epochduration_ObjectiveType.LEXICOGRAPHIC_rail_optimized_256gpu_dual_plane_hierarchical_allgather_milp_fine_makespan.log"
+Set parameter LogToConsole to value 0
+Set parameter OutputFlag to value 1
+Set parameter TimeLimit to value 21600
+Set parameter FeasibilityTol to value 0.0001
+Set parameter IntFeasTol to value 0.0001
+Set parameter OptimalityTol to value 0.0001
+Set parameter MIPGap to value 0.0001
+Set parameter Crossover to value -1
+Set parameter MIPFocus to value 1
+Set parameter Method to value -1
+Set parameter NodeMethod to value -1
+Set parameter Heuristics to value 0.05
+Set parameter Presolve to value -1
+Set parameter SolutionLimit to value 2000000
+Set parameter PreSOS1BigM to value 1000000
+switch loops: a switch sends up only what came from below (2 switch levels, ordering rows on 0 sideways links)
+Set parameter TimeLimit to value 2.1593217844724655e+04
+Set parameter NoRelHeurTime to value 1.9433896060252191e+04
+Set parameter Cuts to value 0
+Set parameter BestObjStop to value -1e+100
+Set parameter BestObjStop to value -1
+lexicographic: tier 1 (makespan), earliest finish epoch 30 by ingress count = the horizon's last, so a pure feasibility search, time limit 21593 s, 19434 s of pre-root NoRel search, Cuts 0, stop at the floor -1
+Gurobi Optimizer version 13.0.2 build v13.0.2rc1 (linux64 - "Ubuntu 22.04.5 LTS")
+
+CPU model: Intel(R) Xeon(R) Platinum 8180 CPU @ 2.50GHz, instruction set [SSE2|AVX|AVX2|AVX512]
+Thread count: 112 physical cores, 224 logical processors, using up to 32 threads
+
+Non-default parameters:
+SolutionLimit  2000000
+TimeLimit  2.1593217844724655e+04
+BestObjStop  -1
+FeasibilityTol  0.0001
+IntFeasTol  0.0001
+OptimalityTol  0.0001
+MIPFocus  1
+NoRelHeurTime  1.9433896060252191e+04
+Cuts  0
+LogToConsole  0
+PreSOS1BigM  1000000
+
+Academic license 2766017 - for non-commercial use only - registered to wa___@mit.edu
+Optimize a model with 6976960 rows, 4848927 columns and 99947712 nonzeros (Min)
+Model fingerprint: 0xc9594db5
+Model has 31 linear objective coefficients
+Variable types: 31 continuous, 4848896 integer (0 binary)
+Coefficient statistics:
+  Matrix range     [1e+00, 1e+00]
+  Objective range  [1e+00, 1e+00]
+  Bounds range     [1e+00, 1e+00]
+  RHS range        [1e+00, 8e+00]
+
+Presolve removed 0 rows and 0 columns (presolve time = 8s)...
+Presolve removed 0 rows and 30 columns (presolve time = 16s)...
+Presolve removed 253952 rows and 119070 columns (presolve time = 20s)...
+Presolve removed 492032 rows and 357150 columns (presolve time = 29s)...
+Presolve removed 492032 rows and 420639 columns (presolve time = 31s)...
+Presolve removed 492032 rows and 420639 columns (presolve time = 42s)...
+Presolve removed 492032 rows and 420639 columns (presolve time = 45s)...
+Presolve removed 492032 rows and 420639 columns (presolve time = 60s)...
+Presolve removed 492032 rows and 420639 columns (presolve time = 68s)...
+Presolve removed 492032 rows and 420639 columns (presolve time = 71s)...
+Presolve removed 492032 rows and 420639 columns (presolve time = 84s)...
+Presolve removed 492032 rows and 420639 columns (presolve time = 93s)...
+Presolve removed 492032 rows and 420639 columns (presolve time = 95s)...
+Presolve removed 492032 rows and 420639 columns (presolve time = 114s)...
+Presolve removed 492032 rows and 420639 columns (presolve time = 124s)...
+Presolve removed 492032 rows and 420639 columns (presolve time = 125s)...
+Presolve removed 492032 rows and 420639 columns (presolve time = 130s)...
+Presolve removed 492032 rows and 420639 columns (presolve time = 141s)...
+Presolve removed 492032 rows and 420639 columns (presolve time = 150s)...
+Presolve removed 492032 rows and 420639 columns (presolve time = 158s)...
+Presolve removed 492032 rows and 420639 columns (presolve time = 160s)...
+Presolve removed 492032 rows and 420639 columns (presolve time = 165s)...
+Presolve removed 492032 rows and 420639 columns (presolve time = 175s)...
+Presolve removed 492032 rows and 420639 columns (presolve time = 180s)...
+Presolve removed 492032 rows and 420639 columns (presolve time = 185s)...
+Presolve removed 492032 rows and 420639 columns (presolve time = 190s)...
+Presolve removed 492032 rows and 420639 columns (presolve time = 195s)...
+Presolve removed 492032 rows and 420639 columns (presolve time = 200s)...
+Presolve removed 492032 rows and 420639 columns (presolve time = 205s)...
+Presolve removed 492032 rows and 420639 columns (presolve time = 213s)...
+Presolve removed 492032 rows and 420639 columns (presolve time = 215s)...
+Presolve removed 492032 rows and 420639 columns (presolve time = 220s)...
+Presolve removed 492032 rows and 420639 columns (presolve time = 225s)...
+Presolve removed 492032 rows and 420639 columns (presolve time = 230s)...
+Presolve removed 492032 rows and 420639 columns (presolve time = 235s)...
+Presolve removed 492032 rows and 420639 columns (presolve time = 240s)...
+Presolve removed 492032 rows and 420639 columns (presolve time = 245s)...
+Presolve removed 492032 rows and 420639 columns (presolve time = 250s)...
+Presolve removed 492032 rows and 420639 columns (presolve time = 259s)...
+Presolve removed 492032 rows and 420639 columns (presolve time = 264s)...
+Presolve removed 492032 rows and 420639 columns (presolve time = 267s)...
+Presolve removed 492032 rows and 420639 columns (presolve time = 270s)...
+Presolve removed 492032 rows and 420639 columns (presolve time = 275s)...
+Presolve removed 492032 rows and 420639 columns (presolve time = 280s)...
+Presolve removed 492032 rows and 420639 columns (presolve time = 285s)...
+Presolve removed 492032 rows and 420639 columns (presolve time = 290s)...
+Presolve removed 492032 rows and 420639 columns (presolve time = 295s)...
+Presolve removed 492032 rows and 420639 columns (presolve time = 300s)...
+Presolve removed 492032 rows and 420639 columns (presolve time = 306s)...
+Presolve removed 492032 rows and 420639 columns (presolve time = 310s)...
+Presolve removed 553472 rows and 420639 columns (presolve time = 329s)...
+Presolve removed 553472 rows and 420639 columns (presolve time = 337s)...
+Presolve removed 553472 rows and 420639 columns (presolve time = 340s)...
+Presolve removed 553472 rows and 420639 columns (presolve time = 345s)...
+Presolve removed 553472 rows and 420639 columns (presolve time = 350s)...
+Presolve removed 553472 rows and 420639 columns (presolve time = 355s)...
+Presolve removed 553472 rows and 420639 columns (presolve time = 360s)...
+Presolve removed 553472 rows and 420639 columns (presolve time = 365s)...
+Presolve removed 553472 rows and 420639 columns (presolve time = 370s)...
+Presolve removed 553472 rows and 420639 columns (presolve time = 375s)...
+Presolve removed 553472 rows and 420639 columns (presolve time = 380s)...
+Presolve removed 553472 rows and 420639 columns (presolve time = 385s)...
+Presolve removed 553472 rows and 420639 columns (presolve time = 390s)...
+Presolve removed 553472 rows and 420639 columns (presolve time = 395s)...
+Presolve removed 553472 rows and 420639 columns (presolve time = 400s)...
+Presolve removed 553472 rows and 420639 columns (presolve time = 405s)...
+Presolve removed 553472 rows and 420639 columns (presolve time = 411s)...
+Presolve removed 553472 rows and 420639 columns (presolve time = 427s)...
+Presolve removed 553472 rows and 420639 columns (presolve time = 438s)...
+Presolve removed 491840 rows and 359007 columns
+Presolve time: 437.76s
+Presolved: 6485120 rows, 4489920 columns, 31699008 nonzeros
+Variable types: 0 continuous, 4489920 integer (4489728 binary)
+Starting NoRel heuristic
+Found phase-1 solution: relaxation 7446
+Elapsed time for NoRel heuristic: 25s (best bound -1)
+Found phase-1 solution: relaxation 7414
+Found phase-1 solution: relaxation 7376
+Found phase-1 solution: relaxation 7374
+Elapsed time for NoRel heuristic: 49s (best bound -1)
+Found phase-1 solution: relaxation 7329
+Found phase-1 solution: relaxation 7322
+Elapsed time for NoRel heuristic: 91s (best bound -1)
+Found phase-1 solution: relaxation 7203
+Found phase-1 solution: relaxation 7193
+Found phase-1 solution: relaxation 7173
+Found phase-1 solution: relaxation 7168
+Found phase-1 solution: relaxation 7166
+Found phase-1 solution: relaxation 7151
+Found phase-1 solution: relaxation 7075
+Elapsed time for NoRel heuristic: 257s (best bound -1)
+Found phase-1 solution: relaxation 6645
+Found phase-1 solution: relaxation 6637
+Found phase-1 solution: relaxation 6471
+Elapsed time for NoRel heuristic: 292s (best bound -1)
+Found phase-1 solution: relaxation 6410
+Found phase-1 solution: relaxation 6355
+Elapsed time for NoRel heuristic: 328s (best bound -1)
+Found phase-1 solution: relaxation 6234
+Elapsed time for NoRel heuristic: 398s (best bound -1)
+Found phase-1 solution: relaxation 6189
+Found phase-1 solution: relaxation 6179
+Found phase-1 solution: relaxation 6172
+Elapsed time for NoRel heuristic: 462s (best bound -1)
+Found phase-1 solution: relaxation 6143
+Found phase-1 solution: relaxation 6133
+Elapsed time for NoRel heuristic: 535s (best bound -1)
+Found phase-1 solution: relaxation 6116
+Found phase-1 solution: relaxation 6112
+Found phase-1 solution: relaxation 6106
+Elapsed time for NoRel heuristic: 586s (best bound -1)
+Found phase-1 solution: relaxation 6088
+Found phase-1 solution: relaxation 6073
+Elapsed time for NoRel heuristic: 637s (best bound -1)
+Found phase-1 solution: relaxation 6060
+Found phase-1 solution: relaxation 6058
+Found phase-1 solution: relaxation 6043
+Found phase-1 solution: relaxation 6042
+Elapsed time for NoRel heuristic: 687s (best bound -1)
+Found phase-1 solution: relaxation 6033
+Found phase-1 solution: relaxation 6025
+Elapsed time for NoRel heuristic: 738s (best bound -1)
+Found phase-1 solution: relaxation 6016
+Found phase-1 solution: relaxation 6009
+Elapsed time for NoRel heuristic: 789s (best bound -1)
+Found phase-1 solution: relaxation 6006
+Found phase-1 solution: relaxation 5995
+Found phase-1 solution: relaxation 5994
+Elapsed time for NoRel heuristic: 839s (best bound -1)
+Found phase-1 solution: relaxation 5990
+Found phase-1 solution: relaxation 5988
+Elapsed time for NoRel heuristic: 890s (best bound -1)
+Found phase-1 solution: relaxation 5982
+Found phase-1 solution: relaxation 5977
+Found phase-1 solution: relaxation 5976
+Elapsed time for NoRel heuristic: 944s (best bound -1)
+Found phase-1 solution: relaxation 5967
+Found phase-1 solution: relaxation 5965
+Found phase-1 solution: relaxation 5963
+Found phase-1 solution: relaxation 5954
+Found phase-1 solution: relaxation 5930
+Found phase-1 solution: relaxation 5787
+Found phase-1 solution: relaxation 5776
+Elapsed time for NoRel heuristic: 1163s (best bound -1)
+Found phase-1 solution: relaxation 5484
+Found phase-1 solution: relaxation 5482
+Found phase-1 solution: relaxation 5211
+Elapsed time for NoRel heuristic: 1205s (best bound -1)
+Found phase-1 solution: relaxation 5165
+Found phase-1 solution: relaxation 5162
+Elapsed time for NoRel heuristic: 1251s (best bound -1)
+Found phase-1 solution: relaxation 5128
+Found phase-1 solution: relaxation 5119
+Elapsed time for NoRel heuristic: 1312s (best bound -1)
+Found phase-1 solution: relaxation 5099
+Elapsed time for NoRel heuristic: 1375s (best bound -1)
+Found phase-1 solution: relaxation 5087
+Found phase-1 solution: relaxation 5083
+Found phase-1 solution: relaxation 5082
+Elapsed time for NoRel heuristic: 1435s (best bound -1)
+Found phase-1 solution: relaxation 5071
+Found phase-1 solution: relaxation 5069
+Found phase-1 solution: relaxation 5068
+Found phase-1 solution: relaxation 5067
+Elapsed time for NoRel heuristic: 1491s (best bound -1)
+Found phase-1 solution: relaxation 5064
+Found phase-1 solution: relaxation 5053
+Elapsed time for NoRel heuristic: 1538s (best bound -1)
+Found phase-1 solution: relaxation 5050
+Found phase-1 solution: relaxation 5044
+Elapsed time for NoRel heuristic: 1590s (best bound -1)
+Found phase-1 solution: relaxation 5038
+Found phase-1 solution: relaxation 5032
+Elapsed time for NoRel heuristic: 1645s (best bound -1)
+Found phase-1 solution: relaxation 5027
+Found phase-1 solution: relaxation 5025
+Elapsed time for NoRel heuristic: 1705s (best bound -1)
+Found phase-1 solution: relaxation 5020
+Found phase-1 solution: relaxation 5015
+Elapsed time for NoRel heuristic: 1768s (best bound -1)
+Found phase-1 solution: relaxation 5009
+Found phase-1 solution: relaxation 5004
+Elapsed time for NoRel heuristic: 1834s (best bound -1)
+Found phase-1 solution: relaxation 4994
+Found phase-1 solution: relaxation 4993
+Found phase-1 solution: relaxation 4978
+Found phase-1 solution: relaxation 4976
+Found phase-1 solution: relaxation 4963
+Found phase-1 solution: relaxation 4931
+Elapsed time for NoRel heuristic: 2119s (best bound -1)
+Found phase-1 solution: relaxation 4826
+Found phase-1 solution: relaxation 4683
+Elapsed time for NoRel heuristic: 2162s (best bound -1)
+Found phase-1 solution: relaxation 4666
+Found phase-1 solution: relaxation 4650
+Found phase-1 solution: relaxation 4649
+Elapsed time for NoRel heuristic: 2207s (best bound -1)
+Found phase-1 solution: relaxation 4635
+Found phase-1 solution: relaxation 4630
+Elapsed time for NoRel heuristic: 2288s (best bound -1)
+Found phase-1 solution: relaxation 4621
+Found phase-1 solution: relaxation 4608
+Elapsed time for NoRel heuristic: 2364s (best bound -1)
+Found phase-1 solution: relaxation 4602
+Found phase-1 solution: relaxation 4600
+Found phase-1 solution: relaxation 4599
+Elapsed time for NoRel heuristic: 2439s (best bound -1)
+Found phase-1 solution: relaxation 4590
+Found phase-1 solution: relaxation 4583
+Elapsed time for NoRel heuristic: 2513s (best bound -1)
+Found phase-1 solution: relaxation 4577
+Found phase-1 solution: relaxation 4573
+Elapsed time for NoRel heuristic: 2592s (best bound -1)
+Found phase-1 solution: relaxation 4565
+Found phase-1 solution: relaxation 4554
+Elapsed time for NoRel heuristic: 2675s (best bound -1)
+Found phase-1 solution: relaxation 4547
+Found phase-1 solution: relaxation 4545
+Found phase-1 solution: relaxation 4533
+Found phase-1 solution: relaxation 4531
+Elapsed time for NoRel heuristic: 2758s (best bound -1)
+Found phase-1 solution: relaxation 4524
+Found phase-1 solution: relaxation 4521
+Found phase-1 solution: relaxation 4516
+Found phase-1 solution: relaxation 4514
+Elapsed time for NoRel heuristic: 2845s (best bound -1)
+Found phase-1 solution: relaxation 4499
+Found phase-1 solution: relaxation 4489
+Elapsed time for NoRel heuristic: 2931s (best bound -1)
+Found phase-1 solution: relaxation 4476
+Found phase-1 solution: relaxation 4472
+Found phase-1 solution: relaxation 4408
+Elapsed time for NoRel heuristic: 3309s (best bound -1)
+Found phase-1 solution: relaxation 4329
+Found phase-1 solution: relaxation 4317
+Found phase-1 solution: relaxation 4149
+Elapsed time for NoRel heuristic: 3361s (best bound -1)
+Found phase-1 solution: relaxation 4142
+Found phase-1 solution: relaxation 4134
+Found phase-1 solution: relaxation 4125
+Elapsed time for NoRel heuristic: 3417s (best bound -1)
+Found phase-1 solution: relaxation 4106
+Found phase-1 solution: relaxation 4100
+Elapsed time for NoRel heuristic: 3510s (best bound -1)
+Found phase-1 solution: relaxation 4089
+Found phase-1 solution: relaxation 4085
+Found phase-1 solution: relaxation 4081
+Elapsed time for NoRel heuristic: 3603s (best bound -1)
+Found phase-1 solution: relaxation 4075
+Found phase-1 solution: relaxation 4071
+Found phase-1 solution: relaxation 4063
+Found phase-1 solution: relaxation 4059
+Elapsed time for NoRel heuristic: 3693s (best bound -1)
+Found phase-1 solution: relaxation 4048
+Found phase-1 solution: relaxation 4047
+Found phase-1 solution: relaxation 4041
+Elapsed time for NoRel heuristic: 3787s (best bound -1)
+Found phase-1 solution: relaxation 4035
+Found phase-1 solution: relaxation 4034
+Found phase-1 solution: relaxation 4030
+Elapsed time for NoRel heuristic: 3880s (best bound -1)
+Found phase-1 solution: relaxation 4023
+Found phase-1 solution: relaxation 4019
+Found phase-1 solution: relaxation 4008
+Elapsed time for NoRel heuristic: 3980s (best bound -1)
+Found phase-1 solution: relaxation 4002
+Found phase-1 solution: relaxation 4000
+Found phase-1 solution: relaxation 3992
+Found phase-1 solution: relaxation 3991
+Elapsed time for NoRel heuristic: 4083s (best bound -1)
+Found phase-1 solution: relaxation 3985
+Found phase-1 solution: relaxation 3983
+Found phase-1 solution: relaxation 3977
+Found phase-1 solution: relaxation 3975
+Elapsed time for NoRel heuristic: 4196s (best bound -1)
+Found phase-1 solution: relaxation 3966
+Found phase-1 solution: relaxation 3943
+Elapsed time for NoRel heuristic: 4309s (best bound -1)
+Found phase-1 solution: relaxation 3932
+Found phase-1 solution: relaxation 3909
+Found phase-1 solution: relaxation 3898
+Elapsed time for NoRel heuristic: 4820s (best bound -1)
+Found phase-1 solution: relaxation 3797
+Found phase-1 solution: relaxation 3791
+Found phase-1 solution: relaxation 3646
+Elapsed time for NoRel heuristic: 4888s (best bound -1)
+Found phase-1 solution: relaxation 3632
+Found phase-1 solution: relaxation 3624
+Found phase-1 solution: relaxation 3611
+Found phase-1 solution: relaxation 3610
+Elapsed time for NoRel heuristic: 4961s (best bound -1)
+Found phase-1 solution: relaxation 3594
+Found phase-1 solution: relaxation 3588
+Found phase-1 solution: relaxation 3587
+Elapsed time for NoRel heuristic: 5080s (best bound -1)
+Found phase-1 solution: relaxation 3575
+Found phase-1 solution: relaxation 3562
+Elapsed time for NoRel heuristic: 5215s (best bound -1)
+Found phase-1 solution: relaxation 3550
+Found phase-1 solution: relaxation 3522
+Elapsed time for NoRel heuristic: 5341s (best bound -1)
+Found phase-1 solution: relaxation 3510
+Found phase-1 solution: relaxation 3498
+Elapsed time for NoRel heuristic: 5468s (best bound -1)
+Found phase-1 solution: relaxation 3488
+Found phase-1 solution: relaxation 3478
+Found phase-1 solution: relaxation 3477
+Elapsed time for NoRel heuristic: 5601s (best bound -1)
+Found phase-1 solution: relaxation 3426
+Found phase-1 solution: relaxation 3424
+Elapsed time for NoRel heuristic: 5806s (best bound -1)
+Found phase-1 solution: relaxation 3411
+Found phase-1 solution: relaxation 3409
+Found phase-1 solution: relaxation 3394
+Found phase-1 solution: relaxation 3392
+Elapsed time for NoRel heuristic: 5925s (best bound -1)
+Found phase-1 solution: relaxation 3378
+Found phase-1 solution: relaxation 3375
+Found phase-1 solution: relaxation 3369
+Elapsed time for NoRel heuristic: 6059s (best bound -1)
+Found phase-1 solution: relaxation 3352
+Found phase-1 solution: relaxation 3330
+Found phase-1 solution: relaxation 3327
+Elapsed time for NoRel heuristic: 6195s (best bound -1)
+Found phase-1 solution: relaxation 3315
+Found phase-1 solution: relaxation 3309
+Found phase-1 solution: relaxation 3291
+Elapsed time for NoRel heuristic: 6314s (best bound -1)
+Found phase-1 solution: relaxation 3280
+Found phase-1 solution: relaxation 3272
+Found phase-1 solution: relaxation 3270
+Elapsed time for NoRel heuristic: 6416s (best bound -1)
+Found phase-1 solution: relaxation 3260
+Found phase-1 solution: relaxation 3238
+Elapsed time for NoRel heuristic: 7094s (best bound -1)
+Found phase-1 solution: relaxation 3177
+Found phase-1 solution: relaxation 3144
+Found phase-1 solution: relaxation 3140
+Elapsed time for NoRel heuristic: 7233s (best bound -1)
+Found phase-1 solution: relaxation 3125
+Found phase-1 solution: relaxation 3117
+Found phase-1 solution: relaxation 3097
+Elapsed time for NoRel heuristic: 7332s (best bound -1)
+Found phase-1 solution: relaxation 3082
+Found phase-1 solution: relaxation 3062
+Elapsed time for NoRel heuristic: 7436s (best bound -1)
+Found phase-1 solution: relaxation 3048
+Found phase-1 solution: relaxation 3021
+Found phase-1 solution: relaxation 3020
+Elapsed time for NoRel heuristic: 7576s (best bound -1)
+Found phase-1 solution: relaxation 3006
+Found phase-1 solution: relaxation 3003
+Found phase-1 solution: relaxation 2995
+Found phase-1 solution: relaxation 2994
+Elapsed time for NoRel heuristic: 7722s (best bound -1)
+Found phase-1 solution: relaxation 2982
+Found phase-1 solution: relaxation 2979
+Found phase-1 solution: relaxation 2971
+Elapsed time for NoRel heuristic: 7873s (best bound -1)
+Found phase-1 solution: relaxation 2947
+Elapsed time for NoRel heuristic: 8019s (best bound -1)
+Found phase-1 solution: relaxation 2932
+Found phase-1 solution: relaxation 2930
+Found phase-1 solution: relaxation 2898
+Elapsed time for NoRel heuristic: 8170s (best bound -1)
+Found phase-1 solution: relaxation 2889
+Found phase-1 solution: relaxation 2887
+Found phase-1 solution: relaxation 2851
+Elapsed time for NoRel heuristic: 8310s (best bound -1)
+Found phase-1 solution: relaxation 2842
+Found phase-1 solution: relaxation 2839
+Found phase-1 solution: relaxation 2825
+Found phase-1 solution: relaxation 2822
+Elapsed time for NoRel heuristic: 8465s (best bound -1)
+Found phase-1 solution: relaxation 2815
+Found phase-1 solution: relaxation 2796
+Found phase-1 solution: relaxation 2795
+Elapsed time for NoRel heuristic: 8609s (best bound -1)
+Found phase-1 solution: relaxation 2781
+Found phase-1 solution: relaxation 2777
+Found phase-1 solution: relaxation 2771
+Elapsed time for NoRel heuristic: 8761s (best bound -1)
+Found phase-1 solution: relaxation 2755
+Found phase-1 solution: relaxation 2747
+Found phase-1 solution: relaxation 2725
+Found phase-1 solution: relaxation 2724
+Elapsed time for NoRel heuristic: 8933s (best bound -1)
+Found phase-1 solution: relaxation 2691
+Elapsed time for NoRel heuristic: 9148s (best bound -1)
+Found phase-1 solution: relaxation 2668
+Found phase-1 solution: relaxation 2662
+Found phase-1 solution: relaxation 2660
+Found phase-1 solution: relaxation 2658
+Elapsed time for NoRel heuristic: 9285s (best bound -1)
+Found phase-1 solution: relaxation 2629
+Elapsed time for NoRel heuristic: 9508s (best bound -1)
+Found phase-1 solution: relaxation 2619
+Found phase-1 solution: relaxation 2614
+Found phase-1 solution: relaxation 2605
+Elapsed time for NoRel heuristic: 9698s (best bound -1)
+Found phase-1 solution: relaxation 2590
+Elapsed time for NoRel heuristic: 9964s (best bound -1)
+Found phase-1 solution: relaxation 2573
+Found phase-1 solution: relaxation 2547
+Found phase-1 solution: relaxation 2545
+Elapsed time for NoRel heuristic: 10153s (best bound -1)
+Found phase-1 solution: relaxation 2530
+Found phase-1 solution: relaxation 2527
+Found phase-1 solution: relaxation 2494
+Elapsed time for NoRel heuristic: 10407s (best bound -1)
+Found phase-1 solution: relaxation 2486
+Found phase-1 solution: relaxation 2480
+Elapsed time for NoRel heuristic: 10650s (best bound -1)
+Found phase-1 solution: relaxation 2473
+Found phase-1 solution: relaxation 2467
+Found phase-1 solution: relaxation 2466
+Found phase-1 solution: relaxation 2426
+Elapsed time for NoRel heuristic: 11599s (best bound -1)
+Found phase-1 solution: relaxation 2381
+Found phase-1 solution: relaxation 2374
+Found phase-1 solution: relaxation 2303
+Elapsed time for NoRel heuristic: 11747s (best bound -1)
+Found phase-1 solution: relaxation 2290
+Found phase-1 solution: relaxation 2282
+Elapsed time for NoRel heuristic: 12003s (best bound -1)
+Found phase-1 solution: relaxation 2276
+Found phase-1 solution: relaxation 2275
+Found phase-1 solution: relaxation 2274
+Elapsed time for NoRel heuristic: 12289s (best bound -1)
+Found phase-1 solution: relaxation 2256
+Found phase-1 solution: relaxation 2254
+Elapsed time for NoRel heuristic: 12598s (best bound -1)
+Found phase-1 solution: relaxation 2246
+Found phase-1 solution: relaxation 2243
+Elapsed time for NoRel heuristic: 12901s (best bound -1)
+Found phase-1 solution: relaxation 2223
+Elapsed time for NoRel heuristic: 13228s (best bound -1)
+Found phase-1 solution: relaxation 2212
+Elapsed time for NoRel heuristic: 13546s (best bound -1)
+Found phase-1 solution: relaxation 2192
+Found phase-1 solution: relaxation 2189
+Elapsed time for NoRel heuristic: 13867s (best bound -1)
+Found phase-1 solution: relaxation 2172
+Found phase-1 solution: relaxation 2170
+Elapsed time for NoRel heuristic: 14181s (best bound -1)
+Found phase-1 solution: relaxation 2157
+Found phase-1 solution: relaxation 2155
+Elapsed time for NoRel heuristic: 14516s (best bound -1)
+Found phase-1 solution: relaxation 2141
+Elapsed time for NoRel heuristic: 14852s (best bound -1)
+Found phase-1 solution: relaxation 2130
+Found phase-1 solution: relaxation 2128
+Elapsed time for NoRel heuristic: 15227s (best bound -1)
+Found phase-1 solution: relaxation 2119
+Found phase-1 solution: relaxation 2114
+Elapsed time for NoRel heuristic: 15622s (best bound -1)
+Found phase-1 solution: relaxation 2101
+Found phase-1 solution: relaxation 2098
+Elapsed time for NoRel heuristic: 15999s (best bound -1)
+Found phase-1 solution: relaxation 2085
+Found phase-1 solution: relaxation 2082
+Elapsed time for NoRel heuristic: 16367s (best bound -1)
+Found phase-1 solution: relaxation 2065
+Found phase-1 solution: relaxation 2061
+Elapsed time for NoRel heuristic: 16785s (best bound -1)
+Found phase-1 solution: relaxation 2048
+Elapsed time for NoRel heuristic: 17136s (best bound -1)
+Found phase-1 solution: relaxation 2033
+Found phase-1 solution: relaxation 2031
+Elapsed time for NoRel heuristic: 17529s (best bound -1)
+Found phase-1 solution: relaxation 2012
+Found phase-1 solution: relaxation 2007
+Elapsed time for NoRel heuristic: 17937s (best bound -1)
+Found phase-1 solution: relaxation 1999
+Found phase-1 solution: relaxation 1993
+Elapsed time for NoRel heuristic: 18276s (best bound -1)
+Found phase-1 solution: relaxation 1971
+Elapsed time for NoRel heuristic: 18684s (best bound -1)
+Found phase-1 solution: relaxation 1954
+Found phase-1 solution: relaxation 1949
+Elapsed time for NoRel heuristic: 19100s (best bound -1)
+Found phase-1 solution: relaxation 1930
+Elapsed time for NoRel heuristic: 19809s (best bound -1)
+NoRel heuristic complete
+Deterministic concurrent LP optimizer: primal simplex, dual simplex, and barrier
+Showing barrier log only...
+
+Root barrier log...
+
+Ordering time: 0.00s
+
+Barrier statistics:
+ AA' NZ     : 1.107e+04
+ Factor NZ  : 4.109e+04 (roughly 2 MB of memory)
+ Factor Ops : 9.847e+05 (less than 1 second per iteration)
+ Threads    : 1
+
+                  Objective                Residual
+Iter       Primal          Dual         Primal    Dual     Compl     Time
+   0  -1.00000000e+00 -1.81801281e+02  3.24e+02 0.00e+00  7.65e-01  20331s
+   1  -1.00000000e+00 -1.45687312e+02  6.50e+01 7.71e-03  1.65e-01  20331s
+   2  -1.00000000e+00 -8.71746596e+01  3.18e+01 9.71e-17  7.42e-02  20331s
+   3  -1.00000000e+00 -4.10464758e+01  1.50e+01 6.94e-17  3.14e-02  20331s
+   4  -1.00000000e+00 -2.16399949e+01  6.67e+00 4.16e-17  1.36e-02  20331s
+   5  -1.00000000e+00 -1.09659222e+01  1.99e+00 3.63e-17  4.32e-03  20331s
+   6  -1.00000000e+00 -4.51938378e+00  2.93e-01 3.47e-17  9.01e-04  20331s
+   7  -1.00000000e+00 -2.21096427e+00  5.73e-02 7.85e-18  2.58e-04  20331s
+   8  -1.00000000e+00 -1.04973862e+00  6.91e-03 9.62e-18  9.90e-06  20331s
+   9  -1.00000000e+00 -1.00012460e+00  6.37e-06 5.30e-18  2.39e-08  20331s
+  10  -1.00000000e+00 -1.00000000e+00  8.06e-12 6.41e-17  2.40e-14  20331s
+
+Barrier solved model in 10 iterations and 20330.74 seconds (5294.35 work units)
+Optimal objective -1.00000000e+00
+
+
+Root crossover log...
+
+       1 DPushes remaining with DInf 0.0000000e+00             20331s
+       0 DPushes remaining with DInf 0.0000000e+00             20331s
+
+    1194 PPushes remaining with PInf 0.0000000e+00             20331s
+Crossover changed status from Optimal to Time Limit
+Concurrent spin time: 0.02s
+
+Solved with dual simplex
+
+Root simplex log...
+
+Iteration    Objective       Primal Inf.    Dual Inf.      Time
+     601   -1.0000000e+00   0.000000e+00   0.000000e+00  20331s
+
+Use crossover to convert LP symmetric solution to basic solution...
+
+Root crossover log...
+
+       0 DPushes remaining with DInf 0.0000000e+00             20340s
+
+  415463 PPushes remaining with PInf 0.0000000e+00             20342s
+  225649 PPushes remaining with PInf 0.0000000e+00             20346s
+   93895 PPushes remaining with PInf 0.0000000e+00             20351s
+   57053 PPushes remaining with PInf 0.0000000e+00             20355s
+   51031 PPushes remaining with PInf 0.0000000e+00             20361s
+   48682 PPushes remaining with PInf 0.0000000e+00             20369s
+   47519 PPushes remaining with PInf 0.0000000e+00             20373s
+   46356 PPushes remaining with PInf 0.0000000e+00             20377s
+   43678 PPushes remaining with PInf 0.0000000e+00             20381s
+   41192 PPushes remaining with PInf 0.0000000e+00             20386s
+   38834 PPushes remaining with PInf 0.0000000e+00             20391s
+   37359 PPushes remaining with PInf 0.0000000e+00             20395s
+   35322 PPushes remaining with PInf 0.0000000e+00             20407s
+   34333 PPushes remaining with PInf 0.0000000e+00             20420s
+   33872 PPushes remaining with PInf 0.0000000e+00             20422s
+   32677 PPushes remaining with PInf 0.0000000e+00             20432s
+   32293 PPushes remaining with PInf 0.0000000e+00             20436s
+   31394 PPushes remaining with PInf 0.0000000e+00             20446s
+   31111 PPushes remaining with PInf 0.0000000e+00             20450s
+   30309 PPushes remaining with PInf 0.0000000e+00             20461s
+
+Restart crossover...
+
+  386324 variables added to crossover basis                    20472s
+
+       0 DPushes remaining with DInf 0.0000000e+00             20475s
+
+  415463 PPushes remaining with PInf 0.0000000e+00             20477s
+  225649 PPushes remaining with PInf 0.0000000e+00             20480s
+   93905 PPushes remaining with PInf 0.0000000e+00             20485s
+   54208 PPushes remaining with PInf 0.0000000e+00             20491s
+   50567 PPushes remaining with PInf 0.0000000e+00             20497s
+   49572 PPushes remaining with PInf 0.0000000e+00             20500s
+   47604 PPushes remaining with PInf 0.0000000e+00             20508s
+   46619 PPushes remaining with PInf 0.0000000e+00             20511s
+   44300 PPushes remaining with PInf 0.0000000e+00             20515s
+   41188 PPushes remaining with PInf 0.0000000e+00             20522s
+   39188 PPushes remaining with PInf 0.0000000e+00             20527s
+   37918 PPushes remaining with PInf 0.0000000e+00             20533s
+   36998 PPushes remaining with PInf 0.0000000e+00             20536s
+   36016 PPushes remaining with PInf 0.0000000e+00             20544s
+   35202 PPushes remaining with PInf 0.0000000e+00             20552s
+   34372 PPushes remaining with PInf 0.0000000e+00             20570s
+   33961 PPushes remaining with PInf 0.0000000e+00             20573s
+   33290 PPushes remaining with PInf 0.0000000e+00             20582s
+   32780 PPushes remaining with PInf 0.0000000e+00             20589s
+   32192 PPushes remaining with PInf 0.0000000e+00             20599s
+   31728 PPushes remaining with PInf 0.0000000e+00             20606s
+   31264 PPushes remaining with PInf 0.0000000e+00             20616s
+   30775 PPushes remaining with PInf 0.0000000e+00             20624s
+   30296 PPushes remaining with PInf 0.0000000e+00             20632s
+   29821 PPushes remaining with PInf 0.0000000e+00             20637s
+   29345 PPushes remaining with PInf 0.0000000e+00             20643s
+   28867 PPushes remaining with PInf 0.0000000e+00             20649s
+   28391 PPushes remaining with PInf 0.0000000e+00             20658s
+   27919 PPushes remaining with PInf 0.0000000e+00             20667s
+   27450 PPushes remaining with PInf 0.0000000e+00             20674s
+   26981 PPushes remaining with PInf 0.0000000e+00             20685s
+   26512 PPushes remaining with PInf 0.0000000e+00             20698s
+   26043 PPushes remaining with PInf 0.0000000e+00             20710s
+   25574 PPushes remaining with PInf 0.0000000e+00             20724s
+   25105 PPushes remaining with PInf 0.0000000e+00             20737s
+   24636 PPushes remaining with PInf 0.0000000e+00             20750s
+   24167 PPushes remaining with PInf 0.0000000e+00             20764s
+   23698 PPushes remaining with PInf 0.0000000e+00             20777s
+   23229 PPushes remaining with PInf 0.0000000e+00             20791s
+   22760 PPushes remaining with PInf 0.0000000e+00             20804s
+   22291 PPushes remaining with PInf 0.0000000e+00             20816s
+   21822 PPushes remaining with PInf 0.0000000e+00             20831s
+   21353 PPushes remaining with PInf 0.0000000e+00             20848s
+   20884 PPushes remaining with PInf 0.0000000e+00             20866s
+   20415 PPushes remaining with PInf 0.0000000e+00             20882s
+   19946 PPushes remaining with PInf 0.0000000e+00             20900s
+   19477 PPushes remaining with PInf 0.0000000e+00             20919s
+   19008 PPushes remaining with PInf 0.0000000e+00             20939s
+   18539 PPushes remaining with PInf 0.0000000e+00             20958s
+   18070 PPushes remaining with PInf 0.0000000e+00             20978s
+   17601 PPushes remaining with PInf 0.0000000e+00             20997s
+   17132 PPushes remaining with PInf 0.0000000e+00             21017s
+   16663 PPushes remaining with PInf 0.0000000e+00             21037s
+   16194 PPushes remaining with PInf 0.0000000e+00             21057s
+   15725 PPushes remaining with PInf 0.0000000e+00             21079s
+   15256 PPushes remaining with PInf 0.0000000e+00             21100s
+   14787 PPushes remaining with PInf 0.0000000e+00             21120s
+   14318 PPushes remaining with PInf 0.0000000e+00             21140s
+   13849 PPushes remaining with PInf 0.0000000e+00             21160s
+   13380 PPushes remaining with PInf 0.0000000e+00             21181s
+   12911 PPushes remaining with PInf 0.0000000e+00             21202s
+   12442 PPushes remaining with PInf 0.0000000e+00             21223s
+   11973 PPushes remaining with PInf 0.0000000e+00             21246s
+   11504 PPushes remaining with PInf 0.0000000e+00             21267s
+   11035 PPushes remaining with PInf 0.0000000e+00             21290s
+   10566 PPushes remaining with PInf 0.0000000e+00             21311s
+   10097 PPushes remaining with PInf 0.0000000e+00             21332s
+    9628 PPushes remaining with PInf 0.0000000e+00             21355s
+    9159 PPushes remaining with PInf 0.0000000e+00             21380s
+    8690 PPushes remaining with PInf 0.0000000e+00             21402s
+    8221 PPushes remaining with PInf 0.0000000e+00             21427s
+    7752 PPushes remaining with PInf 0.0000000e+00             21450s
+    7283 PPushes remaining with PInf 0.0000000e+00             21473s
+    6814 PPushes remaining with PInf 0.0000000e+00             21498s
+    6345 PPushes remaining with PInf 0.0000000e+00             21522s
+    5876 PPushes remaining with PInf 0.0000000e+00             21545s
+    5407 PPushes remaining with PInf 0.0000000e+00             21572s
+
+Root relaxation: time limit, 601 iterations, 1299.83 seconds (956.02 work units)
+
+    Nodes    |    Current Node    |     Objective Bounds      |     Work
+ Expl Unexpl |  Obj  Depth IntInf | Incumbent    BestBd   Gap | It/Node Time
+
+     0     0          -    0               -   -1.00000      -     - 21595s
+
+Explored 1 nodes (601 simplex iterations) in 21595.81 seconds (6234.79 work units)
+Thread count was 32 (of 224 available processors)
+
+Solution count 0
+
+Time limit reached
+Best objective -, best bound -1.000000000000e+00, gap -
