@@ -194,6 +194,33 @@ def test_tree_precedence_schedule():
     print(f"  [2d] tree fan-out respects precedence, {rounds} rounds (log2 depth) OK")
 
 
+def test_direct_beats_trees_on_even_landing():
+    """The rail256 dual-plane b4 epilogue shape: 28 network chunks land 4/3/4/3/... on an 8-GPU
+    cell and each must reach the other 7. The 4-chunk GPUs send 28 against a max recv of 25, so the
+    density test lowers their fan-outs to trees -- and the greedy rounds then take 35, against a
+    port bound of 28 that all-direct meets exactly. schedule_cell keeps the faster build per band."""
+    from teccl.hierarchy.cell import Cell
+    from teccl.hierarchy.crossbar_solve import _assign_bands, rounds_in
+    cell = Cell(members=list(range(9)), gpus=list(range(8)), internal_switches=[8])
+    dem, o = [], 0
+    for g, c in enumerate([4, 3, 4, 3, 4, 3, 4, 3]):
+        for _ in range(c):
+            dem.append(IntraCellDemand(cell=0, kind="ingress_distribution", identity=(100 + o, 0),
+                                       src_gpu=g, dst_gpus=tuple(x for x in range(8) if x != g),
+                                       volume=1.0, deadline_epoch=7))
+            o += 1
+    tree_jobs = _to_jobs(dem, cell)
+    assert any(j.predecessor is not None for j in tree_jobs), "density test should pick trees"
+    tree_rounds = sum(rounds_in(_schedule_band(bj, cell.gpus, 8, b))
+                      for b, bj in _assign_bands(tree_jobs).items())
+    flows = schedule_cell(0, cell, dem)
+    _check_fanout_delivery(flows, dem, cell.gpus)
+    assert rounds_in(flows) == 28 < tree_rounds, (rounds_in(flows), tree_rounds)
+    holder = {d.identity: d.src_gpu for d in dem}
+    assert all(f.sender == holder[f.identity] for f in flows), "direct: only the landing GPU sends"
+    print(f"  [2e] even landing: direct 28 rounds (= port bound) kept over trees {tree_rounds} OK")
+
+
 # ------------------------------------------------------------------------------------------
 def _check_fanout_delivery(flows, demands, cell_gpus):
     """Every wanter of every fan-out demand receives exactly the demanded volume (once)."""
@@ -246,6 +273,7 @@ def main():
     test_relay_priority()
     test_fractional_pack()
     test_tree_precedence_schedule()
+    test_direct_beats_trees_on_even_landing()
     test_schedule_cell_hostB_combined()
     print("intra-solve step-1/2/3 tests OK")
 

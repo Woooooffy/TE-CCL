@@ -323,7 +323,7 @@ def _coalesce_subchunks(jobs: List[_Job], subdivision: int, debug: bool = False)
 
 def _to_jobs(demands: Sequence[IntraCellDemand], cell: Cell,
              switch_copy: bool = False, debug: bool = False,
-             subdivision: int = 1) -> List[_Job]:
+             subdivision: int = 1, lower_trees: bool = True) -> List[_Job]:
     """Convert a cell's IntraCellDemand list into scheduler jobs.
 
     egress_stage        -> a HARD point-to-point delivery (native -> gateway), deadline = its epoch.
@@ -361,7 +361,10 @@ def _to_jobs(demands: Sequence[IntraCellDemand], cell: Cell,
     direct delivery is known, one band at a time in a fixed order, each taking its wanters
     least-sent-so-far first (ties by ring distance from the root) and charging its edges to their
     senders. A band's recv load and total send count do not depend on the tree shapes, so this only
-    moves sends toward the port bound; edge count, depth and precedence are unchanged."""
+    moves sends toward the port bound; edge count, depth and precedence are unchanged.
+
+    lower_trees=False skips the density test and sends every fan-out DIRECT. schedule_cell builds both
+    and keeps, per band, whichever schedules in fewer rounds (see there)."""
     band_demands = assign_bands(demands)
     band_of_demand = {id(d): b for b, ds in band_demands.items() for d in ds}
     max_recv = {b: _max_intra_recv_load(ds) for b, ds in band_demands.items()}
@@ -425,7 +428,7 @@ def _to_jobs(demands: Sequence[IntraCellDemand], cell: Cell,
             continue
         band = band_of_demand[id(d)]
         send_load = _intra_send_load(d.src_gpu, band_demands[band])
-        dense = send_load <= max_recv[band] + EPS
+        dense = not lower_trees or send_load <= max_recv[band] + EPS
         if debug:
             why = (f"band {band}: send={send_load:g} {'<=' if dense else '>'} "
                    f"max_recv={max_recv[band]:g}")
@@ -659,11 +662,44 @@ def schedule_cell(cell_id: int, cell: Cell, demands: Sequence[IntraCellDemand],
     _p(debug, f"\n=== schedule_cell {cell_id}: gpus={list(cell.gpus)} nvswitch={switch}, "
               f"{len(demands)} intra demands ===")
     jobs = _to_jobs(demands, cell, switch_copy, debug=debug, subdivision=subdivision)
+    by_band = _assign_bands(jobs)
+    # Trees trade a hot source's send load for precedence, and the greedy rounds do not always win
+    # that trade: on the rail256 dual-plane b4 epilogue (4 GPUs landing 4 chunks, 4 landing 3) the
+    # density test lowered the 4-chunk fan-outs to trees and the band took up to 36 rounds against
+    # a port bound of 28, where all-direct takes exactly 28. Where the landings are uneven (one GPU
+    # with 4 of 24) the trees do win, 26 against 28. So build both and keep, per band, the one with
+    # fewer rounds, direct on a tie. A tree never crosses a band, so mixing the two per band is
+    # sound -- provided the band delivers the same (identity, GPU) pairs either way. The direct
+    # build's dedup can merge a fan-out edge into a hard staging job of an EARLIER band, which
+    # the tree build does not; such a band keeps its trees, so nothing is dropped or sent twice.
+    direct_by_band: Dict[int, List[_Job]] = {}
+    if not switch_copy and any(j.predecessor is not None for j in jobs):
+        direct_by_band = _assign_bands(_to_jobs(demands, cell, switch_copy, debug=False,
+                                                subdivision=subdivision, lower_trees=False))
+
+    def _delivered(bjobs: Optional[List[_Job]]):
+        return {(i, t) for j in bjobs or () for i in j.identities for t in j.receivers}
+
     flows: List[IntraFlow] = []
-    for band, bjobs in sorted(_assign_bands(jobs).items()):
-        flows += _schedule_band(bjobs, cell.gpus, switch, band, port_cap=port_cap,
-                                ring_hint=ring_hint, cell_id=cell_id, debug=debug)
-    _assert_deadlines(jobs)
+    kept: List[_Job] = []
+    for band in sorted(by_band):
+        candidates = []
+        direct = direct_by_band.get(band)
+        if direct is not None and _delivered(direct) != _delivered(by_band[band]):
+            direct = None
+        for bjobs in (direct, by_band[band]):
+            if bjobs is None:
+                continue
+            bflows = _schedule_band(bjobs, cell.gpus, switch, band, port_cap=port_cap,
+                                    ring_hint=ring_hint, cell_id=cell_id, debug=debug)
+            candidates.append((rounds_in(bflows), bflows, bjobs))
+        rounds, bflows, bjobs = min(candidates, key=lambda c: c[0])   # first = direct on a tie
+        if debug and len(candidates) == 2:
+            _p(debug, f"    [band {band}] direct {candidates[0][0]} vs trees {candidates[1][0]} "
+                      f"rounds -> keep {'direct' if bjobs is candidates[0][2] else 'trees'}")
+        flows += bflows
+        kept += bjobs
+    _assert_deadlines(kept)
     _assert_ports(flows, port_cap=port_cap)
     if debug:
         bands = sorted({f.band for f in flows})
