@@ -224,29 +224,107 @@ def _window(send: Send) -> range:
 # ------------------------------------------------------------------------------------------------
 # M4: integral identity resolution
 # ------------------------------------------------------------------------------------------------
-def _solve_integral_assignment(cell: int, groups: Sequence[MilpGroup], columns: Columns, b: int,
-                               targets, mapping: HierarchyMapping, fine_topology: Topology,
-                               epoch_duration: float, egress_ledger) -> Dict[Identity, Tuple[int, Dict]]:
-    """Assign one cell's identities to its columns, and each column's first sends to gateways.
+@dataclass
+class _Transit:
+    """A column another cell sent, as one cell sees it: the branch it ARRIVES on and the sends the
+    cell FORWARDS it on (each a fresh transmission out of the cell, as the MILP has no switch copy
+    to make there). `tight` holds the forwards that leave in the arrival epoch, which must leave
+    from the GPU each identity landed on (MILPFormulation.forward_dwell_constraints)."""
+    key: Tuple[int, int]                 # the column, (first cell, column index)
+    send: Send                           # the send whose branch lands here
+    branch: int
+    leg: _CoarsePiece
+    forwards: List[Send] = field(default_factory=list)
 
-        y[d, c]       in {0,1}  identity d rides column c                  (c in d's group)
+    @property
+    def ready(self) -> int:
+        return self.send.fanout[self.branch].ready
+
+    def tight(self, T: Send) -> bool:
+        if T.epoch < self.ready:
+            raise AssertionError(f"column {self.key}: cell {T.sender} forwards in epoch {T.epoch} "
+                                 f"but holds the chunk only from {self.ready}")
+        return T.epoch < self.ready + 1
+
+
+def _transits(columns: Columns, mapping: HierarchyMapping) -> Dict[int, List[_Transit]]:
+    """Every cell's transits: per cell, each column that reaches it from another cell, with the
+    sends it forwards the column on. A column reaches a cell at most once (the forest invariant of
+    MILPFormulation.sends), which the placement relies on and this checks."""
+    out: Dict[int, List[_Transit]] = defaultdict(list)
+    seen: Dict[Tuple[Tuple[int, int], int], _Transit] = {}
+    for key, sends in sorted(columns.items()):
+        for S in sends:
+            if S.sender != key[0]:
+                if (key, S.sender) not in seen:
+                    raise AssertionError(f"column {key}: cell {S.sender} sends in epoch {S.epoch} "
+                                         f"before any send delivers to it")
+                seen[(key, S.sender)].forwards.append(S)
+            for i, br in enumerate(S.fanout):
+                V = br.receiver
+                if V == key[0] or (key, V) in seen:
+                    raise AssertionError(f"column {key} reaches cell {V} twice (or its own cell): "
+                                         f"the sends are not a forest")
+                t = _Transit(key=key, send=S, branch=i, leg=_leg(S, br, mapping))
+                seen[(key, V)] = t
+                out[V].append(t)
+    return out
+
+
+@dataclass
+class _CellPlacement:
+    """What `_solve_cell_placement` decides for one cell. `picks`: its own identity -> (column,
+    {first send: gateway}). `landings`: column -> {GPU: identities of it landing there}.
+    `forwards`: (column, forwarded send) -> {GPU: identities of it leaving from there}."""
+    picks: Dict[Identity, Tuple[int, Dict]]
+    landings: Dict[Tuple[int, int], Dict[int, int]]
+    forwards: Dict[Tuple[Tuple[int, int], Send], Dict[int, int]]
+
+
+def _solve_cell_placement(cell: int, groups: Sequence[MilpGroup], transits: Sequence[_Transit],
+                          columns: Columns, b: int, targets, mapping: HierarchyMapping,
+                          fine_topology: Topology, epoch_duration: float,
+                          group_of: Optional[Dict[Tuple[int, int], MilpGroup]] = None
+                          ) -> _CellPlacement:
+    """Place everything one cell does on its GPUs, in one MIP: which of its identities rides which
+    column, which GPU each of its own first sends leaves from, which GPUs each arriving column lands
+    on, and which GPUs each forward leaves from.
+
+        y[d, c]       in {0,1}  own identity d rides column c                  (c in d's group)
         z[d, c, S, g] in {0,1}  ...and its first send S leaves through gateway GPU g
+        n[K, g]       in 0..b   identities of arriving column K that land on GPU g
+        f[K, T, g]    in 0..b   identities of K that forward send T sends from GPU g
+        r[K, T, g]    >= 0      ...of those, how many did not land on g (an intra-cell relay)
 
-        sum_c y[d, c] = 1                 every identity rides exactly one column
-        sum_d y[d, c] = b                 every column carries a full bundle
-        sum_g z[d, c, S, g] = y[d, c]     each first send of a ridden column gets one gateway
-        sum z / span <= room(g, e)        per gateway per epoch, the fine uplink's capacity
+        sum_c y[d, c] = 1, sum_d y[d, c] = b, sum_g z[d, c, S, g] = y[d, c]   (as before)
+        sum_g n[K, g] = b, sum_g f[K, T, g] = b, r >= f - n
+        f[K, T, g] = n[K, g]   for a forward T that leaves in K's arrival epoch: the chunk is still
+                               on the GPU it landed on, so each identity re-sends from there
+        per (GPU, out-link, epoch):  sum z / span + sum f / span <= the fine uplink's capacity
+        per (GPU, in-link, epoch):   sum n / occupancy           <= the fine downlink's capacity
 
-    A first send is one transmission out of the cell (a switch copy is one send, several branches),
-    so it gets one gateway and one capacity charge however many cells it reaches.
+    Every one of the cell's uplinks and downlinks is in this MIP and in no other, so cells are
+    placed independently and none of them sees another's leftovers. The landing and forward
+    variables count identities rather than naming them: the cell's capacity does not depend on
+    which identity of a column is where, and naming them would multiply symmetric solutions. Names
+    are attached afterwards (`_label_identities`).
 
-    Cost: `_TierWeights` -- egress relay (g is not d's holder) on z, ingress miss (a destination's
-    landing candidates do not include a GPU that wants d) on y, and the epoch tie-break on relayed
-    z. Solved as a MIP rather than an LP because the capacity rows couple columns and can break the
-    transportation structure; the instances are one cell's identities, so they are tiny. One MIP
-    per CELL, not per group, because all of a cell's groups share its uplinks.
+    This replaced a greedy walk (first sends committed first, then each column's landing chosen in
+    turn against what was left), which refused schedules that fit: on pod_tapered_256gpu without
+    switch copies a host forwarding bundles 3, 3, 1 and 1 times in their arrival epoch packs on its
+    8 GPUs, but the walk had already put the cell's own sends on the GPUs those bundles needed.
+    With the MILP's same-epoch copy rule (teccl/solvers/forward_copies.py) every schedule it
+    returns places here; an infeasible MIP is a contract breach and is reported as one.
 
-    Returns identity -> (column, {first send: gateway}).
+    Cost: `_TierWeights` -- an egress relay (own identity not leaving from its holder, or a
+    forwarded identity not leaving from where it landed) >> an ingress miss (a landing that no GPU
+    wanting the identity can take, own columns as before, arriving ones by the share of their
+    group's identities that do not want the GPU) >> the epoch tie-break on relayed first sends.
+
+    `group_of` maps every column (first cell, index) to its group, so an arriving column's
+    identities are known for the ingress preference; without it arriving landings cost nothing.
+
+    Returns a _CellPlacement.
     """
     from scipy.optimize import Bounds, LinearConstraint, milp
     from scipy.sparse import lil_matrix
@@ -255,31 +333,55 @@ def _solve_integral_assignment(cell: int, groups: Sequence[MilpGroup], columns: 
     first = {c: [S for S in columns[(cell, c)] if S.sender == cell]
              for g in groups for c in g.columns}
     delivered = {c: delivery_index(columns[(cell, c)]) for g in groups for c in g.columns}
-    y_index: Dict[Tuple[Identity, int], int] = {}
-    z_index: Dict[Tuple[Identity, int, Send, int], int] = {}
+    index: Dict[tuple, int] = {}
+    integer: List[bool] = []
+    upper: List[float] = []
+
+    def var(key, ub=1.0, is_int=True) -> int:
+        index[key] = len(index)
+        integer.append(is_int)
+        upper.append(ub)
+        return index[key]
+
     gateways: Dict[Send, List[Tuple[int, float]]] = {}
+
+    def send_gateways(S: Send) -> List[Tuple[int, float]]:
+        if S not in gateways:
+            gateways[S] = _leg_gateways(_leg(S, S.fanout[0], mapping), mapping, fine_topology)
+            if not gateways[S]:
+                raise RuntimeError(f"cell {cell}: no fine gateway owns the coarse link toward "
+                                   f"{S.fanout[0].via[0]}")
+        return gateways[S]
+
     for g, d in ids:
         for c in g.columns:
-            y_index[(d, c)] = len(y_index)
-    n_y = len(y_index)
+            var(("y", d, c))
     for g, d in ids:
         for c in g.columns:
             for S in first[c]:
-                gws = gateways.setdefault(S, _leg_gateways(_leg(S, S.fanout[0], mapping), mapping,
-                                                           fine_topology))
-                if not gws:
-                    raise RuntimeError(f"cell {cell}: no fine gateway owns the coarse link toward "
-                                       f"{S.fanout[0].via[0]}")
-                for gw, _cap in gws:
-                    z_index[(d, c, S, gw)] = n_y + len(z_index)
-    n = n_y + len(z_index)
+                for gw, _cap in send_gateways(S):
+                    var(("z", d, c, S, gw))
+    landing_gpus: Dict[Tuple[int, int], Tuple[int, ...]] = {}
+    for t in transits:
+        landing_gpus[t.key] = _leg_ingress_candidates(t.leg, mapping)
+        for h in landing_gpus[t.key]:
+            var(("n", t.key, h), ub=float(b))
+        for T in t.forwards:
+            for gw, _cap in send_gateways(T):
+                var(("f", t.key, T, gw), ub=float(b))
+                if not t.tight(T):
+                    var(("r", t.key, T, gw), ub=float(b), is_int=False)
+    n = len(index)
 
-    horizon = 1 + max((S.epoch for sends in first.values() for S in sends), default=0)
-    n_ids = len(ids)
-    max_dests = max(len(g.dest_cells) for g in groups)
-    max_first = max(len(v) for v in first.values())
-    w = _TierWeights(egress=float(n_ids * max_dests + 1), ingress=1.0,
-                     epoch=1.0 / (2.0 * n_ids * max_first * horizon + 1.0), horizon=horizon)
+    horizon = 1 + max([S.epoch for sends in first.values() for S in sends]
+                      + [T.epoch for t in transits for T in t.forwards], default=0)
+    n_ids = max(1, len(ids))
+    max_dests = max([len(g.dest_cells) for g in groups], default=0)
+    max_first = max([len(v) for v in first.values()], default=1)
+    ingress_terms = n_ids * max_dests + b * len(transits)
+    w = _TierWeights(egress=float(ingress_terms + 1), ingress=1.0,
+                     epoch=1.0 / (2.0 * n_ids * max(1, max_first) * horizon + 1.0),
+                     horizon=horizon)
 
     cost = np.zeros(n)
     holder = {d: g.holders[d] for g, d in ids}
@@ -290,32 +392,83 @@ def _solve_integral_assignment(cell: int, groups: Sequence[MilpGroup], columns: 
                 send, branch = delivered[c][((cell, c), v)]
                 landing = _leg_ingress_candidates(_leg(send, branch, mapping), mapping)
                 misses += not (set(targets.get((d, v), ())) & set(landing))
-            cost[y_index[(d, c)]] = misses * w.ingress
-    for (d, c, S, gw), j in z_index.items():
-        cost[j] = w.cost(relayed=gw != holder[d], ingress_miss=False, send_epoch=S.epoch)
+            cost[index[("y", d, c)]] = misses * w.ingress
+    for key, j in index.items():
+        if key[0] == "z":
+            _z, d, c, S, gw = key
+            cost[j] = w.cost(relayed=gw != holder[d], ingress_miss=False, send_epoch=S.epoch)
+        elif key[0] == "r":
+            cost[j] = w.egress
+    group_of = group_of or {}
+    for t in transits:
+        members = group_of[t.key].identities if t.key in group_of else []
+        for h in landing_gpus[t.key]:
+            if members:
+                share = sum(h not in targets.get((d, cell), ()) for d in members) / len(members)
+                wants_any = any(targets.get((d, cell)) for d in members)
+                cost[index[("n", t.key, h)]] = w.ingress * share * wants_any
 
     rows: List[Tuple[Dict[int, float], float, float]] = []
     for g, d in ids:
-        rows.append(({y_index[(d, c)]: 1.0 for c in g.columns}, 1.0, 1.0))
+        rows.append(({index[("y", d, c)]: 1.0 for c in g.columns}, 1.0, 1.0))
     for g in groups:
         for c in g.columns:
-            rows.append(({y_index[(d, c)]: 1.0 for d in g.identities}, float(b), float(b)))
+            rows.append(({index[("y", d, c)]: 1.0 for d in g.identities}, float(b), float(b)))
     for g, d in ids:
         for c in g.columns:
             for S in first[c]:
-                row = {z_index[(d, c, S, gw)]: 1.0 for gw, _ in gateways[S]}
-                row[y_index[(d, c)]] = -1.0
+                row = {index[("z", d, c, S, gw)]: 1.0 for gw, _ in send_gateways(S)}
+                row[index[("y", d, c)]] = -1.0
                 rows.append((row, 0.0, 0.0))
-    cap_rows: Dict[Tuple[int, Send, int], Dict[int, float]] = defaultdict(dict)
-    for (d, c, S, gw), j in z_index.items():
-        for e in _window(S):
-            cap_rows[(gw, S.fanout[0].via[0], e)][j] = 1.0 / S.span
+    for t in transits:
+        rows.append(({index[("n", t.key, h)]: 1.0 for h in landing_gpus[t.key]}, float(b),
+                     float(b)))
+        for T in t.forwards:
+            gws = [gw for gw, _cap in send_gateways(T)]
+            rows.append(({index[("f", t.key, T, gw)]: 1.0 for gw in gws}, float(b), float(b)))
+            if t.tight(T):
+                for h in sorted(set(gws) | set(landing_gpus[t.key])):
+                    row = {}
+                    if ("f", t.key, T, h) in index:
+                        row[index[("f", t.key, T, h)]] = 1.0
+                    if ("n", t.key, h) in index:
+                        row[index[("n", t.key, h)]] = -1.0
+                    rows.append((row, 0.0, 0.0))
+            else:
+                for gw in gws:
+                    row = {index[("r", t.key, T, gw)]: 1.0, index[("f", t.key, T, gw)]: -1.0}
+                    if ("n", t.key, gw) in index:
+                        row[index[("n", t.key, gw)]] = 1.0
+                    rows.append((row, 0.0, np.inf))
+
+    # Capacity: per (GPU, link, epoch), every use of the link by this cell.
     tol = snap_tolerance()
-    for (gw, nb, e), row in cap_rows.items():
-        S = next(S for S in gateways if S.fanout[0].via[0] == nb)
-        cap = _egress_epoch_capacity(_leg(S, S.fanout[0], mapping), [gw], mapping, fine_topology,
-                                     epoch_duration)[gw]
-        rows.append((row, -np.inf, cap - egress_ledger.get((gw, nb, e), 0.0) + tol))
+    load: Dict[Tuple[str, int, int, int], Dict[int, float]] = defaultdict(dict)
+    caps: Dict[Tuple[str, int, int, int], float] = {}
+
+    def charge(kind, gpu, nb, e, j, amount, leg, egress):
+        key = (kind, gpu, nb, e)
+        load[key][j] = load[key].get(j, 0.0) + amount
+        if key not in caps:
+            measure = _egress_epoch_capacity if egress else _ingress_epoch_capacity
+            caps[key] = measure(leg, [gpu], mapping, fine_topology, epoch_duration)[gpu]
+
+    for key, j in index.items():
+        if key[0] == "z":
+            S, gw = key[3], key[4]
+        elif key[0] == "f":
+            S, gw = key[2], key[3]
+        else:
+            continue
+        leg = _leg(S, S.fanout[0], mapping)
+        for e in _window(S):
+            charge("out", gw, leg.egress_neighbor, e, j, 1.0 / S.span, leg, egress=True)
+    for t in transits:
+        for h in landing_gpus[t.key]:
+            charge("in", h, t.leg.ingress_neighbor, t.leg.arrival_epoch, index[("n", t.key, h)],
+                   1.0 / t.leg.occupancy, t.leg, egress=False)
+    for key, row in load.items():
+        rows.append((row, -np.inf, caps[key] + tol))
 
     A = lil_matrix((len(rows), n))
     lb, ub = np.empty(len(rows)), np.empty(len(rows))
@@ -324,25 +477,103 @@ def _solve_integral_assignment(cell: int, groups: Sequence[MilpGroup], columns: 
             A[r, j] = a
         lb[r], ub[r] = lo, hi
     res = milp(cost, constraints=LinearConstraint(A.tocsr(), lb, ub),
-               integrality=np.ones(n), bounds=Bounds(0, 1))
+               integrality=np.array(integer, dtype=int), bounds=Bounds(0, np.array(upper)))
     if not res.success:
         raise RuntimeError(
-            f"cell {cell}: integral identity assignment infeasible ({res.message}). The MILP's "
-            f"sends need more of some gateway's per-epoch uplink than it has -- the coarse link "
-            f"aggregates fine uplinks, and no whole-identity split of the bundles fits them.")
+            f"cell {cell}: no placement of its sends on its GPUs ({res.message}). The MILP's "
+            f"sends need more of some GPU's per-epoch uplink or downlink than it has: the coarse "
+            f"links aggregate the fine ones, and no whole-identity split fits them. For copies "
+            f"sent in a chunk's arrival epoch that is the packing the MILP's same-epoch copy rule "
+            f"(teccl/solvers/forward_copies.py) should have enforced.")
     x = res.x
-    if np.any(np.minimum(np.abs(x), np.abs(x - 1)) > 1e-6):
-        raise AssertionError(f"cell {cell}: integral assignment returned non-0/1 values")
+    int_idx = np.array(integer, dtype=bool)
+    if np.any(np.abs(x[int_idx] - np.round(x[int_idx])) > 1e-6):
+        raise AssertionError(f"cell {cell}: placement MIP returned fractional values")
 
-    out: Dict[Identity, Tuple[int, Dict]] = {}
-    for (d, c), j in y_index.items():
-        if x[j] > 0.5:
-            out[d] = (c, {})
-    for (d, c, S, gw), j in z_index.items():
-        if x[j] > 0.5:
-            assert out[d][0] == c
-            out[d][1][S] = gw
-    return out
+    picks: Dict[Identity, Tuple[int, Dict]] = {}
+    landings: Dict[Tuple[int, int], Dict[int, int]] = defaultdict(dict)
+    forwards: Dict[Tuple[Tuple[int, int], Send], Dict[int, int]] = defaultdict(dict)
+    for key, j in index.items():
+        if key[0] == "y" and x[j] > 0.5:
+            picks[key[1]] = (key[2], {})
+    for key, j in index.items():
+        count = int(round(x[j])) if integer[j] else 0
+        if key[0] == "z" and count:
+            _z, d, c, S, gw = key
+            assert picks[d][0] == c
+            picks[d][1][S] = gw
+        elif key[0] == "n" and count:
+            landings[key[1]][key[2]] = count
+        elif key[0] == "f" and count:
+            forwards[(key[1], key[2])][key[3]] = count
+    return _CellPlacement(picks=picks, landings=dict(landings), forwards=dict(forwards))
+
+
+def _label_identities(chosen, transits: Dict[int, List[_Transit]],
+                      placements: Dict[int, _CellPlacement], columns: Columns, targets
+                      ) -> Dict[tuple, int]:
+    """Name the identities the placements counted: for every column, in causal order, which of
+    its identities lands on which GPU of each cell it reaches, and which GPU each forward sends
+    each identity from. Returns `decided` for _place_column: (d, S) -> sender GPU of a forward,
+    (d, S, branch) -> landing GPU.
+
+    A forward in the arrival epoch sends each identity from where it landed (the counts are equal
+    per GPU, which the MIP enforced). A later forward fills its per-GPU counts with the identities
+    already on each GPU first, so the relays are the ones the MIP paid for. A landing gives the GPUs
+    that want an identity to it where the counts allow (a cheapest assignment over the slots)."""
+    from scipy.optimize import linear_sum_assignment
+
+    members: Dict[Tuple[int, int], List[Identity]] = defaultdict(list)
+    for d, (g, c, _gws) in chosen.items():
+        members[(g.cell, c)].append(d)
+    by_key = {(V, t.key): t for V, ts in transits.items() for t in ts}
+    decided: Dict[tuple, int] = {}
+    for key, sends in sorted(columns.items()):
+        ids = sorted(members.get(key, []))
+        at: Dict[int, Dict[Identity, int]] = {}
+        for S in sends:
+            U = S.sender
+            if U != key[0]:
+                t = by_key[(U, key)]
+                counts = dict(placements[U].forwards.get((key, S), {}))
+                here = at[U]
+                if t.tight(S):
+                    for d in ids:
+                        if counts.get(here[d], 0) <= 0:
+                            raise AssertionError(
+                                f"column {key}: cell {U} forwards in the arrival epoch from GPUs "
+                                f"{counts} but identity {d} landed on {here[d]}")
+                        counts[here[d]] -= 1
+                        decided[(d, S)] = here[d]
+                else:
+                    rest = []
+                    for d in ids:                              # co-located first
+                        if counts.get(here[d], 0) > 0:
+                            counts[here[d]] -= 1
+                            decided[(d, S)] = here[d]
+                        else:
+                            rest.append(d)
+                    slots = [gw for gw, k in sorted(counts.items()) for _ in range(k)]
+                    if len(slots) != len(rest):
+                        raise AssertionError(f"column {key}: forward {S} has {len(slots)} free "
+                                             f"slots for {len(rest)} identities")
+                    for d, gw in zip(rest, slots):
+                        decided[(d, S)] = gw
+            for i, br in enumerate(S.fanout):
+                V = br.receiver
+                counts = placements[V].landings.get(key, {})
+                slots = [h for h, k in sorted(counts.items()) for _ in range(k)]
+                if len(slots) != len(ids):
+                    raise AssertionError(f"column {key}: {len(ids)} identities but {len(slots)} "
+                                         f"landing slots at cell {V}")
+                miss = np.array([[0.0 if h in targets.get((d, V), ()) else 1.0 for h in slots]
+                                 for d in ids])
+                rows, cols = linear_sum_assignment(miss)
+                at[V] = {}
+                for r, s_ in zip(rows, cols):
+                    at[V][ids[r]] = slots[s_]
+                    decided[(ids[r], S, i)] = slots[s_]
+    return decided
 
 
 def _forward_room(send: Send, mapping, fine_topology, epoch_duration, egress_ledger) -> Dict[int, float]:
@@ -518,9 +749,11 @@ def lower_integral(columns: Columns, demand: PreservingDemand, mapping: Hierarch
     gateway), lay every column's sends onto real GPUs, and build the child problems.
 
     Volumes are whole identities throughout, so the level never refines (Q == 1) and never snaps:
-    the result is in the level's own scale. Every first send's gateway is committed to the egress
-    ledger BEFORE anything is placed, so a cell's forwarded sends (its transit role) see the room
-    its own data already uses on each uplink.
+    the result is in the level's own scale. Three steps: one placement MIP per cell for everything
+    the cell does on its own links (`_solve_cell_placement`: its columns' identities and first-send
+    gateways, the GPUs every arriving column lands on and every forward leaves from); naming the
+    identities those counts stand for (`_label_identities`); and emitting each column's Sends and
+    intra-cell demands (`_place_column`, with every choice already decided).
     """
     _id_sets, targets = identity_sets(fine_demand, mapping, relabel=relabel)
     egress_ledger: Dict[Tuple[int, int, int], float] = {}
@@ -534,23 +767,23 @@ def lower_integral(columns: Columns, demand: PreservingDemand, mapping: Hierarch
     by_cell: Dict[int, List[MilpGroup]] = defaultdict(list)
     for g in demand.groups:
         by_cell[g.cell].append(g)
+    transits = _transits(columns, mapping)
+    group_of = {(g.cell, c): g for g in demand.groups for c in g.columns}
+    placements = {cell: _solve_cell_placement(cell, by_cell.get(cell, []), transits.get(cell, []),
+                                              columns, demand.b, targets, mapping, fine_topology,
+                                              epoch_duration, group_of)
+                  for cell in sorted(set(by_cell) | set(transits))}
     chosen: Dict[Identity, Tuple[MilpGroup, int, Dict]] = {}
-    for cell in sorted(by_cell):
-        picks = _solve_integral_assignment(cell, by_cell[cell], columns, demand.b, targets, mapping,
-                                           fine_topology, epoch_duration, egress_ledger)
-        for g in by_cell[cell]:
+    for cell, groups in by_cell.items():
+        for g in groups:
             for d in g.identities:
-                c, gws = picks[d]
+                c, gws = placements[cell].picks[d]
                 chosen[d] = (g, c, gws)
-                for S, gw in gws.items():
-                    _commit_send(S, gw, d, mapping, fine_topology, epoch_duration, egress_ledger,
-                                 tol)
-    # Every column's tight transit landings first, then slack ones, then ordinary (_place_column).
-    decided: Dict[tuple, int] = {}
-    for phase in (TIGHT, SLACK, ORDINARY):
-        for d, (g, c, gws) in chosen.items():
-            holder = g.holders[d] if holder_of is not None else d[0]
-            _place_column(d, holder, columns[(g.cell, c)], gws, targets, mapping, fine_topology,
-                          epoch_duration, ingress_ledger, egress_ledger, tol, result, decided, phase)
+    decided = _label_identities(chosen, transits, placements, columns, targets)
+    for d, (g, c, gws) in chosen.items():
+        holder = g.holders[d] if holder_of is not None else d[0]
+        _place_column(d, holder, columns[(g.cell, c)], gws, targets, mapping, fine_topology,
+                      epoch_duration, ingress_ledger, egress_ledger, tol, result, decided,
+                      ORDINARY)
     return finish_resolution(result, mapping, fine_demand, fine_topology, epoch_duration,
                              relabel=relabel)

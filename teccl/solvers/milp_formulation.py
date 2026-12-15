@@ -776,20 +776,49 @@ class MILPFormulation(BaseFormulation):
 
             Exact per pair, not a per-cell 1-or-2 dwell, because the buffer is binary and its
             recurrence admits at most one arrival -- "the in-link the chunk came on" is well defined.
-            A pair whose B(i,j) is every in-neighbour is skipped: there the row is implied by the
-            buffer recurrence itself. Topologies without `forward_bridges` (every flat run) get none.
+            Topologies without `forward_bridges` (every flat run) get none.
+
+            MULTI-COPY SENDS (send_bound > 1: no switch copy on the path, so the cell sends one
+            unicast per receiver). In the arrival epoch the chunk sits on its landing GPU only, so
+            every copy sent then leaves from that GPU, and without a rule for it the coarse model
+            reads the cell's uplinks as one pool: on pod_tapered_256gpu nocopy (switch_copy [false,
+            false]) a relay host sent a bundle 2-4 times in the epoch it landed (100 of 189 such
+            forwards on 4 pods x 2 racks x 2 hosts), and milp_routing.lower_integral refused the
+            schedule. The copies are a bin packing over the out-link's GPUs (teccl/solvers/
+            forward_copies.py), modelled exactly where hierarchy.abstract found a forwarding POOL
+            for the pair (topology.forward_pools: the bridged in-links land on every GPU that owns
+            the out-link) and its sends hold the link one epoch:
+
+                flow[s][i][j][c][k] <= U * buffer[s][i][c][k-1] + A + sum_{t=2..T} (t - 1) * u_t
+                sum_t u_t <= A,      A = sum_{h in B(i,j)} arrival(h -> i, k),   U = send_bound
+
+            u_t in {0,1} says the chunk leaves in its arrival epoch as t copies (1 needs no
+            variable), T = min(U, the largest GPU's identities per epoch). Per (i, j, k), each u_t
+            puts b = topology.chunk_factor items of size t on the pool, covered by patterns:
+
+                b * sum_{s,c} u_t <= sum_p count_p(t) * x_p  (t >= 2),   sum_p x_p <= pool GPUs
+
+            A one-GPU pool needs no rows (its capacity row is the packing), so it gets A * U. A
+            pair without a pool, or whose sends can hold the link several epochs, keeps one copy:
+            A alone. A pair whose B(i,j) is every in-neighbour and whose sends carry one copy (U =
+            1) is skipped: there the row is implied by the buffer recurrence itself.
         """
         bridges = getattr(self.topology, "forward_bridges", None)
         if not bridges:
             return
+        pools = getattr(self.topology, "forward_pools", None) or {}
+        b = int(getattr(self.topology, "chunk_factor", 1))
         start = time.time()
         added = 0
+        self.forward_copy_rules: Dict[Tuple[int, int], str] = {}
         for (i, j), bridged in sorted(bridges.items()):
             if self.topology.capacity[i][j] <= 0:
                 continue
             in_nbrs = {h for h in self.nodes if self.topology.capacity[h][i] > 0}
-            if in_nbrs <= set(bridged):
-                continue
+            all_bridged = in_nbrs <= set(bridged)
+            rule, patterns, largest = self._same_epoch_rule(i, j, pools.get((i, j)))
+            self.forward_copy_rules[(i, j)] = rule
+            by_size = defaultdict(lambda: defaultdict(gp.LinExpr))     # k -> t -> sum of u_t
             for s, c, k in product(self.sources, self.chunks, self.epochs):
                 if s == i or k == 0:
                     # the source's own data is native (nothing is forwarded), and at k = 0 a
@@ -798,15 +827,68 @@ class MILPFormulation(BaseFormulation):
                 out = self.flow[s][i][j][c][k]
                 if not isinstance(out, gp.Var):
                     continue
-                rhs = gp.LinExpr(self.buffer[s][i][c][k - 1])
+                copies = self.send_bound(s, i, j, c, k)
+                if all_bridged and copies <= 1:
+                    continue
+                arrival = gp.LinExpr()
                 for h in sorted(bridged & in_nbrs):
-                    arrival = self._arrival_flow(s, h, i, c, k)
-                    if arrival is not None:
-                        rhs.add(arrival)
-                self.model.addConstr(
-                    out <= rhs, name="fwd_dwell_s_%d_i_%d_j_%d_c_%d_k_%d" % (s, i, j, c, k))
+                    term = self._arrival_flow(s, h, i, c, k)
+                    if term is not None:
+                        arrival.add(term)
+                rhs = gp.LinExpr(copies, self.buffer[s][i][c][k - 1])
+                tag = "s_%d_i_%d_j_%d_c_%d_k_%d" % (s, i, j, c, k)
+                if rule == "one GPU":
+                    rhs.add(arrival, copies)
+                elif rule == "patterns" and min(copies, largest) >= 2:
+                    rhs.add(arrival)
+                    chosen = gp.LinExpr()
+                    for t in range(2, min(copies, largest) + 1):
+                        u = self.model.addVar(vtype=GRB.BINARY, name=f"fwd_copies_{tag}_t_{t}")
+                        rhs.add(u, t - 1)
+                        chosen.add(u)
+                        by_size[k][t].add(u)
+                    self.model.addConstr(chosen <= arrival, name=f"fwd_copies_once_{tag}")
+                else:
+                    rhs.add(arrival)
+                self.model.addConstr(out <= rhs, name=f"fwd_dwell_{tag}")
                 added += 1
+            for k, sizes in sorted(by_size.items()):
+                x = {n: self.model.addVar(vtype=GRB.INTEGER, lb=0, ub=count,
+                                          name=f"fwd_pattern_i_{i}_j_{j}_k_{k}_p_{n}")
+                     for n, (_cap, count, _p) in enumerate(patterns)}
+                for cap in sorted({cap for cap, _n, _p in patterns}):
+                    count = next(n for c2, n, _p in patterns if c2 == cap)
+                    self.model.addConstr(
+                        gp.quicksum(x[n] for n, (c2, _c, _p) in enumerate(patterns) if c2 == cap)
+                        <= count, name=f"fwd_pattern_gpus_i_{i}_j_{j}_k_{k}_c_{cap}")
+                for t, used in sorted(sizes.items()):
+                    self.model.addConstr(
+                        b * used <= gp.quicksum(p.count(t) * x[n]
+                                                for n, (_c, _g, p) in enumerate(patterns)),
+                        name=f"fwd_pattern_cover_i_{i}_j_{j}_k_{k}_t_{t}")
         logging.debug(f'Added {added} forward-dwell constraints in {time.time() - start}')
+
+    def _same_epoch_rule(self, i: int, j: int, pool) -> Tuple[str, list, int]:
+        """How many copies cell i may send over i -> j in a chunk's arrival epoch
+        (forward_dwell_constraints): ("one copy", [], 1), ("one GPU", [], 0) -- as many as the
+        send carries -- or ("patterns", [(capacity, GPUs, pattern)], largest size)."""
+        from teccl.solvers.forward_copies import bin_patterns, pool_bins
+        if not pool:
+            return "one copy", [], 1
+        if self._paced(i, j):
+            single_epoch = self.pace_classes(i, j) == [0]
+        else:
+            single_epoch = self.get_beta_num_back(i, j) == 0
+        bins = pool_bins(pool, self.epoch_duration) if single_epoch else None
+        if bins is None:
+            return "one copy", [], 1
+        if sum(bins.values()) == 1:
+            return "one GPU", [], 0
+        largest = max(bins)
+        patterns = bin_patterns(bins, largest)
+        if patterns is None:
+            return "one copy", [], 1
+        return "patterns", patterns, largest
 
     def capacity_constraints(self) -> None:
         logging.debug(f'Adding capacity constraints')

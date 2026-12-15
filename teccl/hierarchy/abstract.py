@@ -57,6 +57,10 @@ class CoarseTopology(Topology):
         self._c_equivalent_node_indices = equivalent_node_indices
         self._c_node_per_chassis = node_per_chassis
         super().__init__(topo_input)
+        # Fine identities per coarse chunk: 1 until a level fuses chunks (rescale_to_chunk). The
+        # MILP's same-epoch forward rule (MILPFormulation.forward_dwell_constraints) reads it as b,
+        # the identities one column carries.
+        self.chunk_factor = 1
 
     def construct_topology(self, topo_input: TopologyParams) -> None:
         self.capacity = self._c_capacity
@@ -97,6 +101,7 @@ class CoarseTopology(Topology):
         g = int(g)
         if g == 1:
             return
+        self.chunk_factor *= g
         n = len(self.capacity)
         for i in range(n):
             for j in range(n):
@@ -161,6 +166,9 @@ def abstract(topology: Topology) -> Tuple[CoarseTopology, HierarchyMapping]:
     # assume that -- see forward_bridges below.
     ingress_owner: Dict[Tuple[int, int], set] = defaultdict(set)   # (cell, from) -> landing gpus
     egress_owner: Dict[Tuple[int, int], set] = defaultdict(set)    # (cell, to)   -> sending gpus
+    # The same, with each GPU's fine capacity on that link (chunks/s): forward_pools below.
+    ingress_cap: Dict[Tuple[int, int], Dict[int, float]] = defaultdict(lambda: defaultdict(float))
+    egress_cap: Dict[Tuple[int, int], Dict[int, float]] = defaultdict(lambda: defaultdict(float))
 
     cell_gpus = {cid: set(cell.gpus) for cid, cell in coarse_cells.items()}
 
@@ -185,8 +193,10 @@ def abstract(topology: Topology) -> Tuple[CoarseTopology, HierarchyMapping]:
                 if u not in boundary_gpu[(cu, cv)]:
                     boundary_gpu[(cu, cv)].append(u)
                 egress_owner[(cu, cv)].add(u)
+                egress_cap[(cu, cv)][u] += cap
             if cv in cell_gpus and v in cell_gpus[cv]:
                 ingress_owner[(cv, cu)].add(v)
+                ingress_cap[(cv, cu)][v] += cap
 
     # --- switches, symmetry, passives on the coarse graph ------------------
     coarse_switch_indices = [
@@ -292,6 +302,32 @@ def abstract(topology: Topology) -> Tuple[CoarseTopology, HierarchyMapping]:
             in_nb for (c2, in_nb), landers in ingress_owner.items()
             if c2 == cell and landers & senders)
     coarse.forward_bridges = forward_bridges
+
+    # Forwarding POOLS, per (cell, out-neighbour): the GPUs that own the out-link, when every
+    # bridged in-neighbour lands on all of them and bridges to no other out-link. Then a chunk that
+    # arrives over a bridged in-link can land on any GPU of the pool, and its re-sends in the epoch
+    # it arrives all leave from that one GPU: a bin packing over the pool's uplinks, which
+    # MILPFormulation.forward_dwell_constraints models exactly (same-epoch copies). Each entry maps
+    # gpu -> (uplink capacity, the least of its downlink capacities from the bridged in-links), in
+    # fine chunks/s. Pairs without an entry keep the one-copy rule.
+    out_links: Dict[int, List[int]] = defaultdict(list)
+    for (cell, out_nb) in egress_owner:
+        out_links[cell].append(out_nb)
+    forward_pools: Dict[Tuple[int, int], Dict[int, Tuple[float, float]]] = {}
+    for (cell, out_nb), owners in egress_owner.items():
+        bridged = forward_bridges[(cell, out_nb)]
+        if not bridged:
+            continue
+        exclusive = all(
+            not (ingress_owner[(cell, h)] & egress_owner[(cell, other)])
+            for h in bridged for other in out_links[cell] if other != out_nb)
+        covering = all(owners <= ingress_owner[(cell, h)] for h in bridged)
+        if exclusive and covering:
+            forward_pools[(cell, out_nb)] = {
+                gpu: (egress_cap[(cell, out_nb)][gpu],
+                      min(ingress_cap[(cell, h)][gpu] for h in bridged))
+                for gpu in sorted(owners)}
+    coarse.forward_pools = forward_pools
 
     mapping = HierarchyMapping(
         fine_to_coarse=fine_to_coarse,
