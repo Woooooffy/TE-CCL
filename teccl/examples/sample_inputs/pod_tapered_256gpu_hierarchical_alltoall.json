@@ -1,0 +1,46 @@
+{
+    "_comment": "Hierarchical AllToAll LP on pod_tapered_256gpu: the settings of the fork's rail_optimized_256gpu_dual_plane_hierarchical_alltoall.json (formulation 2, no switch copy, LEXICOGRAPHIC objective, symmetry, Gurobi 5 h, num_epochs -1 so the LP adds epochs until it is feasible), with the root epoch re-pinned for this fabric's binding cut.",
+    "_expected": "chunk_size = 1 GB per (src, dst) pair. The AGGREGATION cut binds: a pod's 64 GPUs each send 192 GB to the other 3 pods, 12288 GB over the pod's 8 x 400 Gbps = 400 GB/s of aggregation uplink = 30.72 s (both aggregation switches together: 49152 GB over 1600 GB/s, the same). Every other cut is about 6x looser: a GPU port 248 GB / 50 GB/s = 4.96 s, a host 1984 GB / 400 GB/s = 4.96 s, a rack 3840 GB / 800 GB/s = 4.8 s. So T* >= 30.72 s.",
+    "_epoch_note": "epoch_duration is PINNED to 10.24 s at the root only ([USER_INPUT, FASTEST_LINK] / [10.24, -1]; deeper levels derive their own), as the rail256 input pins 1.24 s. 10.24 s puts the 30.72 s bound on 3 whole epochs, the rail256 run's count, keeping the root LP that size. FASTEST_LINK at the root would give 2048 GB (a host's send buffer) / 400 GB/s (the host's coarse link) = 5.12 s, which also divides the bound (6 epochs) at twice the root size.",
+    "TopologyParams": {
+        "topo_file": "teccl/topologies/pod_tapered_256gpu.topo",
+        "name": "PodTapered256",
+        "chassis": 1,
+        "chunk_size": 1
+    },
+    "GurobiParams": {
+        "time_limit": 5,
+        "feasibility_tol": 1e-05,
+        "optimality_tol": 1e-05,
+        "output_flag": 1,
+        "log_file": "_pod_tapered_256gpu_alltoall",
+        "log_to_console": 0,
+        "method": -1,
+        "crossover": -1
+    },
+    "InstanceParams": {
+        "collective": 2,
+        "formulation": 2,
+        "switch_copy": false,
+        "num_chunks": 1,
+        "epoch_type": [
+            3,
+            1
+        ],
+        "epoch_duration": [
+            10.24,
+            -1
+        ],
+        "epoch_multiplier": 1,
+        "num_epochs": -1,
+        "alpha_threshold": 0.1,
+        "switch_pipeline": true,
+        "symmetry": true,
+        "objective_type": 6,
+        "solution_method": 1,
+        "hierarchical": true,
+        "hierarchy_prefix": "pod_tapered_256gpu_alltoall_epochs",
+        "hierarchy_side_outputs": true,
+        "schedule_output_file": "Schedules/pod_tapered_256gpu_alltoall_flat.json"
+    }
+}
