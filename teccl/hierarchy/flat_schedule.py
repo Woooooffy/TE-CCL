@@ -384,21 +384,40 @@ def assert_link_capacity(records: Sequence[Send], fine_topology: Topology, delta
     port, so a port link at delta carries one chunk per round. Checking per fine epoch rather than
     per coarse epoch is what keeps the check meaningful for records that do not sit on band edges
     (after `retime.left_shift`); for records that do, the two agree.
+
+    A record holds each link over ONE contiguous window at a constant `volume / span`, so a link's
+    load is piecewise constant and changes only at window edges. The check sweeps those edges
+    instead of visiting every fine epoch: its cost is the number of (record, link) pairs, not that
+    times the span. The span is what made the per-epoch form slow -- a network send holds its links
+    for a whole coarse epoch, ~18K fine epochs on pod_tapered_256gpu's 10.24 s epoch, which was 6.4
+    billion additions and ~29 minutes of a 31-minute alltoall solve.
     """
     budget = link_budget(fine_topology, delta, scale)
-    load: Dict[Tuple[int, int, int], float] = defaultdict(float)
+    # link -> fine epoch -> change in load starting at that epoch
+    edges: Dict[Tuple[int, int], Dict[int, float]] = defaultdict(lambda: defaultdict(float))
     for r in records:
         per_epoch = r.volume / r.span
-        for (a, b), window in link_windows(r).items():
-            for e in window:
-                load[(a, b, e)] += per_epoch
-    over = [(a, b, k, round(v, 4), round(budget((a, b)), 4))
-            for (a, b, k), v in sorted(load.items())
-            if v > budget((a, b)) * (1 + 1e-9) + 1e-12]
-    if over:
+        for link, window in link_windows(r).items():
+            if window:
+                edges[link][window.start] += per_epoch
+                edges[link][window.stop] -= per_epoch
+    over_pairs = 0
+    over = []   # the first few (link, fine epoch) pairs over capacity, in (src, dst, epoch) order
+    for (a, b), change in sorted(edges.items()):
+        cap = budget((a, b))
+        limit = cap * (1 + 1e-9) + 1e-12
+        points = sorted(change)
+        load = 0.0
+        for start, stop in zip(points, points[1:]):
+            load += change[start]
+            if load > limit:
+                over_pairs += stop - start
+                over += [(a, b, k, round(load, 4), round(cap, 4))
+                         for k in range(start, min(stop, start + 6 - len(over)))]
+    if over_pairs:
         raise AssertionError(
-            f"fine link oversubscribed on {len(over)} (link, fine epoch) pairs "
-            f"[(src, dst, epoch, chunks, capacity)]: {over[:6]}")
+            f"fine link oversubscribed on {over_pairs} (link, fine epoch) pairs "
+            f"[(src, dst, epoch, chunks, capacity)]: {over}")
 
 
 def shipped_records(records: Sequence[Send],

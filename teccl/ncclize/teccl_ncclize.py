@@ -1780,7 +1780,7 @@ def _build_collective(collective_name, num_nodes, root_dense, participants=None)
         f"No taccl collective mapping for {collective_name!r}")
 
 
-def _build_port_qualifier(schedule, topology, lp_format):
+def _build_port_qualifier(schedule, topology, lp_format, multicast=True):
     """Run the post-solve port split and return (qualify, assignment), or (None, None).
 
     Returns None unless the topology actually declares a multi-port link, so every topology
@@ -1797,20 +1797,39 @@ def _build_port_qualifier(schedule, topology, lp_format):
     The capacity assert runs before anything is emitted: if the split cannot fit the schedule
     onto real ports, that is a fact about the topology and the solve, and it should stop the
     emission rather than silently produce a program that overruns a port.
+
+    With `multicast` (the default, as build_algorithm emits), a multicast send is ONE
+    transmission: its branches stay out of the packing and its tree is charged once per link
+    (port_split.tree_loads). With multicast=False every branch is its own unicast send, so every
+    "7-Flows" line is a load of its own, as before.
+
+    A reduction ("11-Reduces") has no "7-Flows": its legs stand in for them
+    (port_split.reduce_flow_lines), with an in-switch reduction's legs one tree like a multicast
+    send's branches (`multicast` is parse_reduces' `merge`). Its legs carry whole chunks, so the
+    grid has no subdivision.
     """
     if topology is None or not getattr(topology, 'ports', None):
         return None, None
     try:                                  # sibling module; this file runs both as a script
         from port_split import (Flow, assign_ports, assert_port_capacity,   # noqa: E402
-                                flow_loads, occupancy_grid)
+                                flow_loads, multicast_branch_keys, occupancy_grid,
+                                reduce_flow_lines, tree_loads)
     except ImportError:                   # ... and as part of the teccl package
         from teccl.ncclize.port_split import (Flow, assign_ports, assert_port_capacity,
-                                              flow_loads, occupancy_grid)
+                                              flow_loads, multicast_branch_keys,
+                                              occupancy_grid, reduce_flow_lines, tree_loads)
 
+    if '11-Reduces' in schedule:
+        schedule = dict(schedule, **{'7-Flows': reduce_flow_lines(schedule)})
+        lp_format = False
     subdivision = _compute_subdivision(schedule) if lp_format else 1
-    loads = flow_loads(schedule, occupancy_grid(schedule, subdivision))
+    grid = occupancy_grid(schedule, subdivision)
+    skip = multicast_branch_keys(schedule) if multicast else frozenset()
+    trees = tree_loads(schedule, grid, topology.port_count) if multicast else {}
+    loads = flow_loads(schedule, grid, skip=skip)
     assignment = assign_ports(loads, topology.port_count, topology.port_capacity)
-    assert_port_capacity(loads, assignment, topology.port_count, topology.port_capacity)
+    assert_port_capacity(loads, assignment, topology.port_count, topology.port_capacity,
+                         trees=trees)
 
     def qualify(src_raw, dst_raw, path_key, origin, chunk, epoch):
         """The path key for one send: its SUBFLOW's key, or the route unchanged.
@@ -1864,13 +1883,8 @@ def build_algorithm(schedule, name='teccl', topology=None, multicast=True):
     # own flat format.
     collective_name = detect_collective(schedule)
     lp_format = is_lp_format(schedule)
-    if '11-Reduces' in schedule:
-        # The port split is computed from "7-Flows", which a reduction does not have.
-        if topology is not None and getattr(topology, 'ports', None):
-            raise NotImplementedError('port-split links are not supported for reductions yet')
-        port_qualify = None
-    else:
-        port_qualify, _port_assignment = _build_port_qualifier(schedule, topology, lp_format)
+    port_qualify, _port_assignment = _build_port_qualifier(schedule, topology, lp_format,
+                                                              multicast=multicast)
 
     # With a real topology in hand, keep the GPUs' ORIGINAL indices as rank ids instead of
     # densifying over the ids the schedule happens to mention. That matters as soon as some GPUs

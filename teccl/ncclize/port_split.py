@@ -278,11 +278,96 @@ def occupancy_grid(schedule: dict, subdivision: int = 1) -> Grid:
     return Grid(g, spans, chunk, delta, subdivision, bounds)
 
 
-def flow_loads(schedule: dict, grid: Optional[Grid] = None) -> List[FlowLoad]:
+def _multicast_records(schedule: dict) -> List[dict]:
+    """The "10-Sends" records with more than one branch: each is ONE transmission that switches
+    copy to every receiver (multicast_output_design.md). "7-Flows" lists it once per branch."""
+    return [r for r in schedule.get('10-Sends', ()) if len(r['branches']) > 1]
+
+
+def _merge_records(schedule: dict) -> List[dict]:
+    """The "11-Reduces" records with more than one leg: an in-switch reduction, whose legs meet
+    at reducing switches and leave them as ONE stream (reduction_design.md 8.3)."""
+    return [r for r in schedule.get('11-Reduces', ()) if len(r['legs']) > 1]
+
+
+def _line(chunk, origin, src, dst, epoch, rate, via) -> str:
+    return (f"Chunk {chunk} from {origin} traveled over {src}->{dst} with volume 1 in epoch {epoch}"
+            + (f" at rate {rate}" if rate else "")
+            + (f" via switches {'->'.join(map(str, via))}" if via else ""))
+
+
+def reduce_flow_lines(schedule: dict) -> List[str]:
+    """"7-Flows" lines for a reduction schedule, which has none: one per leg of "11-Reduces",
+    from the contributor to the receiver, labelled by the shard (owner, chunk) and the leg's
+    epoch -- the (origin, chunk, epoch) address parse_reduces asks the qualifier with."""
+    return [_line(r['chunk'], r['from'], leg['from'], r['receiver'], leg['epoch'], r['rate'],
+                  leg['via'])
+            for r in schedule.get('11-Reduces', ()) for leg in r['legs']]
+
+
+def multicast_branch_keys(schedule: dict) -> frozenset:
+    """The flow lines that are a branch of a multicast send or a leg of an in-switch reduction,
+    as flow_loads keys them: neither is a load of its own (tree_loads)."""
+    keys = {(r['chunk'], r['from'], r['sender'], b['to'], r['epoch'], tuple(b['via']))
+            for r in _multicast_records(schedule) for b in r['branches']}
+    keys |= {(r['chunk'], r['from'], leg['from'], r['receiver'], leg['epoch'], tuple(leg['via']))
+             for r in _merge_records(schedule) for leg in r['legs']}
+    return frozenset(keys)
+
+
+def tree_loads(schedule: dict, grid: Optional[Grid] = None,
+               port_count: Optional[Callable[[int, int], int]] = None
+               ) -> Dict[Tuple[Link, int], float]:
+    """(link, grid epoch) -> rate of the trees, each link of a tree charged ONCE.
+
+    A multicast is one transmission: the sender's uplink, and every link its branches share,
+    carries it once, not once per receiver -- the count the solve's own capacity check
+    (flat_schedule.assert_link_capacity) and the emission (parse_sends) both use. Counted per
+    "7-Flows" line instead, a rail-leaf copy to 31 hosts charges the GPU's uplink 31 times. An
+    in-switch reduction is the mirror: its legs are separate streams up to the switch where they
+    merge, and one stream after it, so again every link of the tree carries it once.
+
+    A tree is never split across ports (parse_sends and parse_reduces refuse one that crosses a
+    multi-port link), so its load sits whole on one port of single-port links; given
+    `port_count`, a tree that crosses a multi-port link is refused here, before any packing,
+    with the same reason.
+    """
+    occ = grid or (lambda e, v, r: (e,))
+    trees = [(r, r['epoch'], {h for b in r['branches']
+                              for h in Flow(r['sender'], tuple(b['via']), b['to']).hops()})
+             for r in _multicast_records(schedule)]
+    trees += [(r, r['legs'][0]['epoch'], {h for leg in r['legs']
+                                          for h in Flow(leg['from'], tuple(leg['via']),
+                                                        r['receiver']).hops()})
+              for r in _merge_records(schedule)]
+    out: Dict[Tuple[Link, int], float] = defaultdict(float)
+    for r, epoch, hops in trees:
+        if port_count is not None:
+            split = sorted(h for h in hops if port_count(*h) > 1)
+            if split:
+                kind = "multicast send" if 'branches' in r else "in-switch reduction"
+                raise ValueError(
+                    f"{kind} {r} crosses multi-port link(s) {split}; splitting a tree across "
+                    f"cables is not supported (multicast_output_design.md section 5, "
+                    f"reduction_design.md 8.3)")
+        rate = float(r['rate'] or 0.0)
+        if not rate:              # unpaced: no occupancy, as flow_loads treats an unpaced line
+            continue
+        for e in occ(epoch, float(r.get('volume') or 1.0), rate):
+            for h in hops:
+                out[(h, e)] += rate
+    return dict(out)
+
+
+def flow_loads(schedule: dict, grid: Optional[Grid] = None,
+               skip: frozenset = frozenset()) -> List[FlowLoad]:
     """Group a schedule's "7-Flows" lines into flows, keeping each line as its own Piece.
 
     Piece identity is retained rather than summed away: it is what lets the fallback partition a
     flow among subflows at the granularity the emission can actually address.
+
+    `skip` (multicast_branch_keys) leaves out the branches of multicast sends: they are one
+    transmission each, never split across ports, and tree_loads accounts for them.
     """
     occ = grid or (lambda e, v, r: (e,))
     acc: Dict[Flow, Dict[Address, Piece]] = defaultdict(dict)
@@ -295,6 +380,8 @@ def flow_loads(schedule: dict, grid: Optional[Grid] = None) -> List[FlowLoad]:
         sw = m.group('switches')
         flow = Flow(src, tuple(int(x) for x in sw.split('->')) if sw else (), dst)
         epoch = int(m.group('epoch'))
+        if skip and (chunk, origin, src, dst, epoch, flow.switches) in skip:
+            continue
         rate = 0.0 if m.group('rate') is None else float(m.group('rate'))
         volume = float(m.group('volume') or 1.0)
         span = tuple(occ(epoch, volume, rate)) if rate else ()
@@ -612,12 +699,16 @@ RATE_REL_TOL = 1e-5
 def assert_port_capacity(loads: Sequence[FlowLoad], assignment: PortAssignment,
                          port_count: Callable[[int, int], int],
                          port_capacity: Callable[[int, int], float],
-                         rel_tol: float = RATE_REL_TOL) -> None:
+                         rel_tol: float = RATE_REL_TOL,
+                         trees: Optional[Dict[Tuple[Link, int], float]] = None) -> None:
     """Per PORT per epoch, the assigned rates must fit one port's bandwidth.
 
     The port-granular sibling of `flat_schedule.assert_link_capacity`, and the whole point of
     the pass: passing this is what certifies the split preserved the makespan, because every
     send still starts and finishes exactly where the solve put it.
+
+    `trees` (tree_loads) adds the multicast sends, once per link of each tree, on port 0: a tree
+    only crosses single-port links.
     """
     load: Dict[Tuple[Link, int, int], float] = defaultdict(float)
     for fl in loads:
@@ -627,6 +718,8 @@ def assert_port_capacity(loads: Sequence[FlowLoad], assignment: PortAssignment,
             for hop, q in zip(hops, ports):
                 for e in p.span:
                     load[(hop, q, e)] += p.rate
+    for (hop, e), r in (trees or {}).items():
+        load[(hop, 0, e)] += r
     over = []
     for (link, q, e), r in sorted(load.items()):
         cap = port_capacity(*link)

@@ -1,0 +1,44 @@
+{
+    "_comment": "NO NETWORK COMPUTE: pod_tapered_256gpu_hierarchical_allgather_milp_b4.json with switch_copy [false, false] -- no switch copies (multicast) at any level, every receiver gets its own unicast, so hosts relay instead -- and num_epochs 10 instead of 8. Without copies every extra receiver is a store-and-forward relay through a host, so the ingress bound's 8 epochs may not be reachable after rounding; LEXICOGRAPHIC puts makespan first, so a 10-epoch horizon still ends at 8 when 8 is feasible and only costs solve time. Everything else as in the base. The comparison point for in-network capability on pod256 (both transports); not a solve-time row. Base comment: Hierarchical MILP AllGather on pod_tapered_256gpu (teccl/topologies/pod_tapered_256gpu.topo: 4 pods x 4 racks x 2 hosts x 8 GPUs; rack switch 1:1, pod spine non-blocking, aggregation 8:1). The b2 input's settings (switch_copy [true, false], switch_no_drop, switch_pipeline, LEXICOGRAPHIC, symmetry false, Gurobi 6 h) with milp_chunking 4: one MILP chunk = 4 of a host's 8 identities, 2 per host, so a quarter of the b2 model (half the chunks, half the epochs). EPOCHS: SLOWEST_LINK; the slowest coarse link is a pod-spine <-> aggregation cable, 50 GB/s, so one 4 GB bundle on it is 0.08 s and every per-epoch capacity is whole: host <-> rack switch 8, rack switch <-> each pod spine 4, aggregation cable 1. Cuts: a host takes in 62 bundles at 8/epoch = 7.75 epochs; a pod takes in 48 once (switches copy) over 8 cables = 6; a rack 60 over 16/epoch = 3.75. num_epochs 8 IS the host-ingress bound, so the ingress count (MILPFormulation.ingress_earliest_epoch) puts the earliest finish at epoch 7, the last, and the makespan solve is a pure feasibility search (lexicographic.feasibility_tier: most of its limit to the pre-root NoRel search, no cuts). QUANTIZATION: 8 x 0.08 s = 0.64 s against the continuous 248 GB / 400 GB/s = 0.62 s, 1.032x, the same as b2. Why (2026-12-12): b2 (16 epochs, ~0.55M binaries) found no makespan incumbent in 6 h with the ingress bound and a 600 s NoRel search, which cut its phase-1 infeasibility from 781 to 230 and ran out; this is the regime of rail_optimized_256gpu_dual_plane b4 (8 epochs, host links ~97% full), whose makespan incumbent came at the root in 180 s.",
+    "TopologyParams": {
+        "topo_file": "teccl/topologies/pod_tapered_256gpu.topo",
+        "name": "PodTapered256",
+        "chassis": 1,
+        "chunk_size": 1
+    },
+    "GurobiParams": {
+        "time_limit": 6,
+        "output_flag": 1,
+        "log_to_console": 0,
+        "log_file": "_pod_tapered_256gpu_hierarchical_allgather_milp_b4_nocopy",
+        "mip_gap": 0.0001,
+        "mip_focus": 1,
+        "feasibility_tol": 0.0001,
+        "intfeas_tol": 0.0001,
+        "optimality_tol": 0.0001
+    },
+    "InstanceParams": {
+        "collective": 1,
+        "formulation": 1,
+        "num_chunks": 1,
+        "epoch_type": 2,
+        "epoch_multiplier": 1,
+        "epoch_duration": -1,
+        "num_epochs": 10,
+        "alpha_threshold": 0.1,
+        "switch_copy": [
+            false,
+            false
+        ],
+        "switch_pipeline": true,
+        "symmetry": false,
+        "switch_no_drop": true,
+        "objective_type": 6,
+        "solution_method": 1,
+        "hierarchical": true,
+        "hierarchy_prefix": "pod_tapered_256gpu_hierarchical_allgather_milp_b4_nocopy",
+        "hierarchy_side_outputs": true,
+        "schedule_output_file": "Schedules/pod_tapered_256gpu_hierarchical_allgather_milp_b4_nocopy_flat.json",
+        "milp_chunking": 4
+    }
+}

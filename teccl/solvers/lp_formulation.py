@@ -1040,14 +1040,15 @@ class LPFormulation(BaseFormulation):
                 key=lambda p: min(epoch for epoch, _ in p))
         return chunk_flow_paths
 
-    def get_flow_schedule(self) -> Tuple[List, Dict]:
-        full_flow_list, consumed = self.get_flows_and_consumes()
+    def _print_raw_solution(self, full_flow_list, consumed) -> None:
+        """Debug mode only: the raw continuous solver output, before the per-chunk decomposition.
 
-        # ===== TEMP DEBUG: raw continuous solver output (pre per-chunk decomposition) =====
-        # full_flow_list entries: (source_s, sender_i, receiver_j, volume, epoch_k)
-        #   == the solved value of variable f_s_i_j_k = flow[s][i][j][k].
-        #   Volume is CONTINUOUS and AGGREGATED over all chunks that share source s;
-        #   there is no chunk index here yet. dig_to_source() below splits it per chunk.
+        full_flow_list entries are (source_s, sender_i, receiver_j, volume, epoch_k), the solved
+        value of f_s_i_j_k = flow[s][i][j][k]. Volume is CONTINUOUS and AGGREGATED over all chunks
+        that share source s; there is no chunk index here yet. dig_to_source() splits it per chunk.
+        Every flow and consume variable is one line, so this is thousands of lines on a large
+        topology -- hence `debug` only.
+        """
         print("\n" + "=" * 78)
         print("RAW LP FLOW VARS  f_s_i_j_k = flow[source s][link i->j][epoch k]")
         print("(continuous volume, summed over all of source s's chunks; not yet per-chunk)")
@@ -1068,7 +1069,12 @@ class LPFormulation(BaseFormulation):
             for (s, k, vol) in sorted(consumed[d], key=lambda x: (x[0], x[1])):
                 print(f"   dest {d:>2}:  from source {s:>2}  epoch {k}  consumed = {vol}")
         print("=" * 78 + "\n")
-        # ===== END TEMP DEBUG =====
+
+    def get_flow_schedule(self) -> Tuple[List, Dict]:
+        full_flow_list, consumed = self.get_flows_and_consumes()
+
+        if self.user_input.instance.debug:
+            self._print_raw_solution(full_flow_list, consumed)
 
         # Remove pure circulations from the solved flow before decomposing it into paths.
         # The LP can add a same-epoch loop (e.g. a GPU sending a chunk into a cut-through
