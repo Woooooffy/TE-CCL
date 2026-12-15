@@ -756,6 +756,117 @@ def test_sub_flow_reaches_the_emitted_key():
     ok(f"a partitioned flow emits one key per subflow: {sorted(keys)}")
 
 
+def test_multicast_is_one_load_per_tree_link():
+    """A multicast send loads each link of its tree ONCE, not once per receiver.
+
+    "7-Flows" lists a multicast once per branch; counted per line, a rail-leaf copy to 31 hosts
+    charged the GPU's uplink 31 times (rail256 AllGather: 8448 (port, epoch) pairs "over"). Here
+    GPU 0 copies one chunk through switch 10 to GPUs 1, 2 and 3 at the uplink's full 50: the tree
+    fits; as three unicasts (multicast=False) it is 150 on the uplink and must be refused; a tree
+    that crosses a multi-port link is refused as parse_sends refuses it.
+    """
+    try:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        from teccl_ncclize import _build_port_qualifier
+    except ImportError as e:
+        print(f"  [SKIP] multicast load ({e})")
+        return
+    from teccl.ncclize.port_split import tree_loads
+
+    def schedule(via):
+        branches = [{"to": d, "via": via, "ready": 1} for d in (1, 2, 3)]
+        return {
+            '1-Epoch_Duration': 1.0, '9-Chunk_Size': 50.0,
+            '7-Flows': [f"Chunk 0 from 0 traveled over 0->{b['to']} with volume 1 in epoch 0 "
+                        f"at rate 50 via switches {'->'.join(map(str, via))}" for b in branches],
+            '10-Sends': [{"chunk": 0, "from": 0, "sender": 0, "epoch": 0, "span": 1, "rate": 50.0,
+                          "volume": 1.0, "branches": branches}],
+        }
+
+    class Stub:                       # GPUs 0-3 on switch 10; 10 <-> 11 is a 2-port bundle
+        ports = True
+        def port_count(self, i, j):
+            return 2 if {i, j} == {10, 11} else 1
+        def port_capacity(self, i, j):
+            return 50.0
+
+    s = schedule([10])
+    assert tree_loads(s) == {((0, 10), 0): 50.0, ((10, 1), 0): 50.0, ((10, 2), 0): 50.0,
+                             ((10, 3), 0): 50.0}, tree_loads(s)
+    qualify, _ = _build_port_qualifier(s, Stub(), lp_format=False)
+    assert qualify(0, 1, (10,), 0, 0, 0) == (10,)      # single-port route: key unchanged
+    try:
+        _build_port_qualifier(s, Stub(), lp_format=False, multicast=False)
+    except AssertionError as e:
+        assert "('0->10', 0, 0, 150.0, 50.0)" in str(e), e
+    else:
+        raise AssertionError("three unicasts at 50 on a 50 uplink were accepted")
+    try:
+        _build_port_qualifier(schedule([10, 11]), Stub(), lp_format=False)
+    except ValueError as e:
+        assert "multi-port" in str(e), e
+    else:
+        raise AssertionError("a tree across a 2-port bundle was accepted")
+    ok("a multicast tree loads each link once; as unicasts, once per receiver")
+
+
+def test_reduction_port_split_from_legs():
+    """A reduction has no "7-Flows"; the split reads its "11-Reduces" legs instead.
+
+    GPUs 1 and 2 sum a shard of owner 0 at switch 10, and the merged stream goes 10 -> 0 at the
+    link's full 50: one tree, so it fits. As two unicasts (merge off) the 10 -> 0 link carries both
+    partials, 100 on 50, and is refused. GPU 3's unicast leg to 0 through the 2-port bundle
+    10 <-> 11 (25 a port, so at 25) gets a port, and its key is port-qualified; a merge across that bundle is refused.
+    """
+    try:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        from teccl_ncclize import _build_port_qualifier
+    except ImportError as e:
+        print(f"  [SKIP] reduction port split ({e})")
+        return
+
+    def schedule(extra=()):
+        return {
+            '0-Collective': 'reduce_scatter', '1-Epoch_Duration': 1.0, '9-Chunk_Size': 50.0,
+            '11-Reduces': [
+                {"chunk": 0, "from": 0, "receiver": 0, "ready": 1, "span": 1, "rate": 50.0,
+                 "volume": 1.0, "legs": [{"from": 1, "via": [10], "epoch": 0},
+                                         {"from": 2, "via": [10], "epoch": 0}]},
+                *extra],
+        }
+    leg3 = {"chunk": 0, "from": 0, "receiver": 0, "ready": 4, "span": 2, "rate": 25.0,
+            "volume": 1.0, "legs": [{"from": 3, "via": [11, 10], "epoch": 2}]}
+
+    class Stub:                       # GPUs 0-2 on switch 10, GPU 3 on 11; 10 <-> 11 two ports
+        ports = True
+        def port_count(self, i, j):
+            return 2 if {i, j} == {10, 11} else 1
+        def port_capacity(self, i, j):
+            return 50.0 if self.port_count(i, j) == 1 else 25.0
+
+    qualify, a = _build_port_qualifier(schedule([leg3]), Stub(), lp_format=True)
+    key = qualify(3, 0, (11, 10), 0, 0, 2)
+    # (the qualifier's Flow is its sibling module's class, so look the flow up by its path)
+    subs = [x for f, x in a.subflows.items() if f.path() == (3, 11, 10, 0)]
+    assert key != (11, 10) and [key] == [x.key for x in subs[0]], (key, subs)
+    assert qualify(1, 0, (10,), 0, 0, 0) == (10,)
+    try:
+        _build_port_qualifier(schedule(), Stub(), lp_format=False, multicast=False)
+    except AssertionError as e:
+        assert "('10->0', 0, 0, 100.0, 50.0)" in str(e), e
+    else:
+        raise AssertionError("two partials at 50 on a 50 link were accepted")
+    across = dict(leg3, legs=[{"from": 3, "via": [11, 10], "epoch": 2},
+                              {"from": 1, "via": [10], "epoch": 2}])
+    try:
+        _build_port_qualifier(schedule([across]), Stub(), lp_format=False)
+    except ValueError as e:
+        assert "in-switch reduction" in str(e) and "multi-port" in str(e), e
+    else:
+        raise AssertionError("a merge across a 2-port bundle was accepted")
+    ok("a reduction's legs drive the split: a merge is one tree, a unicast leg gets a port")
+
+
 def test_negative_control_random_hash():
     """An ECMP-style per-(flow, link) hash must lose, and by a lot.
 
@@ -818,6 +929,8 @@ def main():
     test_send_uplink_deconstructs_the_key()
     test_split_does_not_move_the_pacing_gates()
     test_sub_flow_reaches_the_emitted_key()
+    test_multicast_is_one_load_per_tree_link()
+    test_reduction_port_split_from_legs()
     print(f"\n{len(_passed)} passed")
 
 
