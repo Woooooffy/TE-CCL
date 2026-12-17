@@ -78,11 +78,13 @@ def test_feasibility_tier():
 
     model, expr = f.model, f.objective_tiers[0][1]
     with contextlib.redirect_stdout(io.StringIO()):
-        text = lexicographic._tier_params(model, expr, None, False, 100.0, feasibility=True)
+        text = lexicographic._tier_params(model, expr, None, 100.0, after_makespan=False,
+                                           last=False, feasibility=True)
     assert model.Params.Cuts == lexicographic.FEASIBILITY_CUTS == 0, model.Params.Cuts
     assert abs(model.Params.NoRelHeurTime - lexicographic.NOREL_SHARE_OF_LIMIT * 100.0) < 1e-6
     assert model.Params.BestObjStop == -1, model.Params.BestObjStop
-    lexicographic._tier_params(model, f.objective_tiers[1][1], None, True, 100.0)
+    lexicographic._tier_params(model, f.objective_tiers[1][1], None, 100.0, after_makespan=True,
+                                last=True)
     assert model.Params.Cuts == -1, "a later tier must get cuts back"
 
     # The same model as an epoch probe (the scheduler's horizon search): no NoRel search, which could

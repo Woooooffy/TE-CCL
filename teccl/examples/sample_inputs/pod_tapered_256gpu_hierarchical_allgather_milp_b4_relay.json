@@ -1,0 +1,46 @@
+{
+    "_comment": "pod_tapered_256gpu_hierarchical_allgather_milp_b4.json with reduce_relay: after the makespan solve, host_relay (the sends hosts forward for others, at most 900 s, stops at 0) runs before switch_chain, for shorter dependency chains -- what sets the finish at small sizes. Everything else as there; see its _comment.",
+    "_expected": "Measured 2026-12-15 (remote, 32 threads): makespan 8 of 8 epochs in 774 s; host_relay 645 -> 0 in 181 s; switch_chain 2507 -> 1344, its optimum (21 switch entries per bundle: 16 racks, 4 pod spines, 1 aggregation), reached by 219 s; the solve ended at 833 s, when the root LP after the 810 s search gave the 10% gap its first bound; total 1791 s; flat 0.6589 s; longest chain 1 host send, 4 GPU sends after lowering. Without the tier: 84 relays, switch_chain 1581, longest chain 4 host sends (7 GPU sends), flat 0.6589 s.",
+    "TopologyParams": {
+        "topo_file": "teccl/topologies/pod_tapered_256gpu.topo",
+        "name": "PodTapered256",
+        "chassis": 1,
+        "chunk_size": 1
+    },
+    "GurobiParams": {
+        "time_limit": 6,
+        "output_flag": 1,
+        "log_to_console": 0,
+        "log_file": "_pod_tapered_256gpu_hierarchical_allgather_milp_b4_relay",
+        "mip_gap": 0.0001,
+        "mip_focus": 1,
+        "feasibility_tol": 0.0001,
+        "intfeas_tol": 0.0001,
+        "optimality_tol": 0.0001
+    },
+    "InstanceParams": {
+        "collective": 1,
+        "formulation": 1,
+        "num_chunks": 1,
+        "epoch_type": 2,
+        "epoch_multiplier": 1,
+        "epoch_duration": -1,
+        "num_epochs": 8,
+        "alpha_threshold": 0.1,
+        "switch_copy": [
+            true,
+            false
+        ],
+        "switch_pipeline": true,
+        "symmetry": false,
+        "switch_no_drop": true,
+        "objective_type": 6,
+        "solution_method": 1,
+        "hierarchical": true,
+        "hierarchy_prefix": "pod_tapered_256gpu_hierarchical_allgather_milp_b4_relay",
+        "hierarchy_side_outputs": true,
+        "schedule_output_file": "Schedules/pod_tapered_256gpu_hierarchical_allgather_milp_b4_relay_flat.json",
+        "milp_chunking": 4,
+        "reduce_relay": true
+    }
+}

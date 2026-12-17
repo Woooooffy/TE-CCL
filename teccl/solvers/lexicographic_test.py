@@ -8,7 +8,10 @@ with switch copy and on a ReduceScatter's dual with bounded reducing switches:
       (the same tier solved with gap 0).
   [3] the schedule the model ends holding is a real one: every demand traced, every path and
       send valid under milp_trace_test's independent validator.
-  [4] a tier that runs out of time before it has its start, or that the run has no time for, leaves
+  [4] reduce_relay puts host_relay between the two: the finish epoch is the same, the tier's value
+      is the number of sends GPUs forward for others, it is no larger than without the tier, the
+      traffic tier after it does not raise it, and [3] holds. With reduce_traffic off neither runs.
+  [5] a tier that runs out of time before it has its start, or that the run has no time for, leaves
       the previous tier's schedule in place.
 
 Each model solves in seconds. Models over the size-limited Gurobi license are SKIPPED (run
@@ -30,14 +33,15 @@ logging.disable(logging.WARNING)
 EXAMPLES = "teccl/topologies/topology-dsl-frontend/examples"
 
 
-def _ui(epoch_type=EpochType.SLOWEST_LINK, reduce_traffic=True, collective=Collective.ALLGATHER,
+def _ui(epoch_type=EpochType.SLOWEST_LINK, reduce_traffic=True, reduce_relay=False,
+        collective=Collective.ALLGATHER,
         num_epochs=-1, epoch_duration=-1):
     ui = UserInputParams()
     ui.instance = InstanceParams(
         collective=collective, formulation=Formulation.MILP, num_chunks=1,
         epoch_type=epoch_type, epoch_duration=epoch_duration, num_epochs=num_epochs,
         objective_type=ObjectiveType.LEXICOGRAPHIC, solution_method=SolutionMethod.ONE_SHOT,
-        switch_copy=True, reduce_traffic=reduce_traffic,
+        switch_copy=True, reduce_traffic=reduce_traffic, reduce_relay=reduce_relay,
         schedule_output_file=os.path.join(tempfile.mkdtemp(), "s.json"))
     ui.gurobi.output_flag = 0
     return ui
@@ -77,6 +81,16 @@ def _solve(build, **ui):
 
 def _tiers(f):
     return dict(f.objective_tier_values)
+
+
+def _relays(f):
+    """Sends leaving a GPU for another source's chunk, read off the solved flow."""
+    switches = set(f.topology.switch_indices)
+    value = lambda v: v.X if hasattr(v, "X") else v
+    return round(sum(value(f.flow[s][i][j][c][k])
+                     for s in f.sources for i in f.nodes if i != s and i not in switches
+                     for j in f.nodes if f.topology.capacity[i][j] > 0
+                     for c in f.chunks for k in f.epochs))
 
 
 def _check_schedule(f, name):
@@ -122,10 +136,30 @@ def test_all():
         assert best <= found <= best / (1 - gap) + 1e-6, \
             f"{name}: switch_chain {found} is not within {gap:.0%} of the optimum {best}"
 
+        relays = _relays(solved)
         _check_schedule(solved, name)
+
+        short = _solve(build, reduce_relay=True, **ui)
+        assert [n for n, _, _ in short.objective_tiers] == ["makespan", "host_relay",
+                                                            "switch_chain"]
+        assert short.find_demand_satisfied_k() == plain.find_demand_satisfied_k(), \
+            f"{name}: the relay tier moved the makespan"
+        kept = _relays(short)
+        # The tier values are read after the last solve, so this also says switch_chain kept it.
+        assert kept == round(_tiers(short)["host_relay"]) and kept <= relays, \
+            f"{name}: {kept} relays with the tier ({_tiers(short)}), {relays} without"
+        short_chain = _tiers(short)["switch_chain"]
+        assert short_chain >= best - 1e-6, (name, short_chain, best)
+        _check_schedule(short, name + ", reduce_relay")
+        if ran == 0:
+            off = _solve(build, reduce_relay=True, reduce_traffic=False, **ui)
+            assert _tiers(off)["makespan"] == _tiers(plain)["makespan"] and \
+                abs(_tiers(off)["switch_chain"] - start) < 1e-6, \
+                f"{name}: reduce_traffic off still ran a tier after makespan"
         print(f"  {name}: makespan {_tiers(plain)['makespan']:g}; switch_chain {start:g} after the "
               f"makespan solve, {found:g} after the traffic tier (optimum {best:g}); schedule "
-              f"traces")
+              f"traces; relays {relays} -> {kept} with reduce_relay, at switch_chain "
+              f"{short_chain:g}")
         ran += 1
     assert ran, "every model was skipped"
 

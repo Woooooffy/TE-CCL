@@ -1,7 +1,8 @@
 """
 ObjectiveType.LEXICOGRAPHIC for the MILP, solved one tier at a time.
 
-The MILP's tiers are makespan > switch_chain (MILPFormulation.hierarchical_objective_tiers).
+The MILP's tiers are makespan > switch_chain, or with InstanceParams.reduce_relay makespan >
+host_relay > switch_chain (MILPFormulation.hierarchical_objective_tiers).
 Gurobi's multi-objective optimize() would run both inside one call, with every per-tier setting
 in a pass environment the log does not show, and its last pass hung in concurrent LP on the
 256-GPU model. So the MILP solves its tiers itself (solve_lexicographic):
@@ -56,9 +57,15 @@ in a pass environment the log does not show, and its last pass hung in concurren
          schedule) gets neither: no NoRel search, default cuts. Many probes are of horizons too
          short for any schedule, and only the root can prove that. NoRel cannot, so it would spend
          its whole budget there: on dual_plane_spine_down the root proves them in 2-3 s;
-       - the LAST tier stops at LAST_TIER_MIP_GAP or after LAST_TIER_TIME_LIMIT, whichever comes
-         first, and solves its root LP with barrier alone (LAST_TIER_METHOD). It pins nothing for
-         a later tier, so closing it only buys a certificate on a secondary cost.
+       - every tier after makespan stops after LAST_TIER_TIME_LIMIT at the latest, with most of it
+         for the pre-root search, and solves its root LP with barrier alone (LAST_TIER_METHOD):
+         closing it only buys a certificate on a secondary cost. The LAST one, which pins nothing
+         for a later tier, also stops within LAST_TIER_MIP_GAP of the optimum. Gurobi has no bound
+         to measure that gap by until its root LP, after the pre-root search, so the tier's LP
+         relaxation is solved first (relaxation_bound) and the search stops by itself at an
+         incumbent within the gap of it (BestObjStop). Without it the search ran its whole budget:
+         on the 256-GPU pod and rail b4 with host_relay, 810 s, against incumbents within 5% of the
+         optimum after 124 s and 669 s.
      objective_tier_time_limit (hours per tier) overrides a tier's limit, and the run's own time
      limit covers all tiers together. A tier the run has no time left for is skipped, and one that
      ends before Gurobi has even read its start gives that start back: the schedule in hand is
@@ -81,7 +88,8 @@ from gurobipy import GRB
 from teccl.input_data import GurobiParams
 from teccl.solvers import equivariance
 
-# The last tier stops at this relative gap or after this many seconds, whichever comes first.
+# The last tier stops at this relative gap or after this many seconds, whichever comes first; a
+# tier between makespan and it (host_relay) after as many seconds.
 # Measured on the makespan > switch_chain tiers, 2026-11-28/29:
 #   SyCCL 32-GPU AllGather / ReduceScatter: the gap fell below 10% about 170 s / 430 s into the
 #     tier (AllGather at 238 against its final 232; ReduceScatter at its final 352), and the last
@@ -90,16 +98,19 @@ from teccl.solvers import equivariance
 #     reachable and the time limit decides; the NoRel search is at ~240 after 810 s (~150 at
 #     4000 s, 125 at 6430 s), and the flat finish moves by at most 2-3 fine epochs (~0.5%) across
 #     those incumbents.
-LAST_TIER_MIP_GAP = 0.10
+# Since 2026-12-15 the gap is 5%, not the 10% of those runs, and is measured from the tier's LP
+# relaxation, solved first with at most RELAXATION_SHARE_OF_LIMIT of the tier's limit on top of it.
+LAST_TIER_MIP_GAP = 0.05
 LAST_TIER_TIME_LIMIT = 900.0
-# Root-LP algorithm of the last tier while GurobiParams.method is automatic (-1): barrier alone. On
-# rail_optimized_256gpu_dual_plane b4 concurrent LP (deterministic and not) proved the gap at ~1040 s
-# ("Objective cutoff exceeded") and then sat in "Waiting for other threads to finish" until the 2 h
-# cap, its threads blocked, not computing; barrier alone finished.
+RELAXATION_SHARE_OF_LIMIT = 0.1
+# Root-LP algorithm of the tiers after makespan while GurobiParams.method is automatic (-1): barrier
+# alone. On rail_optimized_256gpu_dual_plane b4 concurrent LP (deterministic and not) proved the gap
+# at ~1040 s ("Objective cutoff exceeded") and then sat in "Waiting for other threads to finish"
+# until the 2 h cap, its threads blocked, not computing; barrier alone finished.
 LAST_TIER_METHOD = 2
-# Pre-root NoRel search: seconds per model nonzero. A tier with tiers after it gets
+# Pre-root NoRel search: seconds per model nonzero. The makespan tier gets
 # NOREL_SECONDS_PER_NZ per nonzero, at most NOREL_MAX_SECONDS, so the loss stays small next to the
-# root LP it is racing when the search misses the floor. The last tier gets LAST_TIER_NOREL_
+# root LP it is racing when the search misses the floor. A later tier gets LAST_TIER_NOREL_
 # SECONDS_PER_NZ per nonzero, at most NOREL_SHARE_OF_LIMIT of its own limit, and never less than
 # the first rule: on rail 256-GPU b4 (6.5M nonzeros) that is 810 s of 900, where the search took
 # 1317 -> 267 in its first 600 s and was still falling while the root LP never helped; on the
@@ -166,8 +177,9 @@ def solve_lexicographic(f) -> int:
             + (" = the horizon's last, so a pure feasibility search" if feasibility else ""))
 
     def tier_params(budget: float) -> str:
-        return _tier_params(model, expr, limits[0], len(tiers) == 1, budget,
-                            feasibility=feasibility, probe=probe, two_step=two_step)
+        return _tier_params(model, expr, limits[0], budget, after_makespan=False,
+                            last=len(tiers) == 1, feasibility=feasibility, probe=probe,
+                            two_step=two_step)
 
     certified, eqv_start = _equivariant_rungs(f, model, expr, floor, probe, two_step, head,
                                           tier_params, remaining)
@@ -223,11 +235,20 @@ def solve_lexicographic(f) -> int:
                         name=f"lex_pin_{prev_name}")
         model.setObjective(expr)
         model.update()
-        model.setAttr("Start", all_vars, x)
         last = index == len(tiers) - 1
+        bound = None
+        if last:
+            began = time.time()
+            bound = relaxation_bound(model, RELAXATION_SHARE_OF_LIMIT * min(
+                remaining(), _hours(limits[index], LAST_TIER_TIME_LIMIT)))
+            _log(model, f"lexicographic: {name} is at least "
+                        + ("unknown" if bound is None else f"{bound:g}")
+                        + f" (LP relaxation, {time.time() - began:.0f} s)")
+        model.setAttr("Start", all_vars, x)
         _log(model, f"lexicographic: tier {index + 1} ({name}), {prev_name} pinned at "
                     f"{prev_value:g}, start {start_value:g}, "
-                    + _tier_params(model, expr, limits[index], last, remaining()))
+                    + _tier_params(model, expr, limits[index], remaining(),
+                                   after_makespan=True, last=last, bound=bound))
         model.optimize()
         status = model.Status
         if model.SolCount == 0:
@@ -238,6 +259,11 @@ def solve_lexicographic(f) -> int:
                 raise RuntimeError(f"lexicographic tier {name} lost its start schedule "
                                    f"(status {model.Status})")
             break
+        if bound is not None and expr.getValue() > 0:
+            value = expr.getValue()
+            best = max(bound, model.ObjBound)
+            _log(model, f"lexicographic: {name} {value:g}, at least {best:g}: gap "
+                        f"{max(0.0, 1 - best / value):.1%}")
 
     f.objective_tier_values = [(n, e.getValue()) for n, e, _ in tiers]
     _log(model, "lexicographic: " + ", ".join(f"{n} {v:g}" for n, v in f.objective_tier_values) +
@@ -326,6 +352,20 @@ def _first_schedule_then_branch(model: gp.Model, expr: gp.LinExpr) -> None:
         _load_start(model, all_vars, x)
 
 
+def relaxation_bound(model: gp.Model, limit: float) -> Optional[float]:
+    """The value of the model's LP relaxation, a lower bound on its objective, or None if barrier
+    does not finish in `limit` seconds."""
+    relaxed = model.relax()
+    try:
+        relaxed.Params.Method = LAST_TIER_METHOD
+        relaxed.Params.Crossover = 0            # the value is enough, no basis
+        relaxed.Params.TimeLimit = limit
+        relaxed.optimize()
+        return relaxed.ObjVal if relaxed.Status == GRB.OPTIMAL else None
+    finally:
+        relaxed.dispose()
+
+
 def _load_start(model: gp.Model, variables, values) -> None:
     """Make the feasible point `values` the model's solution again: a solve that stops at it."""
     limit = model.Params.SolutionLimit
@@ -351,23 +391,23 @@ def feasibility_tier(f) -> bool:
     return earliest is not None and earliest == f.num_epochs - 1
 
 
-def _tier_params(model: gp.Model, expr: gp.LinExpr, hours: Optional[float], last: bool,
-                 remaining: float, feasibility: bool = False, probe: bool = False,
+def _tier_params(model: gp.Model, expr: gp.LinExpr, hours: Optional[float], remaining: float,
+                 after_makespan: bool, last: bool, feasibility: bool = False,
+                 probe: bool = False, bound: Optional[float] = None,
                  two_step: bool = False) -> str:
-    """Set the parameters of one tier's solve (module docstring); returns them as text."""
+    """Set the parameters of one tier's solve (module docstring); returns them as text.
+    bound: a lower bound on the last tier's objective (relaxation_bound)."""
     size_budget = min(NOREL_MAX_SECONDS, NOREL_SECONDS_PER_NZ * model.NumNZs)
+    limit = min(remaining, _hours(hours, LAST_TIER_TIME_LIMIT if after_makespan else remaining))
     if last:
-        limit = min(remaining, _hours(hours, LAST_TIER_TIME_LIMIT))
         model.Params.MIPGap = max(LAST_TIER_MIP_GAP, model.Params.MIPGap)
-        if model.Params.Method == -1:
-            model.Params.Method = LAST_TIER_METHOD
-    else:
-        limit = min(remaining, _hours(hours, remaining))
+    if after_makespan and model.Params.Method == -1:
+        model.Params.Method = LAST_TIER_METHOD
     if probe:
         norel = 0.0
     elif hours is not None or feasibility or two_step:
         norel = NOREL_SHARE_OF_LIMIT * limit
-    elif last:
+    elif after_makespan:
         norel = max(min(LAST_TIER_NOREL_SECONDS_PER_NZ * model.NumNZs,
                         NOREL_SHARE_OF_LIMIT * limit), size_budget)
     else:
@@ -389,8 +429,16 @@ def _tier_params(model: gp.Model, expr: gp.LinExpr, hours: Optional[float], last
     if floor is not None:
         model.Params.BestObjStop = floor
         text += f", stop at the floor {floor:g}"
+    if bound is not None and bound > 0:
+        # Gurobi's gap is (incumbent - bound) / incumbent.
+        within = bound / (1 - model.Params.MIPGap)
+        if floor is None or within > floor:
+            model.Params.BestObjStop = within
+            text += f", or at {within:g}, within the gap of the LP relaxation"
     if last:
-        text += f", MIPGap {model.Params.MIPGap:g}, root LP Method {model.Params.Method}"
+        text += f", MIPGap {model.Params.MIPGap:g}"
+    if after_makespan:
+        text += f", root LP Method {model.Params.Method}"
     return text
 
 
