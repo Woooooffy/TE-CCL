@@ -1299,15 +1299,31 @@ class MILPFormulation(BaseFormulation):
             below epoch 0 is inside the row of epoch beta (rows below beta are not written), which
             covers [0, beta].
 
-            Only a link whose sends all have coefficient 1 is bounded this way: an unpaced link, or
-            a paced one whose only pace class is its own beta (every SLOWEST_LINK model, and any
-            fabric whose paced links share one class). A slower class charges a row less than 1
-            per send, so on a link with several classes this returns math.inf (no bound).
+            Only a link whose sends all have coefficient 1 is bounded by that tiling: an unpaced
+            link, or a paced one whose only pace class is its own beta (every SLOWEST_LINK model,
+            and any fabric whose paced links share one class). A slower class charges a row less
+            than 1 per send, for longer.
+
+            A paced link with several classes and beta 0 is bounded by SUMMING rows instead. A
+            class-b send started in t charges 1 / (b + 1) to each of the rows t .. t + b, so 1 in
+            all, and lands by the end of t + alpha + b. A send landed by the end of k therefore has
+            its whole window in rows 0 .. K, K = k - alpha, and with beta 0 every one of those rows
+            is written: summed, they hold at most (K + 1) * epoch_capacity landings. This is what
+            a short pinned epoch produces: on pod_tapered_256gpu b4 at 0.02 s a host's link
+            (2 bundles per epoch, beta 0) also carries the 4-epoch class of the 0.25-bundle
+            aggregation cables. With beta > 0 a send started before beta is charged only in part
+            of the written rows, so such a link returns math.inf (no bound).
         """
         alpha = self.get_alpha_num_back(j, d)
         beta = self.get_beta_num_back(j, d)
         if self._paced(j, d) and self.pace_classes(j, d) != [beta]:
-            return math.inf
+            if beta != 0:
+                return math.inf
+            last = k - alpha
+            if last < 0:
+                return 0
+            epoch_capacity = self.topology.capacity[j][d] * self.epoch_duration
+            return math.floor((last + 1) * (epoch_capacity + self.user_input.gurobi.feasibility_tol))
         if beta > self.num_epochs - 1:
             return math.inf                     # no capacity row at all on this link
         last_start = k - alpha - beta
