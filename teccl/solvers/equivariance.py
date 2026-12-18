@@ -17,7 +17,8 @@ values.
 
 THE RESTRICTION. For a group H of symmetries, an H-EQUIVARIANT schedule has g x = x for all g in
 H: source g(s) does what source s does, moved by g, in the same epochs. Adding the rows
-x[v] = x[rep(v)] over each H-orbit of flow variables restricts the model to those schedules. Rows
+x[v] = x[rep(v)] over each H-orbit of flow variables -- and of pace-class variables, where a
+link has more than one class (add_rows) -- restricts the model to those schedules. Rows
 are only ADDED, so every schedule found is a schedule of the unrestricted model, and when it
 reaches the tier's floor it is optimal for the unrestricted model too (lexicographic.bound_floor).
 When H moves every source, every orbit has |H| members and source 0's plan fixes all the others,
@@ -427,10 +428,20 @@ def ladder(f) -> Tuple[List[Group], str]:
 
 
 def add_rows(f, group: Group) -> List[gp.Constr]:
-    """Tie every flow variable to its orbit's representative under `group` (module docstring); a
-    variable whose orbit reaches a send the model does not have is 0. Returns the rows."""
+    """Tie every flow variable, and every pace-class variable, to its orbit's representative under
+    `group` (module docstring); a variable whose orbit reaches a send the model does not have is 0.
+    Returns the rows.
+
+    PACE CLASSES ARE PART OF THE SCHEDULE. On a link that may carry several classes (a pinned epoch
+    shorter than the slowest link's chunk time), flow = sum of one integer var per class, and the
+    class is the traversal's pace. Tying only the flows leaves every source free to pick its own
+    classes, so the model keeps nearly all its freedom while paying for the extra rows: on
+    pod_tapered_256gpu b4 at 0.02 s (classes 0 and 3 on most links, 685K pace vars against 494K
+    flows) rung 1 presolved to 674K columns, against 823K unrestricted, and found no schedule in
+    1,080 s; with the classes tied it presolves to 25.5K. A link with one class has no separate var
+    (its pace var IS the flow), so this changes nothing at SLOWEST_LINK epochs."""
     model = f.model
-    variables: Dict[Tuple[int, int, int, int, int], gp.Var] = {}
+    variables: Dict[tuple, gp.Var] = {}
     for s, by_i in f.flow.items():
         for i, by_j in by_i.items():
             for j, by_c in by_j.items():
@@ -438,6 +449,15 @@ def add_rows(f, group: Group) -> List[gp.Constr]:
                     for k, v in by_k.items():
                         if isinstance(v, gp.Var):
                             variables[(s, i, j, c, k)] = v
+    for s, by_i in getattr(f, "pace", {}).items():
+        for i, by_j in by_i.items():
+            for j, by_c in by_j.items():
+                for c, by_k in by_c.items():
+                    for k, classes in by_k.items():
+                        if len(classes) < 2:
+                            continue                  # the class var is the flow var itself
+                        for b, v in classes.items():
+                            variables[("pace", s, i, j, c, k, b)] = v
     parent: Dict[object, object] = {key: key for key in variables}
     ZERO = "zero"
     parent[ZERO] = ZERO
@@ -457,22 +477,30 @@ def add_rows(f, group: Group) -> List[gp.Constr]:
 
     for g, cmap in zip(group.gens, group.chunk_maps):
         for key in variables:
-            s, i, j, c, k = key
-            image = (g[s], g[i], g[j], cmap[s][c], k)
+            if key[0] == "pace":
+                _p, s, i, j, c, k, b = key
+                image = ("pace", g[s], g[i], g[j], cmap[s][c], k, b)
+            else:
+                s, i, j, c, k = key
+                image = (g[s], g[i], g[j], cmap[s][c], k)
             union(key, image if image in variables else ZERO)
     members: Dict[object, List[Tuple[int, int, int, int, int]]] = {}
     for key in variables:
         members.setdefault(find(key), []).append(key)
+
+    def tag(key) -> str:
+        return "_".join(str(x) for x in key)
+
     rows = []
     for root, keys in members.items():
-        keys.sort()
+        keys.sort(key=lambda key: (key[0] == "pace", key[1:] if key[0] == "pace" else key))
         if root == ZERO:
             for key in keys:
-                rows.append(model.addConstr(variables[key] == 0, name="eqv_zero_%d_%d_%d_%d_%d" % key))
+                rows.append(model.addConstr(variables[key] == 0, name="eqv_zero_" + tag(key)))
         else:
             rep = variables[keys[0]]
             for key in keys[1:]:
-                rows.append(model.addConstr(variables[key] == rep, name="eqv_%d_%d_%d_%d_%d" % key))
+                rows.append(model.addConstr(variables[key] == rep, name="eqv_" + tag(key)))
     model.update()
     logging.debug(f"equivariance: {len(rows)} rows, {len(members)} orbits of {len(variables)} flows")
     return rows
