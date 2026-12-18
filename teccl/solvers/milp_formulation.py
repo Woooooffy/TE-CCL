@@ -184,8 +184,16 @@ class MILPFormulation(BaseFormulation):
         and to its leaf neighbour at once over one NIC -- and with a slow class it is the only way
         to use the half of the link the first stream leaves free. Capping a send at 1 would forbid
         it and cost epochs no hardware pays. A chunk wanted by one node (every alltoall chunk) is
-        capped at 1, so those models are unchanged."""
-        return max(1, int(sum(1 for d in self.nodes if self.demand[s][d][c])))
+        capped at 1, so those models are unchanged.
+
+        Building a model asks this for every (link, chunk, epoch), hundreds of thousands of times
+        on a 256-GPU level, so the counts are taken once per demand tensor."""
+        cache = getattr(self, "_max_copies_cache", None)
+        if cache is None or cache[0] is not self.demand:
+            counts = np.count_nonzero(np.asarray(self.demand)[:, self.nodes, :], axis=1)
+            cache = (self.demand, np.maximum(counts, 1))
+            self._max_copies_cache = cache
+        return int(cache[1][s, c])
 
     def copies_at(self, switch: int) -> bool:
         """Whether `switch` may replicate a chunk to several out-links: switch copy is on at this
