@@ -17,6 +17,8 @@ bound:
       the scheduler.
   [5] with the traffic tier on, the rows are released before it, and the run ends without them.
   [6] a topology without node paths (a hand-written class) gets no group.
+  [7] with equivariant_tiers the rows stay through the traffic tier, and the final schedule is
+      still a schedule of the unrestricted model.
 
 Each model solves in seconds. Run from the repo root (in the teccl env, `source ~/gurobi.sh` first):
     python -m teccl.solvers.equivariance_test
@@ -43,7 +45,7 @@ TMP = tempfile.mkdtemp()
 
 
 def _pod(pods: int, racks: int, hosts: int, copy: bool = True, num_epochs=None,
-         reduce_traffic: bool = False) -> UserInputParams:
+         reduce_traffic: bool = False, equivariant_tiers: bool = False) -> UserInputParams:
     """The pod b4 input on a pods x racks x hosts copy of the pod topology."""
     text = (open(POD_TOPO).read()
             .replace("for h in (0, 1)", f"for h in (0, {hosts - 1})")
@@ -69,6 +71,7 @@ def _pod(pods: int, racks: int, hosts: int, copy: bool = True, num_epochs=None,
     ui.instance.num_epochs = (-(-2 * (n - 1) // 8)) if num_epochs is None else num_epochs
     ui.instance.switch_copy = [copy, False]
     ui.instance.reduce_traffic = reduce_traffic
+    ui.instance.equivariant_tiers = equivariant_tiers
     ui.instance.hierarchy_side_outputs = False
     ui.instance.hierarchy_prefix = os.path.join(TMP, tag)
     ui.instance.schedule_output_file = os.path.join(TMP, f"{tag}_flat.json")
@@ -205,6 +208,19 @@ def test_no_paths_no_group():
     print(f"[6] hand-written topology: no group ({seen[0][1]})")
 
 
+def test_rows_kept_with_equivariant_tiers():
+    roots, log = _run(_pod(2, 2, 2, reduce_traffic=True, equivariant_tiers=True))
+    f = roots[0]
+    assert any("rows kept (equivariant_tiers)" in l for l in log), log
+    assert not any("rows released" in l for l in log), log
+    assert f.equivariance_rows, "the rows stay for every tier"
+    assert any(c.ConstrName.startswith("eqv_") for c in f.model.getConstrs())
+    chain = dict(f.objective_tier_values)["switch_chain"]
+    assert _valid_unrestricted(f)
+    print(f"[7] equivariant_tiers: rows kept through the traffic tier, switch_chain {chain:g}, "
+          f"valid without the rows")
+
+
 if __name__ == "__main__":
     test_group_and_first_rung()
     test_untwisted_rack_rotation_is_dead()
@@ -212,4 +228,5 @@ if __name__ == "__main__":
     test_probe_horizon_unchanged()
     test_rows_released_for_the_traffic_tier()
     test_no_paths_no_group()
+    test_rows_kept_with_equivariant_tiers()
     print("equivariance_test: all passed")

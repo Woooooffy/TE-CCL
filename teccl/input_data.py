@@ -323,6 +323,15 @@ class InstanceParams:
     # MILP only, LEXICOGRAPHIC: start that second step by minimizing the sends GPUs forward for
     # others, before switch_chain, for shorter dependency chains. Nothing with reduce_traffic off.
     reduce_relay: bool = False
+    # MILP only, LEXICOGRAPHIC: when the makespan solve was certified on an equivariant rung
+    # (teccl/solvers/equivariance.py), keep its rows for the traffic tiers too, so host_relay and
+    # switch_chain are solved among equivariant schedules -- the model ~|group| times smaller --
+    # instead of on the whole model from the equivariant start. A restriction: the tiers' values
+    # are optimal among equivariant schedules only, and their LP bounds bound that restricted
+    # problem. For coarse levels too large for the 900 s traffic tiers to search (pod256 b = 1:
+    # 2.8M columns, 0 branch-and-bound nodes per tier); on pod256 b4 the unrestricted tiers did
+    # better.
+    equivariant_tiers: bool = False
     solution_method: SolutionMethod = SolutionMethod.ONE_SHOT
     schedule_output_file: str = "" # If not empty, the schedule is written to this file. Default is "Topology-Chunks-chunksize-timestamp.json"
     lower: bool = False # If true will use the lowering code from Meghan to lower the input.

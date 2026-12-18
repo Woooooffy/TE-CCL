@@ -233,7 +233,10 @@ def solve_lexicographic(f) -> int:
         name, expr, _ = tiers[index]
         start_value = expr.getValue()
         rows = getattr(f, "equivariance_rows", None)
-        if rows:                          # the restriction is for the makespan solve only
+        if rows and getattr(instance, "equivariant_tiers", False):
+            _log(model, f"equivariance: {len(rows)} rows kept (equivariant_tiers), {name} is "
+                        f"solved among equivariant schedules; its bounds bound that restriction")
+        elif rows:                        # by default the restriction is for the makespan solve only
             equivariance.remove_rows(model, rows)
             f.equivariance_rows = None
             _log(model, f"equivariance: {len(rows)} rows released, {name} is solved on the "
