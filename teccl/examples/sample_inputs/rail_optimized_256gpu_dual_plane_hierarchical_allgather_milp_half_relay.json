@@ -1,0 +1,46 @@
+{
+  "_comment": "NO ROUNDING, PORT-EXACT: rail_optimized_256gpu_dual_plane_hierarchical_allgather_milp_b4_relay.json with every GPU's 1 GB split into two 0.5 GB chunks (chunk_size 0.5, num_chunks 2) bundled per holder two at a time (milp_chunking 2: one MILP column = one GPU's 1 GB), and num_epochs 31. A rail host has 16 network ports of 50 GB/s (each GPU one 400 Gb/s rail into each plane; a leaf serves rails i and i+4), and a coarse host-leaf link is two of them. Its fluid ingress bound is 248 GB / 800 GB/s = 0.31 s. b4 rounds at the COARSE links: 62 whole 4 GB bundles over 8 links, so some link carries 32 GB = 0.32 s. Whole 1 GB chunks (the _fine_relay inputs, b = 1) round at the PORTS instead: 248 over 16 ports puts 16 GB on some port = 0.32 s, and the lowering refuses them outright, because the coarse model lands 1 GB per 0.01 s epoch on a link whose ports each take 0.5 GB (remote run 2026-12-18: coarse solve fine, cell 0 placement infeasible, IIS = one landing row + the two ports' ingress rows). With 0.5 GB chunks a column splits one half per port, every port takes exactly 31 halves, and the coarse model is IDENTICAL to b = 1's (8 columns per host, SLOWEST_LINK 0.01 s, 31 epochs = the ingress floor, feasibility tier, equivariance order 32). Replaying the b = 1 run's saved coarse schedule through this input's lowering: flat 0.3147 s (1133 fine epochs of 1/3600 s), independent AllGather check clean; b4 relay was 0.3361 s. Gurobi limit 6 h. Everything else as the base; its comment follows. Base comment: rail_optimized_256gpu_dual_plane_hierarchical_allgather_milp_b4_twostep.json with reduce_relay: after the makespan solve, host_relay (the sends hosts forward for others, at most 900 s, stops at 0) runs before switch_chain, for shorter dependency chains -- what sets the finish at small sizes. Everything else as there; see its _comment.",
+  "_expected": "Copy, predicted from the b = 1 remote run (same coarse model, 2026-12-18): makespan 31 of 31 in ~880 s (equivariant rung 1), host_relay 299 (LP bound 0), switch_chain ~9300 at the cap, coarse ~3060 s; flat 0.3147 s.",
+  "TopologyParams": {
+    "topo_file": "teccl/topologies/topology-dsl-frontend/examples/rail_optimized_256gpu_dual_plane.topo",
+    "name": "RailOptimizedDualPlane",
+    "chassis": 1,
+    "chunk_size": 0.5
+  },
+  "GurobiParams": {
+    "time_limit": 6,
+    "output_flag": 1,
+    "log_to_console": 0,
+    "log_file": "_rail_optimized_256gpu_dual_plane_hierarchical_allgather_milp_half_relay",
+    "mip_gap": 0.0001,
+    "mip_focus": 1,
+    "feasibility_tol": 0.0001,
+    "intfeas_tol": 0.0001,
+    "optimality_tol": 0.0001
+  },
+  "InstanceParams": {
+    "collective": 1,
+    "formulation": 1,
+    "num_chunks": 2,
+    "epoch_type": 2,
+    "epoch_multiplier": 1,
+    "epoch_duration": -1,
+    "num_epochs": 31,
+    "alpha_threshold": 0.1,
+    "switch_copy": [
+      true,
+      false
+    ],
+    "switch_pipeline": true,
+    "symmetry": false,
+    "switch_no_drop": true,
+    "objective_type": 6,
+    "solution_method": 1,
+    "hierarchical": true,
+    "hierarchy_prefix": "rail_optimized_256gpu_dual_plane_hierarchical_allgather_milp_half_relay",
+    "hierarchy_side_outputs": true,
+    "schedule_output_file": "Schedules/rail_optimized_256gpu_dual_plane_hierarchical_allgather_milp_half_relay_flat.json",
+    "milp_chunking": 2,
+    "reduce_relay": true
+  }
+}
