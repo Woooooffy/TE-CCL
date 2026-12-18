@@ -1,0 +1,81 @@
+
+Gurobi 13.0.2 (linux64) logging started Thu Dec 17 23:58:41 2026
+
+Set parameter LogFile to value "Logs/Allgather_MILP_RailOptimizedDualPlane_44-nodes_2-chunks_8-epochs_0.04-epochduration_ObjectiveType.LEXICOGRAPHIC_rail_optimized_256gpu_dual_plane_hierarchical_allgather_milp_b4_makespan.log"
+Set parameter LogToConsole to value 0
+Set parameter OutputFlag to value 1
+Set parameter TimeLimit to value 7200
+Set parameter FeasibilityTol to value 0.0001
+Set parameter IntFeasTol to value 0.0001
+Set parameter OptimalityTol to value 0.0001
+Set parameter MIPGap to value 0.0001
+Set parameter Crossover to value -1
+Set parameter MIPFocus to value 1
+Set parameter Method to value -1
+Set parameter NodeMethod to value -1
+Set parameter Heuristics to value 0.05
+Set parameter Presolve to value -1
+Set parameter SolutionLimit to value 2000000
+Set parameter PreSOS1BigM to value 1000000
+switch loops: a switch sends up only what came from below (2 switch levels, ordering rows on 0 sideways links)
+equivariance: 32 sources; coordinates leafA(4), leafB(4), spineA(2), spineB(2), srv(32); 511 automorphic shifts; largest group order 32, 1 generator(s), 32 link(s) fixed by a subgroup of order 8 (each divides the link's whole capacity) [leafA+1,leafB+1,srv+1]; 1 rung(s); search 3.5 s
+Set parameter TimeLimit to value 3.5980674777030947e+02
+Set parameter NoRelHeurTime to value 3.2382607299327856e+02
+Set parameter Cuts to value 0
+Set parameter BestObjStop to value -1e+100
+Set parameter BestObjStop to value -1
+lexicographic: tier 1 (makespan), earliest finish epoch 7 by ingress count = the horizon's last, so a pure feasibility search, equivariant rung 1 of 1 (group order 32, 1 generator(s), 32 link(s) fixed by a subgroup of order 8 (each divides the link's whole capacity); 265856 rows), time limit 360 s, 324 s of pre-root NoRel search, Cuts 0, stop at the floor -1
+Gurobi Optimizer version 13.0.2 build v13.0.2rc1 (linux64 - "Ubuntu 22.04.5 LTS")
+
+CPU model: Intel(R) Xeon(R) Platinum 8180 CPU @ 2.50GHz, instruction set [SSE2|AVX|AVX2|AVX512]
+Thread count: 112 physical cores, 224 logical processors, using up to 32 threads
+
+Non-default parameters:
+SolutionLimit  2000000
+TimeLimit  3.5980674777030947e+02
+BestObjStop  -1
+FeasibilityTol  0.0001
+IntFeasTol  0.0001
+OptimalityTol  0.0001
+MIPFocus  1
+NoRelHeurTime  3.2382607299327856e+02
+Cuts  0
+LogToConsole  0
+PreSOS1BigM  1000000
+
+Academic license 2766017 - for non-commercial use only - registered to wa___@mit.edu
+Optimize a model with 710432 rows, 312840 columns and 6923840 nonzeros (Min)
+Model fingerprint: 0x4b539381
+Model has 8 linear objective coefficients
+Variable types: 8 continuous, 312832 integer (0 binary)
+Coefficient statistics:
+  Matrix range     [1e+00, 1e+00]
+  Objective range  [1e+00, 1e+00]
+  Bounds range     [1e+00, 1e+00]
+  RHS range        [1e+00, 8e+00]
+
+Presolve removed 312320 rows and 290872 columns
+Presolve time: 4.07s
+Presolved: 398112 rows, 21968 columns, 5701824 nonzeros
+Variable types: 0 continuous, 21968 integer (21968 binary)
+Performing another presolve...
+Presolve removed 219652 rows and 4628 columns (presolve time = 5s)...
+Presolve removed 335756 rows and 12316 columns
+Presolve time: 7.24s
+Performing another presolve...
+Presolve removed 51491 rows and 1922 columns
+Presolve time: 0.50s
+Starting NoRel heuristic
+Found heuristic solution: objective -1.0000000
+NoRel heuristic complete
+
+Explored 1 nodes (0 simplex iterations) in 17.46 seconds (10.92 work units)
+Thread count was 32 (of 224 available processors)
+
+Solution count 1: -1 
+
+Optimal solution found (tolerance 1.00e-04)
+Best objective -1.000000000000e+00, best bound -1.000000000000e+00, gap 0.0000%
+equivariance: rung 1 schedule -1 after 17.5 s, = the floor -1, so optimal without the restriction too
+lexicographic: reduce_traffic off, tiers after makespan not optimized
+lexicographic: makespan -1, switch_chain 1472 after 25 s

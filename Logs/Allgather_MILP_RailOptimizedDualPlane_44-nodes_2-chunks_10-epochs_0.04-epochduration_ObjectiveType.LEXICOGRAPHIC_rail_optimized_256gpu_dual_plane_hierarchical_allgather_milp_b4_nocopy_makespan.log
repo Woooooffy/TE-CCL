@@ -1,0 +1,148 @@
+
+Gurobi 13.0.2 (linux64) logging started Thu Dec 17 23:59:45 2026
+
+Set parameter LogFile to value "Logs/Allgather_MILP_RailOptimizedDualPlane_44-nodes_2-chunks_10-epochs_0.04-epochduration_ObjectiveType.LEXICOGRAPHIC_rail_optimized_256gpu_dual_plane_hierarchical_allgather_milp_b4_nocopy_makespan.log"
+Set parameter LogToConsole to value 0
+Set parameter OutputFlag to value 1
+Set parameter TimeLimit to value 7200
+Set parameter FeasibilityTol to value 0.0001
+Set parameter IntFeasTol to value 0.0001
+Set parameter OptimalityTol to value 0.0001
+Set parameter MIPGap to value 0.0001
+Set parameter Crossover to value -1
+Set parameter MIPFocus to value 1
+Set parameter Method to value -1
+Set parameter NodeMethod to value -1
+Set parameter Heuristics to value 0.05
+Set parameter Presolve to value -1
+Set parameter SolutionLimit to value 2000000
+Set parameter PreSOS1BigM to value 1000000
+switch loops: no same-epoch switch loop can form
+equivariance: 32 sources; coordinates leafA(4), leafB(4), spineA(2), spineB(2), srv(32); 511 automorphic shifts; largest group order 32, 1 generator(s), 32 link(s) fixed by a subgroup of order 8 (each divides the link's whole capacity) [leafA+1,leafB+1,srv+1]; 1 rung(s); search 3.5 s
+Set parameter TimeLimit to value 359.812889623642
+Set parameter NoRelHeurTime to value 3.2383160066127778e+02
+Set parameter Cuts to value -1
+Set parameter BestObjStop to value -1e+100
+Set parameter BestObjStop to value -3
+lexicographic: tier 1 (makespan), earliest finish epoch 7 by ingress count, equivariant rung 1 of 1 (group order 32, 1 generator(s), 32 link(s) fixed by a subgroup of order 8 (each divides the link's whole capacity); 332320 rows), time limit 360 s, 324 s of pre-root NoRel search (until the first schedule; then the root and branch-and-bound), stop at the floor -3
+Gurobi Optimizer version 13.0.2 build v13.0.2rc1 (linux64 - "Ubuntu 22.04.5 LTS")
+
+CPU model: Intel(R) Xeon(R) Platinum 8180 CPU @ 2.50GHz, instruction set [SSE2|AVX|AVX2|AVX512]
+Thread count: 112 physical cores, 224 logical processors, using up to 32 threads
+
+Non-default parameters:
+SolutionLimit  2000000
+TimeLimit  359.812889623642
+BestObjStop  -3
+FeasibilityTol  0.0001
+IntFeasTol  0.0001
+OptimalityTol  0.0001
+MIPFocus  1
+NoRelHeurTime  3.2383160066127778e+02
+LogToConsole  0
+PreSOS1BigM  1000000
+
+Academic license 2766017 - for non-commercial use only - registered to wa___@mit.edu
+Optimize a model with 708096 rows, 391050 columns and 2548992 nonzeros (Min)
+Model fingerprint: 0xf2bdab44
+Model has 10 linear objective coefficients
+Variable types: 10 continuous, 391040 integer (0 binary)
+Coefficient statistics:
+  Matrix range     [1e+00, 3e+01]
+  Objective range  [1e+00, 1e+00]
+  Bounds range     [1e+00, 3e+01]
+  RHS range        [1e+00, 8e+00]
+
+Presolve removed 385440 rows and 362968 columns
+Presolve time: 1.41s
+Presolved: 322656 rows, 28082 columns, 1718336 nonzeros
+Variable types: 0 continuous, 28082 integer (28082 binary)
+Performing another presolve...
+Presolve removed 286836 rows and 16384 columns
+Presolve time: 3.89s
+Performing another presolve...
+Presolve removed 27683 rows and 1922 columns
+Presolve time: 0.22s
+Starting NoRel heuristic
+Found heuristic solution: objective -1.0000000
+NoRel heuristic complete
+
+Explored 1 nodes (0 simplex iterations) in 7.82 seconds (4.96 work units)
+Thread count was 32 (of 224 available processors)
+
+Solution count 1: -1 
+
+Solve interrupted
+Best objective -1.000000000000e+00, best bound -3.000000000000e+00, gap 200.0000%
+
+User-callback calls 656, time in user-callback 0.00 sec
+lexicographic: first schedule -1 after 8 s; root and branch-and-bound from it, 352 s, no NoRel search
+Set parameter TimeLimit to value 3.5198200993537904e+02
+Set parameter NoRelHeurTime to value 0
+Gurobi Optimizer version 13.0.2 build v13.0.2rc1 (linux64 - "Ubuntu 22.04.5 LTS")
+
+CPU model: Intel(R) Xeon(R) Platinum 8180 CPU @ 2.50GHz, instruction set [SSE2|AVX|AVX2|AVX512]
+Thread count: 112 physical cores, 224 logical processors, using up to 32 threads
+
+Non-default parameters:
+SolutionLimit  2000000
+TimeLimit  3.5198200993537904e+02
+BestObjStop  -3
+FeasibilityTol  0.0001
+IntFeasTol  0.0001
+OptimalityTol  0.0001
+MIPFocus  1
+LogToConsole  0
+PreSOS1BigM  1000000
+
+Academic license 2766017 - for non-commercial use only - registered to wa___@mit.edu
+Optimize a model with 708096 rows, 391050 columns and 2548992 nonzeros (Min)
+Model fingerprint: 0x7ed76cb0
+Model has 10 linear objective coefficients
+Variable types: 10 continuous, 391040 integer (0 binary)
+Coefficient statistics:
+  Matrix range     [1e+00, 3e+01]
+  Objective range  [1e+00, 1e+00]
+  Bounds range     [1e+00, 3e+01]
+  RHS range        [1e+00, 8e+00]
+
+Loaded user MIP start with objective -1
+MIP start from previous solve did not produce a new incumbent solution
+
+Presolve removed 385440 rows and 362968 columns
+Presolve time: 1.35s
+Presolved: 322656 rows, 28082 columns, 1718336 nonzeros
+Variable types: 0 continuous, 28082 integer (28082 binary)
+Performing another presolve...
+Presolve removed 286836 rows and 16384 columns
+Presolve time: 3.92s
+Performing another presolve...
+Presolve removed 28199 rows and 2481 columns
+Presolve time: 0.46s
+
+Root simplex log...
+
+Iteration    Objective       Primal Inf.    Dual Inf.      Time
+       0   -3.0000000e+00   1.240000e+02   0.000000e+00      7s
+    5589   -3.0000000e+00   0.000000e+00   0.000000e+00      7s
+
+Root relaxation: objective -3.000000e+00, 5589 iterations, 0.47 seconds (0.49 work units)
+Total elapsed time = 7.32s (DegenMoves)
+
+    Nodes    |    Current Node    |     Objective Bounds      |     Work
+ Expl Unexpl |  Obj  Depth IntInf | Incumbent    BestBd   Gap | It/Node Time
+
+H    0     0                      -3.0000000   -3.00000  0.00%     -    7s
+     0     0   -3.00000    0  231   -3.00000   -3.00000  0.00%     -    7s
+
+Explored 1 nodes (5589 simplex iterations) in 7.40 seconds (5.06 work units)
+Thread count was 32 (of 224 available processors)
+
+Solution count 2: -3 -1 
+No other solutions better than -3
+
+Optimal solution found (tolerance 1.00e-04)
+Best objective -3.000000000000e+00, best bound -3.000000000000e+00, gap 0.0000%
+equivariance: rung 1 schedule -3 after 15.7 s, = the floor -3, so optimal without the restriction too
+lexicographic: reduce_traffic off, tiers after makespan not optimized
+lexicographic: makespan -3, switch_chain 2560 after 24 s
