@@ -1,0 +1,46 @@
+{
+  "_comment": "BUNDLE ROUNDING REMOVED: pod_tapered_256gpu_hierarchical_allgather_milp_b4_relay.json with milp_chunking 'fine' (b = 1, one MILP chunk per GPU identity, 8 columns per host instead of 2) and num_epochs 31. Under b4 a host takes 62 whole 4 GB bundles, 7.75 epochs of ingress rounded up to 8, so the coarse finish is 8/7.75 = +3.2% over the fluid ingress bound 0.62 s at any epoch length. With b = 1, a host takes 248 chunks at 8 per epoch over its rack-switch link: 248 / 8 = 31 epochs exactly, so the fluid bound is reachable. SLOWEST_LINK now gives a 0.02 s (1 GB over a 50 GB/s pod-spine <-> aggregation cable) epoch, every per-epoch capacity keeps its b4 count (now in 1 GB chunks), and num_epochs 31 IS the ingress bound (earliest finish epoch 30 of 31), so the makespan tier is a pure feasibility search (pre-root NoRel, Cuts 0, stop at the floor). The equivariance group is the b4 one (order 32): capacities in chunks per epoch are unchanged, so the same shifts are lossless. The unrestricted model is ~16x b4 (4x columns, ~4x epochs): the rail makespan-only version (_fine_makespan, no equivariance, 2026-12-15) built 6.98M rows / 4.85M integer columns, presolved in 438 s, and found NO schedule in 6 h of NoRel -- this asks whether the equivariant rung finds one. Then host_relay and switch_chain as in the base (900 s each, LP-relaxation stops), on the unrestricted model. Gurobi limit 6 h. Everything else as the base; its comment follows. Base comment: pod_tapered_256gpu_hierarchical_allgather_milp_b4.json with reduce_relay: after the makespan solve, host_relay (the sends hosts forward for others, at most 900 s, stops at 0) runs before switch_chain, for shorter dependency chains -- what sets the finish at small sizes. Everything else as there; see its _comment.",
+  "_expected": "Not run yet (written 2026-12-18). Success = makespan 31 of 31 coarse epochs (0.62 s coarse), rung 1 certified at the floor; b4 reached 8 epochs = 3.2% over it.",
+  "TopologyParams": {
+    "topo_file": "teccl/topologies/pod_tapered_256gpu.topo",
+    "name": "PodTapered256",
+    "chassis": 1,
+    "chunk_size": 1
+  },
+  "GurobiParams": {
+    "time_limit": 6,
+    "output_flag": 1,
+    "log_to_console": 0,
+    "log_file": "_pod_tapered_256gpu_hierarchical_allgather_milp_fine_relay",
+    "mip_gap": 0.0001,
+    "mip_focus": 1,
+    "feasibility_tol": 0.0001,
+    "intfeas_tol": 0.0001,
+    "optimality_tol": 0.0001
+  },
+  "InstanceParams": {
+    "collective": 1,
+    "formulation": 1,
+    "num_chunks": 1,
+    "epoch_type": 2,
+    "epoch_multiplier": 1,
+    "epoch_duration": -1,
+    "num_epochs": 31,
+    "alpha_threshold": 0.1,
+    "switch_copy": [
+      true,
+      false
+    ],
+    "switch_pipeline": true,
+    "symmetry": false,
+    "switch_no_drop": true,
+    "objective_type": 6,
+    "solution_method": 1,
+    "hierarchical": true,
+    "hierarchy_prefix": "pod_tapered_256gpu_hierarchical_allgather_milp_fine_relay",
+    "hierarchy_side_outputs": true,
+    "schedule_output_file": "Schedules/pod_tapered_256gpu_hierarchical_allgather_milp_fine_relay_flat.json",
+    "milp_chunking": "fine",
+    "reduce_relay": true
+  }
+}
