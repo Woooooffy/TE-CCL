@@ -1,0 +1,603 @@
+
+Gurobi 13.0.2 (linux64) logging started Fri Dec 18 09:13:56 2026
+
+Set parameter LogFile to value "Logs/Allgather_MILP_PodTapered256_66-nodes_8-chunks_31-epochs_0.02-epochduration_ObjectiveType.LEXICOGRAPHIC_pod_tapered_256gpu_hierarchical_allgather_milp_fine_relay.log"
+Set parameter LogToConsole to value 0
+Set parameter OutputFlag to value 1
+Set parameter TimeLimit to value 21600
+Set parameter FeasibilityTol to value 0.0001
+Set parameter IntFeasTol to value 0.0001
+Set parameter OptimalityTol to value 0.0001
+Set parameter MIPGap to value 0.0001
+Set parameter Crossover to value -1
+Set parameter MIPFocus to value 1
+Set parameter Method to value -1
+Set parameter NodeMethod to value -1
+Set parameter Heuristics to value 0.05
+Set parameter Presolve to value -1
+Set parameter SolutionLimit to value 2000000
+Set parameter PreSOS1BigM to value 1000000
+switch loops: a switch sends up only what came from below (3 switch levels, ordering rows on 0 sideways links)
+equivariance: 32 sources; coordinates atsw(2), pod(4), pod.ctsw(4), pod.rack(4), pod.rack.host(2); 255 automorphic shifts; largest group order 32, 3 generator(s), no link fixed [pod.ctsw+1,pod.rack+1; pod+1; atsw+1,pod.ctsw+1,pod.rack+3,pod.rack.host+1]; 3 rung(s); search 3.7 s
+Set parameter TimeLimit to value 1.0796925524473190e+03
+Set parameter NoRelHeurTime to value 9.7172329720258710e+02
+Set parameter Cuts to value 0
+Set parameter BestObjStop to value -1e+100
+Set parameter BestObjStop to value -1
+lexicographic: tier 1 (makespan), earliest finish epoch 30 by ingress count = the horizon's last, so a pure feasibility search, equivariant rung 1 of 3 (group order 32, 3 generator(s), no link fixed; 1960440 rows), time limit 1080 s, 972 s of pre-root NoRel search, Cuts 0, stop at the floor -1
+Gurobi Optimizer version 13.0.2 build v13.0.2rc1 (linux64 - "Ubuntu 22.04.5 LTS")
+
+CPU model: Intel(R) Xeon(R) Platinum 8180 CPU @ 2.50GHz, instruction set [SSE2|AVX|AVX2|AVX512]
+Thread count: 112 physical cores, 224 logical processors, using up to 32 threads
+
+Non-default parameters:
+SolutionLimit  2000000
+TimeLimit  1.0796925524473190e+03
+BestObjStop  -1
+FeasibilityTol  0.0001
+IntFeasTol  0.0001
+OptimalityTol  0.0001
+MIPFocus  1
+NoRelHeurTime  9.7172329720258710e+02
+Cuts  0
+LogToConsole  0
+PreSOS1BigM  1000000
+
+Academic license 2766017 - for non-commercial use only - registered to wa___@mit.edu
+Optimize a model with 5317592 rows, 2793503 columns and 26127536 nonzeros (Min)
+Model fingerprint: 0x033c22b3
+Model has 31 linear objective coefficients
+Variable types: 31 continuous, 2793472 integer (0 binary)
+Coefficient statistics:
+  Matrix range     [1e+00, 1e+00]
+  Objective range  [1e+00, 1e+00]
+  Bounds range     [1e+00, 1e+00]
+  RHS range        [1e+00, 8e+00]
+
+Presolve removed 317440 rows and 293662 columns (presolve time = 5s)...
+Presolve removed 2503312 rows and 2479534 columns (presolve time = 12s)...
+Presolve removed 2503312 rows and 2508975 columns (presolve time = 16s)...
+Presolve removed 2553368 rows and 2508975 columns (presolve time = 22s)...
+Presolve removed 2553368 rows and 2508975 columns
+Presolve time: 21.82s
+Presolved: 2764224 rows, 284528 columns, 20950656 nonzeros
+Variable types: 0 continuous, 284528 integer (284528 binary)
+Performing another presolve...
+Presolve removed 0 rows and 0 columns (presolve time = 5s)...
+Presolve removed 0 rows and 0 columns (presolve time = 11s)...
+Presolve removed 2239409 rows and 0 columns (presolve time = 16s)...
+Presolve removed 2239409 rows and 0 columns
+Presolve time: 16.35s
+Performing another presolve...
+Presolve removed 67640 rows and 51328 columns (presolve time = 5s)...
+Presolve removed 77496 rows and 51328 columns (presolve time = 10s)...
+Presolve removed 116080 rows and 71312 columns (presolve time = 15s)...
+Presolve removed 134990 rows and 86316 columns (presolve time = 20s)...
+Presolve removed 172314 rows and 101320 columns (presolve time = 25s)...
+Presolve removed 233880 rows and 116324 columns (presolve time = 30s)...
+Presolve removed 289680 rows and 149804 columns (presolve time = 35s)...
+Presolve removed 334320 rows and 172124 columns (presolve time = 40s)...
+Presolve removed 401280 rows and 205604 columns (presolve time = 45s)...
+Presolve removed 434760 rows and 216764 columns
+Presolve time: 46.69s
+Performing another presolve...
+Presolve removed 5819 rows and 22 columns
+Presolve time: 3.87s
+Starting NoRel heuristic
+Found phase-1 solution: relaxation 27
+Found phase-1 solution: relaxation 25
+Found phase-1 solution: relaxation 24
+Found phase-1 solution: relaxation 23
+Found phase-1 solution: relaxation 22
+Found phase-1 solution: relaxation 20
+Found phase-1 solution: relaxation 15
+Found phase-1 solution: relaxation 14
+Elapsed time for NoRel heuristic: 6s (best bound -1)
+Found phase-1 solution: relaxation 13
+Elapsed time for NoRel heuristic: 14s (best bound -1)
+Found phase-1 solution: relaxation 12
+Found phase-1 solution: relaxation 10
+Found phase-1 solution: relaxation 9
+Found phase-1 solution: relaxation 8
+Elapsed time for NoRel heuristic: 23s (best bound -1)
+Found phase-1 solution: relaxation 7
+Elapsed time for NoRel heuristic: 32s (best bound -1)
+Elapsed time for NoRel heuristic: 45s (best bound -1)
+Elapsed time for NoRel heuristic: 55s (best bound -1)
+Elapsed time for NoRel heuristic: 91s (best bound -1)
+Found phase-1 solution: relaxation 6
+Elapsed time for NoRel heuristic: 129s (best bound -1)
+Elapsed time for NoRel heuristic: 137s (best bound -1)
+Elapsed time for NoRel heuristic: 149s (best bound -1)
+Elapsed time for NoRel heuristic: 162s (best bound -1)
+Found phase-1 solution: relaxation 5
+Elapsed time for NoRel heuristic: 218s (best bound -1)
+Elapsed time for NoRel heuristic: 232s (best bound -1)
+Found phase-1 solution: relaxation 4
+Elapsed time for NoRel heuristic: 252s (best bound -1)
+Elapsed time for NoRel heuristic: 264s (best bound -1)
+Found phase-1 solution: relaxation 3
+Elapsed time for NoRel heuristic: 291s (best bound -1)
+Elapsed time for NoRel heuristic: 306s (best bound -1)
+Elapsed time for NoRel heuristic: 332s (best bound -1)
+Elapsed time for NoRel heuristic: 355s (best bound -1)
+Elapsed time for NoRel heuristic: 423s (best bound -1)
+Elapsed time for NoRel heuristic: 488s (best bound -1)
+Found phase-1 solution: relaxation 2
+Elapsed time for NoRel heuristic: 559s (best bound -1)
+Elapsed time for NoRel heuristic: 580s (best bound -1)
+Found phase-1 solution: relaxation 1
+Elapsed time for NoRel heuristic: 604s (best bound -1)
+Elapsed time for NoRel heuristic: 627s (best bound -1)
+Elapsed time for NoRel heuristic: 661s (best bound -1)
+Elapsed time for NoRel heuristic: 684s (best bound -1)
+Elapsed time for NoRel heuristic: 788s (best bound -1)
+Found phase-1 solution: relaxation 0
+Found heuristic solution: objective -1.0000000
+Transition to phase 2
+Elapsed time for NoRel heuristic: 873s (best bound -1)
+NoRel heuristic complete
+
+Explored 1 nodes (0 simplex iterations) in 1005.66 seconds (471.89 work units)
+Thread count was 32 (of 224 available processors)
+
+Solution count 1: -1 
+
+Optimal solution found (tolerance 1.00e-04)
+Best objective -1.000000000000e+00, best bound -1.000000000000e+00, gap 0.0000%
+equivariance: rung 1 schedule -1 after 1006.6 s, = the floor -1, so optimal without the restriction too
+equivariance: 1960440 rows released, host_relay is solved on the unrestricted model from the equivariant schedule
+Set parameter Method to value 2
+Set parameter Crossover to value 0
+Set parameter TimeLimit to value 90
+Gurobi Optimizer version 13.0.2 build v13.0.2rc1 (linux64 - "Ubuntu 22.04.5 LTS")
+
+CPU model: Intel(R) Xeon(R) Platinum 8180 CPU @ 2.50GHz, instruction set [SSE2|AVX|AVX2|AVX512]
+Thread count: 112 physical cores, 224 logical processors, using up to 32 threads
+
+Non-default parameters:
+SolutionLimit  2000000
+TimeLimit  90
+BestObjStop  -1
+FeasibilityTol  0.0001
+IntFeasTol  0.0001
+OptimalityTol  0.0001
+Method  2
+Crossover  0
+MIPFocus  1
+NoRelHeurTime  9.7172329720258710e+02
+Cuts  0
+LogToConsole  0
+PreSOS1BigM  1000000
+
+Academic license 2766017 - for non-commercial use only - registered to wa___@mit.edu
+Optimize a model with 3357153 rows, 2793503 columns and 22206687 nonzeros (Min)
+Model fingerprint: 0x61cc4c11
+Model has 246016 linear objective coefficients
+Coefficient statistics:
+  Matrix range     [1e+00, 1e+00]
+  Objective range  [1e+00, 1e+00]
+  Bounds range     [1e+00, 1e+00]
+  RHS range        [1e+00, 8e+00]
+
+Presolve removed 345874 rows and 330000 columns (presolve time = 6s)...
+Presolve removed 807201 rows and 791327 columns (presolve time = 10s)...
+Presolve removed 807201 rows and 791327 columns (presolve time = 15s)...
+Presolve removed 807201 rows and 791327 columns
+Presolve time: 16.16s
+Presolved: 2549952 rows, 2002176 columns, 21627200 nonzeros
+Ordering time: 0.01s
+
+Barrier statistics:
+ AA' NZ     : 6.367e+04
+ Factor NZ  : 1.930e+05 (roughly 6 MB of memory)
+ Factor Ops : 8.403e+06 (less than 1 second per iteration)
+ Threads    : 32
+
+                  Objective                Residual
+Iter       Primal          Dual         Primal    Dual     Compl     Time
+   0   9.47950227e+06 -6.47168811e+04  3.54e+03 0.00e+00  2.55e+03    22s
+   1   4.17281836e+06 -8.65371686e+04  1.69e+03 5.07e+00  1.23e+03    22s
+   2   6.49730689e+05 -8.11298629e+04  2.88e+02 5.68e-14  2.16e+02    22s
+   3   9.67819537e+04 -5.61979455e+04  4.09e+01 8.53e-14  3.39e+01    22s
+   4   3.72345245e+04 -3.03959283e+04  1.47e+01 8.53e-14  1.23e+01    22s
+   5   1.16790120e+04 -1.26095880e+04  3.71e+00 8.53e-14  3.16e+00    22s
+   6   1.96443811e+03 -7.21097200e+03  5.05e-01 5.68e-14  7.75e-01    22s
+   7   8.77371466e+02 -3.16350824e+03  1.84e-01 5.68e-14  3.10e-01    22s
+   8   2.38586583e+02 -8.79865642e+02  2.79e-02 5.68e-14  7.73e-02    22s
+   9   2.13947982e+01 -1.04496431e+02  1.91e-03 5.68e-14  8.37e-03    22s
+  10   3.40177172e-01 -1.39636276e+00  1.81e-05 5.68e-14  1.15e-04    22s
+  11   1.57791481e-05 -2.19570060e-05  6.37e-10 5.68e-14  2.50e-09    22s
+  12   1.57791496e-11 -2.60720712e-11  8.02e-14 5.68e-14  2.86e-15    22s
+
+Barrier solved model in 12 iterations and 21.93 seconds (13.50 work units)
+Optimal objective 1.57791496e-11
+
+lexicographic: host_relay is at least -0 (LP relaxation, rounded up, 24 s)
+Set parameter Method to value 2
+Set parameter TimeLimit to value 900
+Set parameter NoRelHeurTime to value 810
+Set parameter Cuts to value -1
+Set parameter BestObjStop to value -1e+100
+Set parameter BestObjStop to value 0
+lexicographic: tier 2 (host_relay), makespan pinned at -1, start 4416, time limit 900 s, 810 s of pre-root NoRel search, stop at the floor 0, root LP Method 2
+Gurobi Optimizer version 13.0.2 build v13.0.2rc1 (linux64 - "Ubuntu 22.04.5 LTS")
+
+CPU model: Intel(R) Xeon(R) Platinum 8180 CPU @ 2.50GHz, instruction set [SSE2|AVX|AVX2|AVX512]
+Thread count: 112 physical cores, 224 logical processors, using up to 32 threads
+
+Non-default parameters:
+SolutionLimit  2000000
+TimeLimit  900
+BestObjStop  0
+FeasibilityTol  0.0001
+IntFeasTol  0.0001
+OptimalityTol  0.0001
+Method  2
+MIPFocus  1
+NoRelHeurTime  810
+LogToConsole  0
+PreSOS1BigM  1000000
+
+Academic license 2766017 - for non-commercial use only - registered to wa___@mit.edu
+Optimize a model with 3357153 rows, 2793503 columns and 22206687 nonzeros (Min)
+Model fingerprint: 0xf27fcbf7
+Model has 246016 linear objective coefficients
+Variable types: 31 continuous, 2793472 integer (0 binary)
+Coefficient statistics:
+  Matrix range     [1e+00, 1e+00]
+  Objective range  [1e+00, 1e+00]
+  Bounds range     [1e+00, 1e+00]
+  RHS range        [1e+00, 8e+00]
+
+Loaded user MIP start with objective 4416
+Processing MIP start from previous solve: 0 nodes explored in subMIP, total elapsed time 6s
+MIP start from previous solve did not produce a new incumbent solution
+Processed MIP start in 6.10 seconds (2.95 work units)
+
+Presolve removed 571393 rows and 547614 columns (presolve time = 5s)...
+Presolve removed 592929 rows and 577055 columns (presolve time = 10s)...
+Presolve removed 592929 rows and 577055 columns (presolve time = 15s)...
+Presolve removed 630625 rows and 614751 columns (presolve time = 20s)...
+Presolve removed 630625 rows and 614751 columns (presolve time = 25s)...
+Presolve removed 630625 rows and 614751 columns (presolve time = 30s)...
+Presolve removed 630625 rows and 614751 columns (presolve time = 35s)...
+Presolve removed 630625 rows and 614751 columns (presolve time = 40s)...
+Presolve removed 630625 rows and 614751 columns (presolve time = 46s)...
+Presolve removed 630625 rows and 614751 columns (presolve time = 50s)...
+Presolve removed 630625 rows and 614751 columns (presolve time = 55s)...
+Presolve removed 630625 rows and 614751 columns (presolve time = 60s)...
+Presolve removed 630625 rows and 614751 columns (presolve time = 65s)...
+Presolve removed 630625 rows and 614751 columns (presolve time = 70s)...
+Presolve removed 630625 rows and 614751 columns (presolve time = 76s)...
+Presolve removed 630625 rows and 614751 columns (presolve time = 80s)...
+Presolve removed 630625 rows and 614751 columns (presolve time = 85s)...
+Presolve removed 630625 rows and 614751 columns (presolve time = 90s)...
+Presolve removed 630625 rows and 614751 columns (presolve time = 95s)...
+Presolve removed 630625 rows and 614751 columns (presolve time = 100s)...
+Presolve removed 630625 rows and 614751 columns
+Presolve time: 102.15s
+Presolved: 2726528 rows, 2178752 columns, 20887168 nonzeros
+Variable types: 0 continuous, 2178752 integer (2178752 binary)
+Starting NoRel heuristic
+Found heuristic solution: objective 4256.0000000
+Found heuristic solution: objective 4252.0000000
+Found heuristic solution: objective 4251.0000000
+Found heuristic solution: objective 4249.0000000
+Elapsed time for NoRel heuristic: 10s (best bound 0)
+Elapsed time for NoRel heuristic: 61s (best bound 0)
+Found heuristic solution: objective 4230.0000000
+Found heuristic solution: objective 4199.0000000
+Found heuristic solution: objective 4196.0000000
+Found heuristic solution: objective 4195.0000000
+Found heuristic solution: objective 4193.0000000
+Found heuristic solution: objective 4187.0000000
+Found heuristic solution: objective 4181.0000000
+Elapsed time for NoRel heuristic: 94s (best bound 0)
+Found heuristic solution: objective 4079.0000000
+Found heuristic solution: objective 3800.0000000
+Elapsed time for NoRel heuristic: 111s (best bound 0)
+Found heuristic solution: objective 3692.0000000
+Found heuristic solution: objective 3573.0000000
+Elapsed time for NoRel heuristic: 127s (best bound 0)
+Found heuristic solution: objective 3484.0000000
+Found heuristic solution: objective 3419.0000000
+Elapsed time for NoRel heuristic: 159s (best bound 0)
+Found heuristic solution: objective 3402.0000000
+Found heuristic solution: objective 3376.0000000
+Elapsed time for NoRel heuristic: 178s (best bound 0)
+Found heuristic solution: objective 3321.0000000
+Found heuristic solution: objective 3222.0000000
+Elapsed time for NoRel heuristic: 199s (best bound 0)
+Found heuristic solution: objective 3186.0000000
+Found heuristic solution: objective 3114.0000000
+Elapsed time for NoRel heuristic: 232s (best bound 0)
+Found heuristic solution: objective 3102.0000000
+Found heuristic solution: objective 3090.0000000
+Elapsed time for NoRel heuristic: 250s (best bound 0)
+Found heuristic solution: objective 3044.0000000
+Found heuristic solution: objective 3000.0000000
+Elapsed time for NoRel heuristic: 279s (best bound 0)
+Found heuristic solution: objective 2883.0000000
+Elapsed time for NoRel heuristic: 319s (best bound 0)
+Found heuristic solution: objective 2872.0000000
+Found heuristic solution: objective 2855.0000000
+Elapsed time for NoRel heuristic: 339s (best bound 0)
+Found heuristic solution: objective 2759.0000000
+Elapsed time for NoRel heuristic: 366s (best bound 0)
+Found heuristic solution: objective 2725.0000000
+Found heuristic solution: objective 2689.0000000
+Elapsed time for NoRel heuristic: 414s (best bound 0)
+Found heuristic solution: objective 2674.0000000
+Found heuristic solution: objective 2656.0000000
+Elapsed time for NoRel heuristic: 442s (best bound 0)
+Found heuristic solution: objective 2622.0000000
+Found heuristic solution: objective 2587.0000000
+Elapsed time for NoRel heuristic: 467s (best bound 0)
+Found heuristic solution: objective 2547.0000000
+Found heuristic solution: objective 2518.0000000
+Elapsed time for NoRel heuristic: 515s (best bound 0)
+Found heuristic solution: objective 2495.0000000
+Found heuristic solution: objective 2482.0000000
+Elapsed time for NoRel heuristic: 545s (best bound 0)
+Found heuristic solution: objective 2449.0000000
+Found heuristic solution: objective 2419.0000000
+Elapsed time for NoRel heuristic: 578s (best bound 0)
+Found heuristic solution: objective 2386.0000000
+Found heuristic solution: objective 2357.0000000
+Elapsed time for NoRel heuristic: 607s (best bound 0)
+Found heuristic solution: objective 2345.0000000
+Found heuristic solution: objective 2275.0000000
+Elapsed time for NoRel heuristic: 659s (best bound 0)
+Found heuristic solution: objective 2268.0000000
+Found heuristic solution: objective 2261.0000000
+Elapsed time for NoRel heuristic: 692s (best bound 0)
+Found heuristic solution: objective 2229.0000000
+Found heuristic solution: objective 2204.0000000
+Elapsed time for NoRel heuristic: 728s (best bound 0)
+Found heuristic solution: objective 2170.9999995
+Found heuristic solution: objective 2151.0000000
+Elapsed time for NoRel heuristic: 789s (best bound 0)
+NoRel heuristic complete
+
+Explored 0 nodes (0 simplex iterations) in 901.73 seconds (273.18 work units)
+Thread count was 32 (of 224 available processors)
+
+Solution count 10: 2151 2171 2204 ... 2386
+
+Time limit reached
+Best objective 2.151000000000e+03, best bound 0.000000000000e+00, gap 100.0000%
+lexicographic: host_relay 2151, at least -0: gap 100.0%
+Set parameter Method to value 2
+Set parameter Crossover to value 0
+Set parameter TimeLimit to value 90
+Gurobi Optimizer version 13.0.2 build v13.0.2rc1 (linux64 - "Ubuntu 22.04.5 LTS")
+
+CPU model: Intel(R) Xeon(R) Platinum 8180 CPU @ 2.50GHz, instruction set [SSE2|AVX|AVX2|AVX512]
+Thread count: 112 physical cores, 224 logical processors, using up to 32 threads
+
+Non-default parameters:
+SolutionLimit  2000000
+TimeLimit  90
+BestObjStop  0
+FeasibilityTol  0.0001
+IntFeasTol  0.0001
+OptimalityTol  0.0001
+Method  2
+Crossover  0
+MIPFocus  1
+NoRelHeurTime  810
+LogToConsole  0
+PreSOS1BigM  1000000
+
+Academic license 2766017 - for non-commercial use only - registered to wa___@mit.edu
+Optimize a model with 3357154 rows, 2793503 columns and 22452703 nonzeros (Min)
+Model fingerprint: 0x8103d722
+Model has 1777664 linear objective coefficients
+Coefficient statistics:
+  Matrix range     [1e+00, 1e+00]
+  Objective range  [1e+00, 1e+00]
+  Bounds range     [1e+00, 1e+00]
+  RHS range        [1e+00, 2e+03]
+
+Presolve removed 338977 rows and 323103 columns (presolve time = 5s)...
+Presolve removed 807201 rows and 791327 columns (presolve time = 10s)...
+Presolve removed 807201 rows and 791327 columns (presolve time = 17s)...
+Presolve removed 807201 rows and 791327 columns
+Presolve time: 19.62s
+Presolved: 2549953 rows, 2002176 columns, 21865280 nonzeros
+Ordering time: 0.01s
+
+Barrier statistics:
+ AA' NZ     : 6.729e+04
+ Factor NZ  : 1.993e+05 (roughly 6 MB of memory)
+ Factor Ops : 8.769e+06 (less than 1 second per iteration)
+ Threads    : 32
+
+                  Objective                Residual
+Iter       Primal          Dual         Primal    Dual     Compl     Time
+   0   8.62937853e+07 -1.15386948e+06  7.28e+04 0.00e+00  3.86e+04    26s
+   1   4.86989336e+07 -1.60212682e+06  4.16e+04 1.47e+02  2.22e+04    26s
+   2   1.09205470e+07 -1.79584372e+06  9.43e+03 1.36e-12  5.31e+03    26s
+   3   1.61290107e+06 -1.27132655e+06  1.36e+03 1.14e-12  8.30e+02    26s
+   4   9.69499665e+05 -6.98989539e+05  8.06e+02 9.09e-13  4.65e+02    26s
+   5   3.09861971e+05 -3.60879927e+05  2.41e+02 8.81e-13  1.37e+02    26s
+   6   1.01922587e+05 -1.45523885e+05  6.52e+01 9.09e-13  3.68e+01    26s
+   7   2.80431559e+04 -7.21438522e+04  6.59e+00 3.30e-13  8.13e+00    26s
+   8   1.52881268e+04 -3.51558308e+04  2.31e-01 2.01e-13  3.35e+00    26s
+   9   9.25183501e+03 -8.51670682e+03  1.15e-02 4.96e-13  1.17e+00    26s
+  10   5.86726381e+03  1.16040125e+03  1.32e-03 1.22e-12  3.10e-01    26s
+  11   5.04119525e+03  3.64056371e+03  5.36e-04 1.84e-12  9.22e-02    26s
+  12   4.72438576e+03  4.09222016e+03  2.01e-04 5.08e-12  4.16e-02    26s
+  13   4.59130089e+03  4.38094265e+03  4.08e-05 6.49e-12  1.38e-02    26s
+  14   4.54147454e+03  4.50010008e+03  5.64e-06 4.78e-12  2.72e-03    26s
+  15   4.52523851e+03  4.51469883e+03  1.43e-06 8.79e-12  6.94e-04    26s
+  16   4.51952030e+03  4.51801965e+03  2.53e-07 8.47e-12  9.88e-05    26s
+  17   4.51896796e+03  4.51822503e+03  1.41e-07 4.67e-12  4.89e-05    26s
+  18   4.51855416e+03  4.51831114e+03  4.40e-08 9.45e-12  1.60e-05    26s
+  19   4.51834658e+03  4.51833029e+03  1.83e-09 6.97e-12  1.07e-06    26s
+  20   4.51833592e+03  4.51833439e+03  1.09e-09 5.78e-12  1.00e-07    26s
+  21   4.51833549e+03  4.51833548e+03  1.87e-10 7.69e-12  9.20e-10    26s
+
+Barrier solved model in 21 iterations and 26.36 seconds (13.71 work units)
+Optimal objective 4.51833549e+03
+
+lexicographic: switch_chain is at least 4519 (LP relaxation, rounded up, 30 s)
+Set parameter MIPGap to value 0.05
+Set parameter TimeLimit to value 900
+Set parameter NoRelHeurTime to value 810
+Set parameter Cuts to value -1
+Set parameter BestObjStop to value -1e+100
+Set parameter BestObjStop to value 0
+Set parameter BestObjStop to value 4.7568421052631584e+03
+lexicographic: tier 3 (switch_chain), host_relay pinned at 2151, start 16106, time limit 900 s, 810 s of pre-root NoRel search, stop at the floor 0, or at 4756.84, within the gap of the LP relaxation, MIPGap 0.05, root LP Method 2
+Gurobi Optimizer version 13.0.2 build v13.0.2rc1 (linux64 - "Ubuntu 22.04.5 LTS")
+
+CPU model: Intel(R) Xeon(R) Platinum 8180 CPU @ 2.50GHz, instruction set [SSE2|AVX|AVX2|AVX512]
+Thread count: 112 physical cores, 224 logical processors, using up to 32 threads
+
+Non-default parameters:
+SolutionLimit  2000000
+TimeLimit  900
+BestObjStop  4.7568421052631584e+03
+FeasibilityTol  0.0001
+IntFeasTol  0.0001
+MIPGap  0.05
+OptimalityTol  0.0001
+Method  2
+MIPFocus  1
+NoRelHeurTime  810
+LogToConsole  0
+PreSOS1BigM  1000000
+
+Academic license 2766017 - for non-commercial use only - registered to wa___@mit.edu
+Optimize a model with 3357154 rows, 2793503 columns and 22452703 nonzeros (Min)
+Model fingerprint: 0xfae73b6c
+Model has 1777664 linear objective coefficients
+Variable types: 31 continuous, 2793472 integer (0 binary)
+Coefficient statistics:
+  Matrix range     [1e+00, 1e+00]
+  Objective range  [1e+00, 1e+00]
+  Bounds range     [1e+00, 1e+00]
+  RHS range        [1e+00, 2e+03]
+
+Loaded user MIP start with objective 16106
+Processing MIP start from previous solve: 0 nodes explored in subMIP, total elapsed time 5s
+MIP start from previous solve did not produce a new incumbent solution
+Processed MIP start in 6.06 seconds (2.97 work units)
+
+Presolve removed 571393 rows and 547614 columns (presolve time = 5s)...
+Presolve removed 592929 rows and 577055 columns (presolve time = 11s)...
+Presolve removed 592929 rows and 577055 columns (presolve time = 15s)...
+Presolve removed 595874 rows and 580000 columns (presolve time = 21s)...
+Presolve removed 630625 rows and 614751 columns (presolve time = 25s)...
+Presolve removed 630625 rows and 614751 columns (presolve time = 30s)...
+Presolve removed 630625 rows and 614751 columns (presolve time = 35s)...
+Presolve removed 630625 rows and 614751 columns (presolve time = 40s)...
+Presolve removed 630625 rows and 614751 columns (presolve time = 46s)...
+Presolve removed 630625 rows and 614751 columns (presolve time = 50s)...
+Presolve removed 630625 rows and 614751 columns (presolve time = 55s)...
+Presolve removed 630625 rows and 614751 columns (presolve time = 60s)...
+Presolve removed 630625 rows and 614751 columns (presolve time = 65s)...
+Presolve removed 630625 rows and 614751 columns (presolve time = 71s)...
+Presolve removed 630625 rows and 614751 columns (presolve time = 75s)...
+Presolve removed 630625 rows and 614751 columns (presolve time = 80s)...
+Presolve removed 630625 rows and 614751 columns (presolve time = 85s)...
+Presolve removed 630625 rows and 614751 columns (presolve time = 91s)...
+Presolve removed 630625 rows and 614751 columns (presolve time = 95s)...
+Presolve removed 630625 rows and 614751 columns (presolve time = 101s)...
+Presolve removed 630625 rows and 614751 columns (presolve time = 105s)...
+Presolve removed 630625 rows and 614751 columns (presolve time = 112s)...
+Presolve removed 630625 rows and 614751 columns
+Presolve time: 114.38s
+Presolved: 2726529 rows, 2178752 columns, 21125248 nonzeros
+Variable types: 0 continuous, 2178752 integer (2178752 binary)
+Starting NoRel heuristic
+Found heuristic solution: objective 16104.000000
+Found heuristic solution: objective 16100.000000
+Found heuristic solution: objective 16099.000000
+Found heuristic solution: objective 16098.000000
+Elapsed time for NoRel heuristic: 12s (best bound 0)
+Found heuristic solution: objective 16096.000000
+Elapsed time for NoRel heuristic: 52s (best bound 0)
+Found heuristic solution: objective 16080.000000
+Found heuristic solution: objective 16026.000000
+Found heuristic solution: objective 15994.000000
+Elapsed time for NoRel heuristic: 82s (best bound 0)
+Found heuristic solution: objective 15868.000000
+Found heuristic solution: objective 15351.000000
+Elapsed time for NoRel heuristic: 105s (best bound 0)
+Found heuristic solution: objective 15158.999998
+Found heuristic solution: objective 14886.000000
+Elapsed time for NoRel heuristic: 138s (best bound 0)
+Found heuristic solution: objective 14790.999998
+Found heuristic solution: objective 14773.000000
+Elapsed time for NoRel heuristic: 153s (best bound 0)
+Found heuristic solution: objective 14616.000000
+Found heuristic solution: objective 14424.000000
+Elapsed time for NoRel heuristic: 205s (best bound 0)
+Found heuristic solution: objective 14377.000000
+Found heuristic solution: objective 14351.000000
+Elapsed time for NoRel heuristic: 226s (best bound 0)
+Found heuristic solution: objective 14350.000000
+Found heuristic solution: objective 14336.000000
+Found heuristic solution: objective 14056.000000
+Elapsed time for NoRel heuristic: 251s (best bound 0)
+Found heuristic solution: objective 14055.000000
+Found heuristic solution: objective 14039.999998
+Found heuristic solution: objective 13828.000000
+Elapsed time for NoRel heuristic: 272s (best bound 0)
+Found heuristic solution: objective 13738.000000
+Found heuristic solution: objective 13626.000000
+Elapsed time for NoRel heuristic: 286s (best bound 0)
+Found heuristic solution: objective 13473.999998
+Elapsed time for NoRel heuristic: 322s (best bound 0)
+Found heuristic solution: objective 13472.999998
+Found heuristic solution: objective 13452.999998
+Found heuristic solution: objective 13422.000000
+Elapsed time for NoRel heuristic: 348s (best bound 0)
+Found heuristic solution: objective 13421.000000
+Found heuristic solution: objective 13331.999998
+Found heuristic solution: objective 13224.000000
+Elapsed time for NoRel heuristic: 378s (best bound 0)
+Found heuristic solution: objective 13058.000000
+Elapsed time for NoRel heuristic: 427s (best bound 0)
+Found heuristic solution: objective 13043.999998
+Found heuristic solution: objective 13002.000000
+Elapsed time for NoRel heuristic: 455s (best bound 0)
+Found heuristic solution: objective 12945.000000
+Found heuristic solution: objective 12902.999995
+Elapsed time for NoRel heuristic: 486s (best bound 0)
+Found heuristic solution: objective 12840.999998
+Found heuristic solution: objective 12679.000000
+Elapsed time for NoRel heuristic: 571s (best bound 0)
+Found heuristic solution: objective 12584.999998
+Found heuristic solution: objective 12454.000000
+Elapsed time for NoRel heuristic: 603s (best bound 0)
+Found heuristic solution: objective 12407.000000
+Found heuristic solution: objective 12344.000000
+Elapsed time for NoRel heuristic: 638s (best bound 0)
+Found heuristic solution: objective 12300.000000
+Found heuristic solution: objective 12259.000000
+Elapsed time for NoRel heuristic: 667s (best bound 0)
+Found heuristic solution: objective 12224.000000
+Found heuristic solution: objective 12164.000000
+Elapsed time for NoRel heuristic: 701s (best bound 0)
+Found heuristic solution: objective 12133.000000
+Found heuristic solution: objective 12084.000000
+Elapsed time for NoRel heuristic: 735s (best bound 0)
+Found heuristic solution: objective 12083.000000
+Found heuristic solution: objective 12065.000000
+Found heuristic solution: objective 12001.000000
+Elapsed time for NoRel heuristic: 783s (best bound 0)
+NoRel heuristic complete
+
+Explored 0 nodes (0 simplex iterations) in 909.00 seconds (301.20 work units)
+Thread count was 32 (of 224 available processors)
+
+Solution count 10: 12001 12065 12083 ... 12344
+
+Time limit reached
+Best objective 1.200100000000e+04, best bound 0.000000000000e+00, gap 100.0000%
+lexicographic: switch_chain 12001, at least 4519: gap 62.3%
+lexicographic: makespan -0.999999, host_relay 2151, switch_chain 12001 after 2953 s
