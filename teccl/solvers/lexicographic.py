@@ -59,13 +59,15 @@ in a pass environment the log does not show, and its last pass hung in concurren
          its whole budget there: on dual_plane_spine_down the root proves them in 2-3 s;
        - every tier after makespan stops after LAST_TIER_TIME_LIMIT at the latest, with most of it
          for the pre-root search, and solves its root LP with barrier alone (LAST_TIER_METHOD):
-         closing it only buys a certificate on a secondary cost. The LAST one, which pins nothing
-         for a later tier, also stops within LAST_TIER_MIP_GAP of the optimum. Gurobi has no bound
-         to measure that gap by until its root LP, after the pre-root search, so the tier's LP
-         relaxation is solved first (relaxation_bound) and the search stops by itself at an
-         incumbent within the gap of it (BestObjStop). Without it the search ran its whole budget:
-         on the 256-GPU pod and rail b4 with host_relay, 810 s, against incumbents within 5% of the
-         optimum after 124 s and 669 s.
+         closing it only buys a certificate on a secondary cost. Gurobi has no bound until its
+         root LP, after the pre-root search, so every such tier's LP relaxation is solved first
+         (relaxation_bound; rounded up when the tier's objective is integral) and the search stops
+         by itself (BestObjStop): the LAST one, which pins nothing for a later tier, within
+         LAST_TIER_MIP_GAP of it; one before it (host_relay) AT it, where the incumbent is
+         optimal. Without it the search ran its whole budget: on the 256-GPU pod and rail b4 with
+         host_relay, switch_chain 810 s against incumbents within 5% of the optimum after 124 s
+         and 669 s; on pod b4 without switch copies, host_relay 900 s against its optimum (1280,
+         by the pod-entry count) after 52 s.
      objective_tier_time_limit (hours per tier) overrides a tier's limit, and the run's own time
      limit covers all tiers together. A tier the run has no time left for is skipped, and one that
      ends before Gurobi has even read its start gives that start back: the schedule in hand is
@@ -103,6 +105,11 @@ from teccl.solvers import equivariance
 LAST_TIER_MIP_GAP = 0.05
 LAST_TIER_TIME_LIMIT = 900.0
 RELAXATION_SHARE_OF_LIMIT = 0.1
+# A tier before the last (host_relay) also has its LP relaxation solved first, and stops AT it
+# (rounded up when its objective is integral): an incumbent there is optimal. Its floor 0 is out of
+# reach without switch copies: pod_tapered_256gpu b4 nocopy found 1280 relays, the optimum by the
+# pod-entry count, after 52 s and searched on to the 900 s cap (2026-12-17).
+INTEGRAL_BOUND_TOL = 1e-6
 # Root-LP algorithm of the tiers after makespan while GurobiParams.method is automatic (-1): barrier
 # alone. On rail_optimized_256gpu_dual_plane b4 concurrent LP (deterministic and not) proved the gap
 # at ~1040 s ("Objective cutoff exceeded") and then sat in "Waiting for other threads to finish"
@@ -236,19 +243,22 @@ def solve_lexicographic(f) -> int:
         model.setObjective(expr)
         model.update()
         last = index == len(tiers) - 1
-        bound = None
-        if last:
-            began = time.time()
-            bound = relaxation_bound(model, RELAXATION_SHARE_OF_LIMIT * min(
-                remaining(), _hours(limits[index], LAST_TIER_TIME_LIMIT)))
-            _log(model, f"lexicographic: {name} is at least "
-                        + ("unknown" if bound is None else f"{bound:g}")
-                        + f" (LP relaxation, {time.time() - began:.0f} s)")
+        began = time.time()
+        bound = relaxation_bound(model, RELAXATION_SHARE_OF_LIMIT * min(
+            remaining(), _hours(limits[index], LAST_TIER_TIME_LIMIT)))
+        integral = _integral(model, expr)
+        if bound is not None and integral:
+            bound = float(np.ceil(bound - INTEGRAL_BOUND_TOL))
+        _log(model, f"lexicographic: {name} is at least "
+                    + ("unknown" if bound is None else f"{bound:g}")
+                    + f" (LP relaxation{', rounded up' if integral else ''}, "
+                    + f"{time.time() - began:.0f} s)")
         model.setAttr("Start", all_vars, x)
         _log(model, f"lexicographic: tier {index + 1} ({name}), {prev_name} pinned at "
                     f"{prev_value:g}, start {start_value:g}, "
                     + _tier_params(model, expr, limits[index], remaining(),
-                                   after_makespan=True, last=last, bound=bound))
+                                   after_makespan=True, last=last, bound=bound,
+                                   integral=integral))
         model.optimize()
         status = model.Status
         if model.SolCount == 0:
@@ -394,9 +404,11 @@ def feasibility_tier(f) -> bool:
 def _tier_params(model: gp.Model, expr: gp.LinExpr, hours: Optional[float], remaining: float,
                  after_makespan: bool, last: bool, feasibility: bool = False,
                  probe: bool = False, bound: Optional[float] = None,
-                 two_step: bool = False) -> str:
+                 two_step: bool = False, integral: bool = False) -> str:
     """Set the parameters of one tier's solve (module docstring); returns them as text.
-    bound: a lower bound on the last tier's objective (relaxation_bound)."""
+    bound: a lower bound on the tier's objective (relaxation_bound, rounded up when `integral`:
+    the objective takes integer values only). The last tier stops within its gap of it, a tier
+    before the last at it."""
     size_budget = min(NOREL_MAX_SECONDS, NOREL_SECONDS_PER_NZ * model.NumNZs)
     limit = min(remaining, _hours(hours, LAST_TIER_TIME_LIMIT if after_makespan else remaining))
     if last:
@@ -430,16 +442,35 @@ def _tier_params(model: gp.Model, expr: gp.LinExpr, hours: Optional[float], rema
         model.Params.BestObjStop = floor
         text += f", stop at the floor {floor:g}"
     if bound is not None and bound > 0:
-        # Gurobi's gap is (incumbent - bound) / incumbent.
-        within = bound / (1 - model.Params.MIPGap)
+        if last:
+            # Gurobi's gap is (incumbent - bound) / incumbent.
+            within = bound / (1 - model.Params.MIPGap)
+            why = "within the gap of the LP relaxation"
+        else:
+            # At the bound the incumbent is optimal. An integral objective's incumbents sit within
+            # IntFeasTol per variable of an integer, so half a unit of slack loses nothing.
+            within = bound + (0.5 if integral else INTEGRAL_BOUND_TOL * max(1.0, abs(bound)))
+            why = "the LP relaxation, so optimal"
         if floor is None or within > floor:
             model.Params.BestObjStop = within
-            text += f", or at {within:g}, within the gap of the LP relaxation"
+            text += f", or at {within:g}, {why}"
     if last:
         text += f", MIPGap {model.Params.MIPGap:g}"
     if after_makespan:
         text += f", root LP Method {model.Params.Method}"
     return text
+
+
+def _integral(model: gp.Model, expr: gp.LinExpr) -> bool:
+    """Whether expr takes integer values only: integer constant and coefficients, and every
+    variable integer or binary."""
+    size = expr.size()
+    if not float(expr.getConstant()).is_integer():
+        return False
+    if any(not float(expr.getCoeff(t)).is_integer() for t in range(size)):
+        return False
+    types = model.getAttr("VType", [expr.getVar(t) for t in range(size)]) if size else []
+    return all(t != GRB.CONTINUOUS for t in types)
 
 
 def _hours(hours: Optional[float], default: float) -> float:
