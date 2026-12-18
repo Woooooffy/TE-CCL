@@ -543,7 +543,12 @@ def _solve_mip(cost: np.ndarray, A, lb: np.ndarray, ub: np.ndarray, integer: np.
             model.addConstr(A[hi] @ x <= ub[hi])
         model.optimize()
         if model.Status == GRB.OPTIMAL:
-            return np.asarray(x.X), ""
+            # Gurobi calls a value integral within IntFeasTol (1e-5), HiGHS within 1e-6, and the
+            # caller checks 1e-6: snap what Gurobi accepted, so only a real fraction trips it.
+            xv = np.array(x.X)
+            snap = integer & (np.abs(xv - np.round(xv)) <= model.Params.IntFeasTol)
+            xv[snap] = np.round(xv[snap])
+            return xv, ""
         if model.Status in (GRB.INFEASIBLE, GRB.INF_OR_UNBD, GRB.UNBOUNDED):
             return None, f"Gurobi status {model.Status}"
         logger.debug("placement MIP: Gurobi ended with status %d, retrying with HiGHS",
