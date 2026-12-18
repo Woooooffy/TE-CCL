@@ -9,10 +9,16 @@ This pass closes that gap AFTER the solve, without touching it. Volumes, epochs,
 routes are unchanged; only the port label is new. If the per-port packing succeeds, the
 makespan is preserved exactly.
 
-THE MODEL. Two objects, each a bijection with a physical thing:
+THE MODEL. Three objects, each a bijection with a physical thing:
 
     Flow     <-> a path                       (src, switches, dst)
-    SubFlow  <-> a path plus its ports        (src, switches, dst, one port per hop)
+    TreeFlow <-> a tree of links              (a multicast send, or an in-switch reduction)
+    SubFlow  <-> a route plus its ports       (one port per link of a Flow or a TreeFlow)
+
+A tree is ONE transmission: its branches share links, and a shared link carries it once, on one
+port. So a tree gets a port per LINK, not per branch, and otherwise packs like a path: a link's
+in-port is the port of the tree link(s) into its tail, and a tree rides one SubFlow unless the
+packing has to partition its pieces.
 
 A SubFlow is what actually crosses wires, so it is what everything downstream keys on: the
 channel allocator, the flow-id/route bijection, and the switch forwarding table. Its identity is
@@ -41,7 +47,8 @@ Design notes in port_split_design.md. The two decisions worth knowing here:
   * The port a flow occupies at hop k is decided by its own hop k-1 (leaving u on port p of
     (u,v) IS arriving at v on port p). That dependency runs forward in k within a flow, so
     sweeping by hop index is always well-founded. Sweeping by LINK is not: aggregating the
-    same dependency to link level can produce cycles.
+    same dependency to link level can produce cycles. A tree link's depth is one more than
+    the deepest tree link into its tail (a path's hop k has depth k), so the sweep is by depth.
   * Capacity is per epoch and epochs are independent pools, but one port decision covers a
     piece's whole life -- so this is VECTOR bin packing, and a "size" is a vector, never a
     scalar. Order by peak relative load; score a placement by max over epochs.
@@ -53,10 +60,12 @@ import bisect
 import re
 from collections import defaultdict
 from dataclasses import dataclass, field
-from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
 Link = Tuple[int, int]
-InPort = Tuple[object, int]     # (in-link, or ('origin', gpu) at hop 0; port index on it)
+Edge = Tuple[Link, Tuple[Link, ...]]   # a route's link, and the route's links into its tail
+InPort = Tuple[object, int]     # (in-link, or ('origin', gpu) at depth 0; port index on it)
+InPortOf = Callable[['FlowLoad', 'Piece'], InPort]   # the in-port of a piece at the link solved
 Address = Tuple[int, int, int]  # (origin, chunk, epoch) -- see Piece
 
 
@@ -77,9 +86,69 @@ class Flow:
         p = self.path()
         return list(zip(p, p[1:]))
 
+    def edges(self) -> List[Edge]:
+        """Each hop with the hop it arrives on (none for the first). Positional, so a path that
+        repeats a node still has one in-hop per hop; assign_ports refuses such a path."""
+        h = self.hops()
+        return [(link, (h[k - 1],) if k else ()) for k, link in enumerate(h)]
+
     def __str__(self) -> str:
         via = "->".join(str(s) for s in self.switches)
         return f"{self.src}->{self.dst}" + (f" via {via}" if via else "")
+
+
+@dataclass(frozen=True)
+class TreeFlow:
+    """A tree of links one transmission crosses: a multicast send (an out-tree from its sender:
+    each node entered by one link) or an in-switch reduction (an in-tree to its receiver: each
+    node left by one link). The links alone are the identity; they are sorted, so `hops()` (the
+    order a SubFlow lists its ports in) is fixed. Built from a record by record_tree."""
+    links: Tuple[Link, ...]
+
+    def hops(self) -> List[Link]:
+        return list(self.links)
+
+    def edges(self) -> List[Edge]:
+        """Each link with the tree's links into its tail: none at a sender or a contributor,
+        one in an out-tree, one per merging stream in an in-tree."""
+        into = defaultdict(list)
+        for u, v in self.links:
+            into[v].append((u, v))
+        return [(link, tuple(into[link[0]])) for link in self.links]
+
+    def __str__(self) -> str:
+        return "tree " + " ".join(f"{u}->{v}" for u, v in self.links)
+
+
+AnyFlow = Union[Flow, TreeFlow]
+
+
+def _tree_links(paths: Sequence[Tuple[int, ...]], entered: bool) -> Tuple[Link, ...]:
+    """The union of `paths`' links, checked to be a tree: each node entered by one link
+    (`entered`, an out-tree) or left by one (an in-tree). A path that loops fails the same way."""
+    links = sorted({h for p in paths for h in zip(p, p[1:])})
+    seen: Dict[int, Link] = {}
+    for link in links:
+        node = link[1] if entered else link[0]
+        if seen.setdefault(node, link) != link:
+            raise ValueError(f"paths {paths} {'enter' if entered else 'leave'} node {node} over "
+                             f"both {seen[node]} and {link}: not a tree")
+    return tuple(links)
+
+
+def record_tree(r: dict) -> Tuple[TreeFlow, Address, Dict[int, Tuple[int, ...]]]:
+    """A multicast send ("10-Sends", several branches) or an in-switch reduction ("11-Reduces",
+    several legs) as (its tree, its piece address, {each branch's receiver or leg's contributor:
+    its node path}). The address is what the parsers ask the qualifier with: (origin, chunk,
+    epoch) of the send, or (owner, chunk, leg epoch) of the reduction, as reduce_flow_lines
+    labels its legs."""
+    if 'branches' in r:
+        paths = {b['to']: (r['sender'], *b['via'], b['to']) for b in r['branches']}
+        return (TreeFlow(_tree_links(list(paths.values()), entered=True)),
+                (r['from'], r['chunk'], r['epoch']), paths)
+    paths = {leg['from']: (leg['from'], *leg['via'], r['receiver']) for leg in r['legs']}
+    return (TreeFlow(_tree_links(list(paths.values()), entered=False)),
+            (r['from'], r['chunk'], r['legs'][0]['epoch']), paths)
 
 
 @dataclass(frozen=True)
@@ -106,18 +175,22 @@ class Piece:
 
 @dataclass(frozen=True)
 class SubFlow:
-    """A path plus one port per hop. The unit that crosses wires, and the unit keyed on.
+    """A route plus one port per link. The unit that crosses wires, and the unit keyed on.
 
-    `key` is the path key the emission uses in place of the bare switch tuple. It is a pure
-    function of the route and its ports -- no epoch, no chunk -- so every piece riding this
-    subflow lands on one connection with one FIFO.
+    `key` is the path key the emission uses in place of a path's bare switch tuple; a tree's
+    emission reads `cables` instead. Both are pure functions of the route and its ports -- no
+    epoch, no chunk -- so every piece riding this subflow lands on one connection with one FIFO.
     """
-    flow: Flow
-    ports: Tuple[int, ...]                     # one per hop, so len(switches) + 1
+    flow: AnyFlow
+    ports: Tuple[int, ...]                     # one per link of flow.hops()
 
     @property
     def key(self) -> Tuple[Tuple[int, ...], Tuple[int, ...]]:
         return (self.flow.switches, self.ports)
+
+    @property
+    def cables(self) -> Dict[Link, int]:
+        return dict(zip(self.flow.hops(), self.ports))
 
     def __str__(self) -> str:
         return f"{self.flow} ports {self.ports}"
@@ -125,12 +198,12 @@ class SubFlow:
 
 @dataclass
 class FlowLoad:
-    """A flow and its pieces.
+    """A flow (a path or a tree) and its pieces.
 
     A piece with no rate (a deliberately unpaced intra-cell hop) is kept but consumes no modeled
     capacity, exactly as it consumes none in `reconstruct._assert_rate_within_capacity`.
     """
-    flow: Flow
+    flow: AnyFlow
     pieces: Tuple[Piece, ...] = ()
 
     def load(self) -> Dict[int, float]:
@@ -158,16 +231,16 @@ class PortAssignment:
     that flow -- the fallback, reported rather than silent, since each extra subflow is one more
     channel on that `(src, dst)` edge.
     """
-    subflows: Dict[Flow, Tuple[SubFlow, ...]] = field(default_factory=dict)
-    # (link, hop) -> distinct (in-port, out-port) pairs realized there
+    subflows: Dict[AnyFlow, Tuple[SubFlow, ...]] = field(default_factory=dict)
+    # (link, depth) -> distinct (in-port, out-port) pairs realized there
     combos: Dict[Tuple[Link, int], int] = field(default_factory=dict)
-    by_piece: Dict[Tuple[Flow, Address], SubFlow] = field(default_factory=dict)
+    by_piece: Dict[Tuple[AnyFlow, Address], SubFlow] = field(default_factory=dict)
 
     @property
-    def split_flows(self) -> List[Flow]:
+    def split_flows(self) -> List[AnyFlow]:
         return [f for f, subs in self.subflows.items() if len(subs) > 1]
 
-    def only(self, flow: Flow) -> SubFlow:
+    def only(self, flow: AnyFlow) -> SubFlow:
         """The flow's single subflow. Raises if it was partitioned -- use subflow_of."""
         subs = self.subflows[flow]
         if len(subs) > 1:
@@ -175,7 +248,7 @@ class PortAssignment:
                            f"({[str(s) for s in subs]}); ask subflow_of(flow, piece address)")
         return subs[0]
 
-    def subflow_of(self, flow: Flow, origin: int, chunk: int, epoch: int) -> SubFlow:
+    def subflow_of(self, flow: AnyFlow, origin: int, chunk: int, epoch: int) -> SubFlow:
         """The subflow a given piece rides. THE accessor the emission should use."""
         subs = self.subflows[flow]
         if len(subs) == 1:
@@ -305,20 +378,8 @@ def reduce_flow_lines(schedule: dict) -> List[str]:
             for r in schedule.get('11-Reduces', ()) for leg in r['legs']]
 
 
-def multicast_branch_keys(schedule: dict) -> frozenset:
-    """The flow lines that are a branch of a multicast send or a leg of an in-switch reduction,
-    as flow_loads keys them: neither is a load of its own (tree_loads)."""
-    keys = {(r['chunk'], r['from'], r['sender'], b['to'], r['epoch'], tuple(b['via']))
-            for r in _multicast_records(schedule) for b in r['branches']}
-    keys |= {(r['chunk'], r['from'], leg['from'], r['receiver'], leg['epoch'], tuple(leg['via']))
-             for r in _merge_records(schedule) for leg in r['legs']}
-    return frozenset(keys)
-
-
-def tree_loads(schedule: dict, grid: Optional[Grid] = None,
-               port_count: Optional[Callable[[int, int], int]] = None
-               ) -> Dict[Tuple[Link, int], float]:
-    """(link, grid epoch) -> rate of the trees, each link of a tree charged ONCE.
+def _tree_sends(schedule: dict) -> List[Tuple[TreeFlow, Address, Optional[float]]]:
+    """(tree, piece address, rate) of every multicast send and in-switch reduction (record_tree).
 
     A multicast is one transmission: the sender's uplink, and every link its branches share,
     carries it once, not once per receiver -- the count the solve's own capacity check
@@ -326,51 +387,42 @@ def tree_loads(schedule: dict, grid: Optional[Grid] = None,
     "7-Flows" line instead, a rail-leaf copy to 31 hosts charges the GPU's uplink 31 times. An
     in-switch reduction is the mirror: its legs are separate streams up to the switch where they
     merge, and one stream after it, so again every link of the tree carries it once.
-
-    A tree is never split across ports (parse_sends and parse_reduces refuse one that crosses a
-    multi-port link), so its load sits whole on one port of single-port links; given
-    `port_count`, a tree that crosses a multi-port link is refused here, before any packing,
-    with the same reason.
     """
-    occ = grid or (lambda e, v, r: (e,))
-    trees = [(r, r['epoch'], {h for b in r['branches']
-                              for h in Flow(r['sender'], tuple(b['via']), b['to']).hops()})
-             for r in _multicast_records(schedule)]
-    trees += [(r, r['legs'][0]['epoch'], {h for leg in r['legs']
-                                          for h in Flow(leg['from'], tuple(leg['via']),
-                                                        r['receiver']).hops()})
-              for r in _merge_records(schedule)]
-    out: Dict[Tuple[Link, int], float] = defaultdict(float)
-    for r, epoch, hops in trees:
-        if port_count is not None:
-            split = sorted(h for h in hops if port_count(*h) > 1)
-            if split:
-                kind = "multicast send" if 'branches' in r else "in-switch reduction"
-                raise ValueError(
-                    f"{kind} {r} crosses multi-port link(s) {split}; splitting a tree across "
-                    f"cables is not supported (multicast_output_design.md section 5, "
-                    f"reduction_design.md 8.3)")
-        rate = float(r['rate'] or 0.0)
-        if not rate:              # unpaced: no occupancy, as flow_loads treats an unpaced line
-            continue
-        for e in occ(epoch, float(r.get('volume') or 1.0), rate):
-            for h in hops:
-                out[(h, e)] += rate
-    return dict(out)
+    return [(*record_tree(r)[:2], r['rate'])
+            for r in _multicast_records(schedule) + _merge_records(schedule)]
 
 
-def flow_loads(schedule: dict, grid: Optional[Grid] = None,
-               skip: frozenset = frozenset()) -> List[FlowLoad]:
-    """Group a schedule's "7-Flows" lines into flows, keeping each line as its own Piece.
+def _branch_keys(schedule: dict) -> frozenset:
+    """The flow lines that are a branch of a multicast send or a leg of an in-switch reduction,
+    as flow_loads reads them: neither is a load of its own, its tree is."""
+    keys = {(r['chunk'], r['from'], r['sender'], b['to'], r['epoch'], tuple(b['via']))
+            for r in _multicast_records(schedule) for b in r['branches']}
+    keys |= {(r['chunk'], r['from'], leg['from'], r['receiver'], leg['epoch'], tuple(leg['via']))
+             for r in _merge_records(schedule) for leg in r['legs']}
+    return frozenset(keys)
+
+
+def flow_loads(schedule: dict, grid: Optional[Grid] = None, trees: bool = True) -> List[FlowLoad]:
+    """Every route the schedule sends over, with its pieces: a Flow per "7-Flows" path and, with
+    `trees`, a TreeFlow per multicast send or in-switch reduction (_tree_sends), whose per-branch
+    lines are then not flows of their own. Without `trees` every branch is a unicast flow.
 
     Piece identity is retained rather than summed away: it is what lets the fallback partition a
     flow among subflows at the granularity the emission can actually address.
-
-    `skip` (multicast_branch_keys) leaves out the branches of multicast sends: they are one
-    transmission each, never split across ports, and tree_loads accounts for them.
     """
     occ = grid or (lambda e, v, r: (e,))
-    acc: Dict[Flow, Dict[Address, Piece]] = defaultdict(dict)
+    acc: Dict[AnyFlow, Dict[Address, Piece]] = defaultdict(dict)
+
+    def add(flow, addr, rate, volume=1.0):
+        rate = float(rate or 0.0)
+        span = tuple(occ(addr[2], volume, rate)) if rate else ()
+        prev = acc[flow].get(addr)
+        # Same bytes on the same route in the same epoch, listed twice: sum rather than pick, so
+        # the capacity check still sees the whole of it.
+        acc[flow][addr] = (Piece(*addr, rate, span) if prev is None
+                           else Piece(*addr, prev.rate + rate, span or prev.span))
+
+    skip = _branch_keys(schedule) if trees else frozenset()
     for line in schedule['7-Flows']:
         m = _FLOW_RE.match(line)
         if m is None:
@@ -380,19 +432,10 @@ def flow_loads(schedule: dict, grid: Optional[Grid] = None,
         sw = m.group('switches')
         flow = Flow(src, tuple(int(x) for x in sw.split('->')) if sw else (), dst)
         epoch = int(m.group('epoch'))
-        if skip and (chunk, origin, src, dst, epoch, flow.switches) in skip:
-            continue
-        rate = 0.0 if m.group('rate') is None else float(m.group('rate'))
-        volume = float(m.group('volume') or 1.0)
-        span = tuple(occ(epoch, volume, rate)) if rate else ()
-        addr = (origin, chunk, epoch)
-        prev = acc[flow].get(addr)
-        if prev is None:
-            acc[flow][addr] = Piece(origin, chunk, epoch, rate, span)
-        else:
-            # Same bytes on the same route in the same epoch, listed twice: sum rather than
-            # pick, so the capacity check still sees the whole of it.
-            acc[flow][addr] = Piece(origin, chunk, epoch, prev.rate + rate, span or prev.span)
+        if (chunk, origin, src, dst, epoch, flow.switches) not in skip:
+            add(flow, (origin, chunk, epoch), m.group('rate'), float(m.group('volume') or 1.0))
+    for tree, addr, rate in _tree_sends(schedule) if trees else ():
+        add(tree, addr, rate)
     return [FlowLoad(f, tuple(sorted(acc[f].values(), key=lambda p: p.address)))
             for f in sorted(acc, key=str)]
 
@@ -404,14 +447,15 @@ def assign_ports(loads: Sequence[FlowLoad],
                  port_count: Callable[[int, int], int],
                  port_capacity: Callable[[int, int], float],
                  tol: float = 1e-6) -> PortAssignment:
-    """Assign every piece a port on every hop of its flow: spread the flows over the ports if that
-    keeps every one of them whole, else pack them (the module docstring's two rules).
+    """Assign every piece a port on every link of its flow (path or tree): spread the flows over
+    the ports if that keeps every one of them whole, else pack them (the module docstring's two
+    rules).
 
     The choice is per schedule, not per link: a port a later hop needs whole may have been broken
     up by spreading at an earlier one, so falling back has to redo the earlier hops too.
     """
     for fl in loads:
-        p = fl.flow.path()
+        p = fl.flow.path() if isinstance(fl.flow, Flow) else ()
         if len(set(p)) != len(p):
             raise AssertionError(
                 f"flow {fl.flow} repeats a node in its path; hop index is then not strictly "
@@ -422,52 +466,69 @@ def assign_ports(loads: Sequence[FlowLoad],
         return _sweep(loads, port_count, port_capacity, tol, _pack_link)
 
 
+def _depths(edges: Sequence[Edge]) -> Dict[Link, int]:
+    """Each link's depth in its route: 0 with nothing into it, else one more than the deepest
+    link into its tail. A path's hop k has depth k."""
+    into, depth = dict(edges), {}
+
+    def of(link):
+        if link not in depth:
+            depth[link] = 1 + max((of(p) for p in into[link]), default=-1)
+        return depth[link]
+    return {link: of(link) for link, _ in edges}
+
+
 def _sweep(loads: Sequence[FlowLoad], port_count: Callable[[int, int], int],
            port_capacity: Callable[[int, int], float], tol: float,
            solve_link: Callable) -> PortAssignment:
-    """One pass over the schedule under one rule, sweeping by HOP INDEX.
+    """One pass over the schedule under one rule, sweeping by DEPTH (a path's hop index).
 
-    Hop k is decided for every flow before hop k+1 is touched for any flow, so a piece's in-port
-    is always already known when its out-port is chosen. That ordering is well-founded by
+    Depth d is decided for every flow before depth d+1 is touched for any flow, so a piece's
+    in-port is always already known when its out-port is chosen. That ordering is well-founded by
     construction -- see the module docstring.
 
-    Within a hop each out-link is solved independently against the residual left by earlier hops,
-    which is what makes a link used at several hop indices pack incrementally rather than jointly.
+    Within a depth each out-link is solved independently against the residual left by earlier
+    depths, which is what makes a link used at several depths pack incrementally rather than
+    jointly.
     """
-    # (flow, hop) -> piece address -> port. Working state; subflows are built from it below.
-    chosen: Dict[Tuple[Flow, Link], Dict[Address, int]] = defaultdict(dict)
+    # (flow, link) -> piece address -> port. Working state; subflows are built from it below.
+    chosen: Dict[Tuple[AnyFlow, Link], Dict[Address, int]] = defaultdict(dict)
     used: Dict[Link, Dict[int, Dict[int, float]]] = defaultdict(
         lambda: defaultdict(lambda: defaultdict(float)))
     combos: Dict[Tuple[Link, int], int] = {}
-    max_hops = max((len(fl.flow.hops()) for fl in loads), default=0)
+    # depth -> link -> [(flow, its links into the tail)]
+    layers = defaultdict(lambda: defaultdict(list))
+    for fl in loads:
+        edges = fl.flow.edges()
+        depth = _depths(edges)
+        for link, into in edges:
+            layers[depth[link]][link].append((fl, into))
 
-    for k in range(max_hops):
-        at_hop: Dict[Link, List[FlowLoad]] = defaultdict(list)
-        for fl in loads:
-            hops = fl.flow.hops()
-            if k < len(hops):
-                at_hop[hops[k]].append(fl)
-        for link in sorted(at_hop):
+    for d in sorted(layers):
+        for link in sorted(layers[d]):
+            at = layers[d][link]
+            into = {fl.flow: links for fl, links in at}
             nports = port_count(*link)
             (_single_port if nports == 1 else solve_link)(
-                link, k, at_hop[link], chosen, used[link], combos, nports,
-                port_capacity(*link), tol)
+                link, d, [fl for fl, _ in at],
+                lambda fl, piece: _in_port(link, into[fl.flow], fl, piece, chosen),
+                chosen, used[link], combos, nports, port_capacity(*link), tol)
 
     return _build(loads, chosen, combos)
 
 
-def _in_port(fl: FlowLoad, piece: Piece, k: int,
-             chosen: Dict[Tuple[Flow, Link], Dict[Address, int]]) -> InPort:
-    """The port this piece arrived on: its own flow's decision one hop earlier.
+def _in_port(link: Link, into: Tuple[Link, ...], fl: FlowLoad, piece: Piece,
+             chosen: Dict[Tuple[AnyFlow, Link], Dict[Address, int]]) -> InPort:
+    """The port this piece arrived on at the tail of `link`: its own flow's decision on the link
+    into it (the lowest, where an in-switch reduction merges several).
 
-    At hop 0 there is no inbound link -- the data comes out of the sender's memory -- so the
-    label is the origin itself. That is also why a relay creates no cross-flow dependency: the
-    relayed copy is a new flow whose hop 0 starts here.
+    With no link into it the data comes out of the sender's memory, so the label is the origin
+    itself. That is also why a relay creates no cross-flow dependency: the relayed copy is a new
+    flow whose first hop starts here.
     """
-    if k == 0:
-        return (('origin', fl.flow.src), 0)
-    prev = fl.flow.hops()[k - 1]
-    return (prev, chosen[(fl.flow, prev)][piece.address])
+    if not into:
+        return (('origin', link[0]), 0)
+    return min((p, chosen[(fl.flow, p)][piece.address]) for p in into)
 
 
 def _fit(load: Dict[int, float], on_port: Dict[int, float], cap: float,
@@ -487,8 +548,8 @@ def _fit(load: Dict[int, float], on_port: Dict[int, float], cap: float,
     return worst
 
 
-def _single_port(link: Link, hop: int, flows: Sequence[FlowLoad],
-                 chosen: Dict[Tuple[Flow, Link], Dict[Address, int]],
+def _single_port(link: Link, depth: int, flows: Sequence[FlowLoad], inport: InPortOf,
+                 chosen: Dict[Tuple[AnyFlow, Link], Dict[Address, int]],
                  used: Dict[int, Dict[int, float]], combos: Dict[Tuple[Link, int], int],
                  nports: int, cap: float, tol: float) -> None:
     """Nothing to choose: every piece gets port 0, recorded like any other choice, and the link
@@ -496,19 +557,19 @@ def _single_port(link: Link, hop: int, flows: Sequence[FlowLoad],
     inports = set()
     for fl in flows:
         for p in fl.pieces:
-            inports.add(_in_port(fl, p, hop, chosen))
+            inports.add(inport(fl, p))
             chosen[(fl.flow, link)][p.address] = 0
             for e in p.span:
                 used[0][e] += p.rate
-    combos[(link, hop)] = len(inports)
+    combos[(link, depth)] = len(inports)
 
 
 class _NotWhole(Exception):
     """Spreading found a flow that fits no port whole."""
 
 
-def _spread_link(link: Link, hop: int, flows: Sequence[FlowLoad],
-                 chosen: Dict[Tuple[Flow, Link], Dict[Address, int]],
+def _spread_link(link: Link, depth: int, flows: Sequence[FlowLoad], inport: InPortOf,
+                 chosen: Dict[Tuple[AnyFlow, Link], Dict[Address, int]],
                  used: Dict[int, Dict[int, float]], combos: Dict[Tuple[Link, int], int],
                  nports: int, cap: float, tol: float) -> None:
     """Heavy-first, each flow whole on the port it leaves least loaded.
@@ -526,8 +587,8 @@ def _spread_link(link: Link, hop: int, flows: Sequence[FlowLoad],
     realized = set()
     for fl, load in loads:
         # One in-port per flow: under this rule every earlier hop kept it whole.
-        inport = _in_port(fl, fl.pieces[0], hop, chosen)
-        prefer = inport[1] % nports
+        came = inport(fl, fl.pieces[0])
+        prefer = came[1] % nports
         # Rounded, so summation order cannot decide between ports that are equally loaded.
         cand = [(round(f, 9), round(total[q] / cap, 6), q != prefer, q) for q in range(nports)
                 for f in (_fit(load, used[q], cap, tol),) if f is not None]
@@ -539,12 +600,12 @@ def _spread_link(link: Link, hop: int, flows: Sequence[FlowLoad],
         for e, r in load.items():
             used[q][e] += r
         total[q] += sum(load.values())
-        realized.add((inport, q))
-    combos[(link, hop)] = len(realized)
+        realized.add((came, q))
+    combos[(link, depth)] = len(realized)
 
 
-def _pack_link(link: Link, hop: int, flows: Sequence[FlowLoad],
-               chosen: Dict[Tuple[Flow, Link], Dict[Address, int]],
+def _pack_link(link: Link, depth: int, flows: Sequence[FlowLoad], inport: InPortOf,
+               chosen: Dict[Tuple[AnyFlow, Link], Dict[Address, int]],
                used: Dict[int, Dict[int, float]], combos: Dict[Tuple[Link, int], int],
                nports: int, cap: float, tol: float) -> None:
     """One local problem, solved in three tiers of the SAME rule: heavy-first, best-fit.
@@ -558,7 +619,7 @@ def _pack_link(link: Link, hop: int, flows: Sequence[FlowLoad],
     epochs and a partition within one are the same mechanism rather than two.
     """
     items = [(fl, p) for fl in flows for p in fl.pieces]
-    inport = {(fl.flow, p.address): _in_port(fl, p, hop, chosen) for fl, p in items}
+    came = {(fl.flow, p.address): inport(fl, p) for fl, p in items}
 
     def best(pieces: Sequence[Piece], prefer: int) -> Optional[int]:
         """Best-fit: the FULLEST port that still fits.
@@ -583,7 +644,7 @@ def _pack_link(link: Link, hop: int, flows: Sequence[FlowLoad],
 
     buckets: Dict[InPort, List[Tuple[FlowLoad, Piece]]] = defaultdict(list)
     for fl, p in items:
-        buckets[inport[(fl.flow, p.address)]].append((fl, p))
+        buckets[came[(fl.flow, p.address)]].append((fl, p))
 
     # Heavy-first by PEAK relative load, not total: a port is bound by its worst epoch, and the
     # two orders genuinely differ (see the design note's measured inversion). Sorting is free --
@@ -600,7 +661,7 @@ def _pack_link(link: Link, hop: int, flows: Sequence[FlowLoad],
             realized += 1
             continue
 
-        by_flow: Dict[Flow, List[Piece]] = defaultdict(list)
+        by_flow: Dict[AnyFlow, List[Piece]] = defaultdict(list)
         for fl, p in members:
             by_flow[fl.flow].append(p)
         touched = set()
@@ -618,10 +679,10 @@ def _pack_link(link: Link, hop: int, flows: Sequence[FlowLoad],
                 commit(flow, [p], q)
                 touched.add(q)
         realized += len(touched)
-    combos[(link, hop)] = realized
+    combos[(link, depth)] = realized
 
 
-def _refuse(flow: Flow, link: Link, piece: Piece, used: Dict[int, Dict[int, float]],
+def _refuse(flow: AnyFlow, link: Link, piece: Piece, used: Dict[int, Dict[int, float]],
             nports: int, cap: float, tol: float) -> None:
     """Nothing left to subdivide: a single piece fits no port. Say which failure this is.
 
@@ -645,7 +706,7 @@ def _refuse(flow: Flow, link: Link, piece: Piece, used: Dict[int, Dict[int, floa
 
 
 def _build(loads: Sequence[FlowLoad],
-           chosen: Dict[Tuple[Flow, Link], Dict[Address, int]],
+           chosen: Dict[Tuple[AnyFlow, Link], Dict[Address, int]],
            combos: Dict[Tuple[Link, int], int]) -> PortAssignment:
     """Turn the per-hop port choices into subflows.
 
@@ -685,6 +746,48 @@ def unqualify_path_key(path_key) -> Tuple[Optional[Tuple[int, ...]], Optional[Tu
     return path_key, None
 
 
+class PortQualifier:
+    """What the parsers ask the split: the ports of one send's route.
+
+    Called, it gives a unicast send's path key: its subflow's key. `tree` gives the cables of a
+    multicast's or an in-switch reduction's paths. The piece address only selects WHICH subflow,
+    and is never part of the key: a flow the packing kept whole keeps one key for every piece, so
+    its `(channel, peer)` connection stays single. A route that touches no multi-port link is
+    left as it was (key unchanged, tree None), so a topology declaring no ports emits
+    byte-identical output.
+    """
+
+    def __init__(self, assignment: PortAssignment, port_count: Callable[[int, int], int]):
+        self.assignment, self.port_count = assignment, port_count
+
+    def __call__(self, src: int, dst: int, path_key, origin: int, chunk: int, epoch: int):
+        flow = Flow(src, tuple(path_key or ()), dst)
+        return self._subflow(flow, origin, chunk, epoch).key if self._split(flow) else path_key
+
+    def tree(self, record: dict) -> Optional[Dict[int, Tuple[int, ...]]]:
+        """{each branch's receiver or leg's contributor: the cable of each hop of its path} for
+        a multicast or in-switch reduction record (record_tree), whose branches sharing a link
+        share its cable; None if the tree touches no multi-port link."""
+        flow, address, paths = record_tree(record)
+        if not self._split(flow):
+            return None
+        cables = self._subflow(flow, *address).cables
+        return {gpu: tuple(cables[h] for h in zip(nodes, nodes[1:]))
+                for gpu, nodes in paths.items()}
+
+    def _split(self, flow: AnyFlow) -> bool:
+        return any(self.port_count(*h) > 1 for h in flow.hops())
+
+    def _subflow(self, flow: AnyFlow, origin: int, chunk: int, epoch: int) -> SubFlow:
+        try:
+            return self.assignment.subflow_of(flow, origin, chunk, epoch)
+        except KeyError:
+            raise AssertionError(
+                f"chunk {chunk} from {origin} in epoch {epoch} on route {flow} appears in the "
+                f"schedule section this parser reads but not in the routes the port split was "
+                f"computed from; the two disagree about what exists") from None
+
+
 # ----------------------------------------------------------------------------------------------
 # Validation
 # ----------------------------------------------------------------------------------------------
@@ -699,16 +802,13 @@ RATE_REL_TOL = 1e-5
 def assert_port_capacity(loads: Sequence[FlowLoad], assignment: PortAssignment,
                          port_count: Callable[[int, int], int],
                          port_capacity: Callable[[int, int], float],
-                         rel_tol: float = RATE_REL_TOL,
-                         trees: Optional[Dict[Tuple[Link, int], float]] = None) -> None:
+                         rel_tol: float = RATE_REL_TOL) -> None:
     """Per PORT per epoch, the assigned rates must fit one port's bandwidth.
 
     The port-granular sibling of `flat_schedule.assert_link_capacity`, and the whole point of
     the pass: passing this is what certifies the split preserved the makespan, because every
-    send still starts and finishes exactly where the solve put it.
-
-    `trees` (tree_loads) adds the multicast sends, once per link of each tree, on port 0: a tree
-    only crosses single-port links.
+    send still starts and finishes exactly where the solve put it. A tree's piece is charged once
+    per link of the tree, on the port that link was given.
     """
     load: Dict[Tuple[Link, int, int], float] = defaultdict(float)
     for fl in loads:
@@ -718,8 +818,6 @@ def assert_port_capacity(loads: Sequence[FlowLoad], assignment: PortAssignment,
             for hop, q in zip(hops, ports):
                 for e in p.span:
                     load[(hop, q, e)] += p.rate
-    for (hop, e), r in (trees or {}).items():
-        load[(hop, 0, e)] += r
     over = []
     for (link, q, e), r in sorted(load.items()):
         cap = port_capacity(*link)

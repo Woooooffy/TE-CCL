@@ -250,9 +250,13 @@ values. Flow 0 is the §1 copy, with its real ports; flow 1 is an illustrative u
   backstop. The flat mini_2gpu_1nic schedule that tripped it multicast through a PCIe root complex.)* Inter-cell trees branch only at network
   switches today, and intra-cell (NVSwitch) multicasts are unpaced, so they get no flow id and no
   entry at all.
-- Port-split (multi-port) links: a multicast route over a link with `port_count > 1` is refused for
-  now. No topology declares one yet, and splitting a tree's pieces across cables needs its own
-  rule.
+- Port-split (multi-port) links: the tree is packed as ONE route (port_split.TreeFlow): each of its
+  links gets one cable, so the branches sharing a link share its cable, and it rides one cable per
+  link unless the packing has to partition its pieces (each part is then a route of its own, as a
+  unicast flow's are). The `routes.Tree` carries those cables per branch, `flows` lists them, and
+  each switch's `ports` is the port of the cable leaving it on every branch -- so it replicates
+  onto exactly the cables the tree was given. (Refused until 2026-12-18; the rail256 makespan-only
+  and pod256 copy AllGathers were the first schedules to need it.)
 
 Unicast entries change shape too: `port` becomes `ports: [p]`. One format with one rule is simpler
 than two shapes keyed on the fan-out, and the top-level `"format": 2` lets a reader reject an old

@@ -21,6 +21,9 @@ verify_ncclize.check_reduction / check_write_races). Gurobi-free: it lowers comm
      ordered after the previous reduction of the slot, with no scratch and no `re`; it passes
      the same checks, and an rrc no longer ordered after its predecessor is a write race. The
      `auto` policy chains from 256 KiB and keeps scratch + re below.
+  6. A merge across a 2-cable link (port_split gives each link of the in-tree one cable): the
+     switch table's in_ports and ports name the cables the legs took, and the merged stream
+     leaves on one.
 
 Run from the repo root (in the teccl env):
     python -m teccl.ncclize.reduction_ncclize_test
@@ -195,6 +198,26 @@ def test_in_switch_merge():
           f'switch reduce entries; a dropped contributor is caught; --no-multicast sums at GPUs')
 
 
+def test_merge_across_a_bundle():
+    from multicast_test import bundle_topology
+    from routes import ReduceTree
+    topo = bundle_topology()          # GPUs 0, 1 on s0 (4); 2, 3 on s1 (5); s0 <-> s1 two cables
+    # GPUs 2 and 3 merge at s1, and the merged stream crosses the bundle on cable 1 to GPU 0.
+    tree = ReduceTree.of([(2, [5, 4], [0, 1, 0]), (3, [5, 4], [0, 1, 0])])
+    manifest = [{'flow_id': 1, 'step': 0, 'src': c, 'dst': 0, 'dsts': [0], 'path_key': tree}
+                for c in (2, 3)]
+    routes = build_switch_routes(manifest, {4: 0, 5: 1}, physical_port=topo.physical_port,
+                                 gpu_rank_map={g: g for g in range(4)}, topology=topo)
+    check_switch_routes(routes)
+    s0, s1 = routes['switches']['0']['1'], routes['switches']['1']['1']
+    # s1 sums the streams from GPUs 2 and 3 (its ports 0, 1) and sends one onto cable 1 (port 3)
+    assert s1['reduce']['in_ports'] == [0, 1] and s1['ports'] == [3], s1
+    # s0 only forwards it to GPU 0 (its port 0): nothing meets there
+    assert 'reduce' not in s0 and s0['ports'] == [0], s0
+    assert [leg['cables'] for leg in routes['flows']['1']['legs']] == [[0, 1, 0]] * 2
+    print('  [6] a merge across a 2-cable link: in_ports and ports follow the cables its legs took')
+
+
 def test_chained_fanin():
     scratch = lower('mini_1gpu_1nic_reduce_scatter_milp.json')
     chained = lower('mini_1gpu_1nic_reduce_scatter_milp.json', chain_min_cnt=0)
@@ -241,4 +264,5 @@ if __name__ == '__main__':
     test_checks_catch_mutations()
     test_in_switch_merge()
     test_chained_fanin()
+    test_merge_across_a_bundle()
     print('ncclize reduction tests OK')

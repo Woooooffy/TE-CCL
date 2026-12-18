@@ -326,7 +326,6 @@ def _solve_cell_placement(cell: int, groups: Sequence[MilpGroup], transits: Sequ
 
     Returns a _CellPlacement.
     """
-    from scipy.optimize import Bounds, LinearConstraint, milp
     from scipy.sparse import lil_matrix
 
     ids: List[Tuple[MilpGroup, Identity]] = [(g, d) for g in groups for d in g.identities]
@@ -476,16 +475,15 @@ def _solve_cell_placement(cell: int, groups: Sequence[MilpGroup], transits: Sequ
         for j, a in coeffs.items():
             A[r, j] = a
         lb[r], ub[r] = lo, hi
-    res = milp(cost, constraints=LinearConstraint(A.tocsr(), lb, ub),
-               integrality=np.array(integer, dtype=int), bounds=Bounds(0, np.array(upper)))
-    if not res.success:
+    x, message = _solve_mip(np.asarray(cost, dtype=float), A.tocsr(), lb, ub,
+                            np.array(integer, dtype=bool), np.array(upper, dtype=float))
+    if x is None:
         raise RuntimeError(
-            f"cell {cell}: no placement of its sends on its GPUs ({res.message}). The MILP's "
+            f"cell {cell}: no placement of its sends on its GPUs ({message}). The MILP's "
             f"sends need more of some GPU's per-epoch uplink or downlink than it has: the coarse "
             f"links aggregate the fine ones, and no whole-identity split fits them. For copies "
             f"sent in a chunk's arrival epoch that is the packing the MILP's same-epoch copy rule "
             f"(teccl/solvers/forward_copies.py) should have enforced.")
-    x = res.x
     int_idx = np.array(integer, dtype=bool)
     if np.any(np.abs(x[int_idx] - np.round(x[int_idx])) > 1e-6):
         raise AssertionError(f"cell {cell}: placement MIP returned fractional values")
@@ -507,6 +505,61 @@ def _solve_cell_placement(cell: int, groups: Sequence[MilpGroup], transits: Sequ
         elif key[0] == "f" and count:
             forwards[(key[1], key[2])][key[3]] = count
     return _CellPlacement(picks=picks, landings=dict(landings), forwards=dict(forwards))
+
+
+def _solve_mip(cost: np.ndarray, A, lb: np.ndarray, ub: np.ndarray, integer: np.ndarray,
+               upper: np.ndarray) -> Tuple[Optional[np.ndarray], str]:
+    """min cost.x  s.t.  lb <= A x <= ub,  0 <= x <= upper,  x[integer] integral.
+
+    Returns (x, "") at an optimum, (None, why) when there is none.
+
+    Gurobi first, HiGHS (scipy) when gurobipy cannot solve it -- not installed, or a size-limited
+    licence, which caps models at 2000 variables (a 256-GPU host's MIP has ~2.2k). The choice is
+    about speed, not answers: both prove the same optimum, but a host whose coarse schedule forces
+    intra-cell relays makes HiGHS branch for up to 30 s, and 32 hosts in series took pod256's
+    placement from 10 s (Gurobi, one thread) to 200 s. Tied placements may differ between the two.
+    """
+    try:
+        import gurobipy as gp
+        from gurobipy import GRB
+        from teccl.gurobi_env import get_gurobi_env
+        model = gp.Model("cell_placement", env=get_gurobi_env())
+    except Exception as err:                         # no gurobipy, or no licence at all
+        logger.debug("placement MIP: Gurobi unavailable (%s), using HiGHS", err)
+        return _solve_mip_highs(cost, A, lb, ub, integer, upper)
+    try:
+        model.Params.OutputFlag = 0                  # the model only: the shared env keeps its log
+        model.Params.Threads = 1
+        x = model.addMVar(A.shape[1], lb=0.0, ub=upper,
+                          vtype=np.where(integer, GRB.INTEGER, GRB.CONTINUOUS), obj=cost)
+        eq = lb == ub
+        lo = np.isfinite(lb) & ~eq
+        hi = np.isfinite(ub) & ~eq
+        if eq.any():
+            model.addConstr(A[eq] @ x == lb[eq])
+        if lo.any():
+            model.addConstr(A[lo] @ x >= lb[lo])
+        if hi.any():
+            model.addConstr(A[hi] @ x <= ub[hi])
+        model.optimize()
+        if model.Status == GRB.OPTIMAL:
+            return np.asarray(x.X), ""
+        if model.Status in (GRB.INFEASIBLE, GRB.INF_OR_UNBD, GRB.UNBOUNDED):
+            return None, f"Gurobi status {model.Status}"
+        logger.debug("placement MIP: Gurobi ended with status %d, retrying with HiGHS",
+                     model.Status)
+    except gp.GurobiError as err:                    # e.g. 10010, size-limited licence
+        logger.debug("placement MIP: Gurobi refused (%s), using HiGHS", err)
+    finally:
+        model.dispose()
+    return _solve_mip_highs(cost, A, lb, ub, integer, upper)
+
+
+def _solve_mip_highs(cost, A, lb, ub, integer, upper) -> Tuple[Optional[np.ndarray], str]:
+    from scipy.optimize import Bounds, LinearConstraint, milp
+    res = milp(cost, constraints=LinearConstraint(A, lb, ub),
+               integrality=integer.astype(int), bounds=Bounds(0, upper))
+    return (res.x, "") if res.success else (None, res.message)
 
 
 def _label_identities(chosen, transits: Dict[int, List[_Transit]],
