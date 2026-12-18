@@ -18,9 +18,9 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 
 from teccl.input_data import TopologyParams                                  # noqa: E402
 from teccl.ncclize.port_split import (Flow, FlowLoad, Piece, SubFlow,        # noqa: E402
-                                      assign_ports, assert_port_capacity, flow_loads,
+                                      TreeFlow, assign_ports, assert_port_capacity, flow_loads,
                                       occupancy_grid, port_loads, unqualify_path_key,
-                                      _NotWhole, _pack_link, _spread_link, _sweep)
+                                      _NotWhole, _pack_link, _spread_link, _sweep, _tree_links)
 from teccl.topologies.dual_plane_hetero_cluster import (                    # noqa: E402
     DualPlaneHeteroCluster)
 from teccl.topologies.two_pod_rail import (TwoPodRail, TwoPodRailHostBound,  # noqa: E402
@@ -756,58 +756,127 @@ def test_sub_flow_reaches_the_emitted_key():
     ok(f"a partitioned flow emits one key per subflow: {sorted(keys)}")
 
 
+def _qualifier():
+    try:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        from teccl_ncclize import _build_port_qualifier
+        return _build_port_qualifier
+    except ImportError as e:
+        print(f"  [SKIP] tree port split ({e})")
+
+
+def _multicast(sender, chunk, epoch, rate, receivers):
+    """A "10-Sends" multicast record, with the "7-Flows" lines it is listed as, one per branch.
+    `receivers` is {gpu: switch path}."""
+    branches = [{"to": d, "via": via, "ready": epoch + 1} for d, via in receivers.items()]
+    rec = {"chunk": chunk, "from": sender, "sender": sender, "epoch": epoch, "span": 1,
+           "rate": rate, "volume": 1.0, "branches": branches}
+    lines = [f"Chunk {chunk} from {sender} traveled over {sender}->{b['to']} with volume 1 in "
+             f"epoch {epoch} at rate {rate} via switches {'->'.join(map(str, b['via']))}"
+             for b in branches]
+    return rec, lines
+
+
+def _tree_schedule(*sends, unicast=()):
+    return {'1-Epoch_Duration': 1.0, '9-Chunk_Size': 1.0,
+            '7-Flows': [l for _r, lines in sends for l in lines] + list(unicast),
+            '10-Sends': [r for r, _lines in sends]}
+
+
+class _BundleStub:
+    """GPUs 0-3 on switch 10, GPUs 4-7 on switch 11; 10 <-> 11 a bundle of `n` ports of `cap`,
+    every other link one port of `other`."""
+    ports = True
+
+    def __init__(self, n=2, cap=50.0, other=50.0):
+        self.n, self.cap, self.other = n, cap, other
+
+    def port_count(self, i, j):
+        return self.n if {i, j} == {10, 11} else 1
+
+    def port_capacity(self, i, j):
+        return self.cap if {i, j} == {10, 11} else self.other
+
+
 def test_multicast_is_one_load_per_tree_link():
     """A multicast send loads each link of its tree ONCE, not once per receiver.
 
     "7-Flows" lists a multicast once per branch; counted per line, a rail-leaf copy to 31 hosts
     charged the GPU's uplink 31 times (rail256 AllGather: 8448 (port, epoch) pairs "over"). Here
-    GPU 0 copies one chunk through switch 10 to GPUs 1, 2 and 3 at the uplink's full 50: the tree
-    fits; as three unicasts (multicast=False) it is 150 on the uplink and must be refused; a tree
-    that crosses a multi-port link is refused as parse_sends refuses it.
+    GPU 0 copies one chunk through switch 10 to GPUs 1, 2 and 3 at the uplink's full 50: one tree
+    route with one piece, so it fits; as three unicasts (multicast=False) it is 150 on the uplink
+    and must be refused. A tree touching no multi-port link keeps its key: no cables.
     """
-    try:
-        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-        from teccl_ncclize import _build_port_qualifier
-    except ImportError as e:
-        print(f"  [SKIP] multicast load ({e})")
+    build = _qualifier()
+    if build is None:
         return
-    from teccl.ncclize.port_split import tree_loads
-
-    def schedule(via):
-        branches = [{"to": d, "via": via, "ready": 1} for d in (1, 2, 3)]
-        return {
-            '1-Epoch_Duration': 1.0, '9-Chunk_Size': 50.0,
-            '7-Flows': [f"Chunk 0 from 0 traveled over 0->{b['to']} with volume 1 in epoch 0 "
-                        f"at rate 50 via switches {'->'.join(map(str, via))}" for b in branches],
-            '10-Sends': [{"chunk": 0, "from": 0, "sender": 0, "epoch": 0, "span": 1, "rate": 50.0,
-                          "volume": 1.0, "branches": branches}],
-        }
-
-    class Stub:                       # GPUs 0-3 on switch 10; 10 <-> 11 is a 2-port bundle
-        ports = True
-        def port_count(self, i, j):
-            return 2 if {i, j} == {10, 11} else 1
-        def port_capacity(self, i, j):
-            return 50.0
-
-    s = schedule([10])
-    assert tree_loads(s) == {((0, 10), 0): 50.0, ((10, 1), 0): 50.0, ((10, 2), 0): 50.0,
-                             ((10, 3), 0): 50.0}, tree_loads(s)
-    qualify, _ = _build_port_qualifier(s, Stub(), lp_format=False)
-    assert qualify(0, 1, (10,), 0, 0, 0) == (10,)      # single-port route: key unchanged
+    local = _multicast(0, 0, 0, 50.0, {d: [10] for d in (1, 2, 3)})
+    s = _tree_schedule(local)
+    [fl] = flow_loads(s)
+    assert isinstance(fl.flow, TreeFlow) and fl.flow.links == ((0, 10), (10, 1), (10, 2), (10, 3))
+    assert [(p.address, p.rate) for p in fl.pieces] == [((0, 0, 0), 50.0)], fl.pieces
+    qualify, _ = build(s, _BundleStub(), lp_format=False)
+    assert qualify.tree(local[0]) is None and qualify(0, 1, (10,), 0, 0, 0) == (10,)
     try:
-        _build_port_qualifier(s, Stub(), lp_format=False, multicast=False)
+        build(s, _BundleStub(), lp_format=False, multicast=False)
     except AssertionError as e:
         assert "('0->10', 0, 0, 150.0, 50.0)" in str(e), e
     else:
         raise AssertionError("three unicasts at 50 on a 50 uplink were accepted")
-    try:
-        _build_port_qualifier(schedule([10, 11]), Stub(), lp_format=False)
-    except ValueError as e:
-        assert "multi-port" in str(e), e
-    else:
-        raise AssertionError("a tree across a 2-port bundle was accepted")
     ok("a multicast tree loads each link once; as unicasts, once per receiver")
+
+
+def test_tree_takes_one_cable_per_link():
+    """A tree across a bundle gets ONE cable for each of its links: the branches that share the
+    bundle share its cable, since a switch copies after it. Two trees in one epoch spread over the
+    two cables; a third has no room left and is refused, as a unicast piece would be."""
+    build = _qualifier()
+    if build is None:
+        return
+    a = _multicast(0, 0, 0, 50.0, {4: [10, 11], 5: [10, 11], 1: [10]})
+    b = _multicast(2, 0, 0, 50.0, {6: [10, 11], 7: [10, 11]})
+    qualify, assignment = build(_tree_schedule(a, b), _BundleStub(), lp_format=False)
+    ca, cb = qualify.tree(a[0]), qualify.tree(b[0])
+    assert ca[4] == ca[5] == (0, ca[4][1], 0) and ca[1] == (0, 0), ca
+    assert {ca[4][1], cb[6][1]} == {0, 1} and cb[6] == cb[7], (ca, cb)
+    assert not assignment.split_flows
+    c = _multicast(3, 0, 0, 50.0, {6: [10, 11], 7: [10, 11]})
+    try:
+        build(_tree_schedule(a, b, c), _BundleStub(), lp_format=False)
+    except AssertionError as e:
+        assert "cannot be placed" in str(e) and "tree" in str(e), e
+    else:
+        raise AssertionError("three trees at 50 on two 50 cables were accepted")
+    try:
+        TreeFlow(_tree_links([(0, 10, 11, 4), (0, 10, 12, 11, 5)], entered=True))
+    except ValueError as e:
+        assert "not a tree" in str(e), e
+    else:
+        raise AssertionError("branches entering switch 11 over two links were accepted")
+    ok(f"a tree takes one cable per link, shared by its branches: {ca}, {cb}; a third is refused")
+
+
+def test_tree_pieces_partition_like_a_flow():
+    """The packing's fallback partitions a tree's pieces across cables exactly as a path's: the
+    complementary residual of test_sub_flow_reaches_the_emitted_key, with the tree in the place of
+    the flow that fits neither port whole. Each part is a route of its own, so the two sends of
+    the tree report different cables for the bundle."""
+    build = _qualifier()
+    if build is None:
+        return
+
+    def line(src, chunk, epoch, rate):
+        return (f"Chunk {chunk} from {src} traveled over {src}->4 with volume 1 in epoch {epoch} "
+                f"at rate {rate} via switches 10->11")
+    t0 = _multicast(3, 0, 0, 30.0, {4: [10, 11], 5: [10, 11]})
+    t1 = _multicast(3, 1, 1, 30.0, {4: [10, 11], 5: [10, 11]})
+    s = _tree_schedule(t0, t1, unicast=[line(1, 0, 0, 90), line(2, 0, 0, 20), line(2, 1, 1, 90)])
+    qualify, assignment = build(s, _BundleStub(cap=100.0, other=1e9), lp_format=False)
+    [x] = assignment.split_flows     # (the qualifier's TreeFlow is its sibling module's class)
+    assert type(x).__name__ == 'TreeFlow', x
+    cables = {qualify.tree(t)[4][1] for t in (t0[0], t1[0])}
+    assert cables == {0, 1}, cables
+    ok("a tree that fits no cable whole is partitioned by piece, one route per part")
 
 
 def test_reduction_port_split_from_legs():
@@ -816,55 +885,43 @@ def test_reduction_port_split_from_legs():
     GPUs 1 and 2 sum a shard of owner 0 at switch 10, and the merged stream goes 10 -> 0 at the
     link's full 50: one tree, so it fits. As two unicasts (merge off) the 10 -> 0 link carries both
     partials, 100 on 50, and is refused. GPU 3's unicast leg to 0 through the 2-port bundle
-    10 <-> 11 (25 a port, so at 25) gets a port, and its key is port-qualified; a merge across that bundle is refused.
+    10 <-> 11 (25 a port, so at 25) gets a port, and its key is port-qualified. Two merges whose
+    legs from GPUs 3 and 4 cross that bundle in one epoch are in-trees like a multicast's
+    out-tree: each gets one cable, the two spread over both, and the merged link after the
+    bundle is one stream on one cable.
     """
-    try:
-        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-        from teccl_ncclize import _build_port_qualifier
-    except ImportError as e:
-        print(f"  [SKIP] reduction port split ({e})")
+    build = _qualifier()
+    if build is None:
         return
 
-    def schedule(extra=()):
-        return {
-            '0-Collective': 'reduce_scatter', '1-Epoch_Duration': 1.0, '9-Chunk_Size': 50.0,
-            '11-Reduces': [
-                {"chunk": 0, "from": 0, "receiver": 0, "ready": 1, "span": 1, "rate": 50.0,
-                 "volume": 1.0, "legs": [{"from": 1, "via": [10], "epoch": 0},
-                                         {"from": 2, "via": [10], "epoch": 0}]},
-                *extra],
-        }
-    leg3 = {"chunk": 0, "from": 0, "receiver": 0, "ready": 4, "span": 2, "rate": 25.0,
-            "volume": 1.0, "legs": [{"from": 3, "via": [11, 10], "epoch": 2}]}
+    def merge(chunk, epoch, rate, legs, span=1):
+        return {"chunk": chunk, "from": 0, "receiver": 0, "ready": epoch + span, "span": span,
+                "rate": rate, "volume": 1.0,
+                "legs": [{"from": g, "via": via, "epoch": epoch} for g, via in legs.items()]}
 
-    class Stub:                       # GPUs 0-2 on switch 10, GPU 3 on 11; 10 <-> 11 two ports
-        ports = True
-        def port_count(self, i, j):
-            return 2 if {i, j} == {10, 11} else 1
-        def port_capacity(self, i, j):
-            return 50.0 if self.port_count(i, j) == 1 else 25.0
+    def schedule(*extra):
+        return {'0-Collective': 'reduce_scatter', '1-Epoch_Duration': 1.0, '9-Chunk_Size': 50.0,
+                '11-Reduces': [merge(0, 0, 50.0, {1: [10], 2: [10]}), *extra]}
 
-    qualify, a = _build_port_qualifier(schedule([leg3]), Stub(), lp_format=True)
+    stub = _BundleStub(cap=25.0)       # GPUs 0-2 on switch 10, GPUs 3, 4 on 11
+    qualify, a = build(schedule(merge(0, 2, 25.0, {3: [11, 10]}, span=2)), stub, lp_format=True)
     key = qualify(3, 0, (11, 10), 0, 0, 2)
-    # (the qualifier's Flow is its sibling module's class, so look the flow up by its path)
-    subs = [x for f, x in a.subflows.items() if f.path() == (3, 11, 10, 0)]
-    assert key != (11, 10) and [key] == [x.key for x in subs[0]], (key, subs)
+    # (the qualifier's Flow is its sibling module's class, so look the flow up by its name)
+    [subs] = [x for f, x in a.subflows.items() if str(f) == "3->0 via 11->10"]
+    assert key != (11, 10) and [key] == [x.key for x in subs], (key, subs)
     assert qualify(1, 0, (10,), 0, 0, 0) == (10,)
     try:
-        _build_port_qualifier(schedule(), Stub(), lp_format=False, multicast=False)
+        build(schedule(), stub, lp_format=False, multicast=False)
     except AssertionError as e:
         assert "('10->0', 0, 0, 100.0, 50.0)" in str(e), e
     else:
         raise AssertionError("two partials at 50 on a 50 link were accepted")
-    across = dict(leg3, legs=[{"from": 3, "via": [11, 10], "epoch": 2},
-                              {"from": 1, "via": [10], "epoch": 2}])
-    try:
-        _build_port_qualifier(schedule([across]), Stub(), lp_format=False)
-    except ValueError as e:
-        assert "in-switch reduction" in str(e) and "multi-port" in str(e), e
-    else:
-        raise AssertionError("a merge across a 2-port bundle was accepted")
-    ok("a reduction's legs drive the split: a merge is one tree, a unicast leg gets a port")
+    across = [merge(1, 2, 25.0, {3: [11, 10], 1: [10]}), merge(2, 2, 25.0, {4: [11, 10], 2: [10]})]
+    qualify, _ = build(schedule(*across), stub, lp_format=False)
+    c3, c4 = (qualify.tree(m) for m in across)
+    assert c3[1] == c4[2] == (0, 0) and {c3[3], c4[4]} == {(0, 0, 0), (0, 1, 0)}, (c3, c4)
+    ok(f"a reduction's legs drive the split: a merge is one tree, a unicast leg gets a port, "
+       f"merges across a bundle take one cable each ({c3}, {c4})")
 
 
 def test_negative_control_random_hash():
@@ -930,6 +987,8 @@ def main():
     test_split_does_not_move_the_pacing_gates()
     test_sub_flow_reaches_the_emitted_key()
     test_multicast_is_one_load_per_tree_link()
+    test_tree_takes_one_cable_per_link()
+    test_tree_pieces_partition_like_a_flow()
     test_reduction_port_split_from_legs()
     print(f"\n{len(_passed)} passed")
 

@@ -1109,13 +1109,9 @@ def parse_sends(schedule, collective_name, port_qualify=None, gpu_ranks=None, mu
         src = rank_map[sender]
         branches = rec['branches']
         if multicast and len(branches) > 1:
-            if port_qualify is not None and any(
-                    unicast_key(sender, b['to'], b['via'], origin, label, epoch)
-                    != (tuple(b['via']) or None) for b in branches):
-                raise NotImplementedError(
-                    f'multicast send {rec} crosses a port-split link; splitting a tree across '
-                    f'cables is not supported (multicast_output_design.md section 5)')
-            tree = Tree(tuple(sorted((rank_map[b['to']], tuple(b['via'])) for b in branches)))
+            cables = port_qualify.tree(rec) if port_qualify is not None else None
+            tree = Tree.of((rank_map[b['to']], b['via'], cables and cables[b['to']])
+                           for b in branches)
             routes = [tree] * len(branches)
             peer = tree.receivers
         else:
@@ -1259,14 +1255,9 @@ def parse_reduces(schedule, collective_name, port_qualify=None, gpu_ranks=None, 
         dst = rank_map[rec['receiver']]
         addr = address(owner, label)
         if merge and len(legs) > 1:
-            if port_qualify is not None and any(
-                    route_key(leg['from'], rec['receiver'], leg['via'], owner, label, leg['epoch'])
-                    != (tuple(leg['via']) or None) for leg in legs):
-                raise NotImplementedError(
-                    f'in-switch reduction {rec} crosses a port-split link; splitting a merge '
-                    f'across cables is not supported (teccl/reduction_design.md 8.3)')
-            tree = ReduceTree(tuple(sorted((rank_map[leg['from']], tuple(leg['via']))
-                                           for leg in legs)))
+            cables = port_qualify.tree(rec) if port_qualify is not None else None
+            tree = ReduceTree.of((rank_map[leg['from']], leg['via'], cables and cables[leg['from']])
+                                 for leg in legs)
             routes = [tree] * len(legs)
         else:
             routes = [route_key(leg['from'], rec['receiver'], leg['via'], owner, label,
@@ -1323,6 +1314,13 @@ def parse_reduces(schedule, collective_name, port_qualify=None, gpu_ranks=None, 
             pacing_gates, rank_map, participants)
 
 
+def _path_record(end, gpu, switches, cables):
+    """One path of a `flows` record: {end: gpu, 'switches'[, 'cables']}, with 'cables' (one per
+    hop) only where the path crosses a port-split link."""
+    return dict({end: gpu, 'switches': list(switches)},
+                **({'cables': list(cables)} if cables else {}))
+
+
 def _reduce_tree_entries(flow_id, dst, tree, rank_map, entries, physical_port, raw_gpu,
                          topology):
     """build_switch_routes for one in-switch reduction: fill `entries` (switch -> flow -> entry)
@@ -1330,7 +1328,7 @@ def _reduce_tree_entries(flow_id, dst, tree, rank_map, entries, physical_port, r
     next programmed switch (or the receiver); one where streams meet also gets a 'reduce' block.
     A predecessor is the previous PROGRAMMED switch or the contributor GPU, chained past
     self-routing switches as for a send; its in-port is the raw wire it arrives on, which faces
-    the node just before this switch on the raw path."""
+    the node just before this switch on the raw path, on the cable that hop took."""
     raw_dst = None if raw_gpu is None else raw_gpu.get(dst)
     for sw in tree.merges():
         if sw not in rank_map:
@@ -1340,6 +1338,7 @@ def _reduce_tree_entries(flow_id, dst, tree, rank_map, entries, physical_port, r
     for contributor, raw_key in tree.legs:
         kept = [(i, rank_map[s]) for i, s in enumerate(raw_key) if s in rank_map]
         raw_src = None if raw_gpu is None else raw_gpu.get(contributor)
+        cables = tree.cables_from(contributor) or (0,) * (len(raw_key) + 1)
         prev = ('gpu', contributor)
         for n, (orig_idx, switch) in enumerate(kept):
             entry = entries[switch][flow_id]
@@ -1349,9 +1348,9 @@ def _reduce_tree_entries(flow_id, dst, tree, rank_map, entries, physical_port, r
             red['from'].add(prev)
             if physical_port is not None and raw_dst is not None and raw_src is not None:
                 raw_path = (raw_src, *raw_key, raw_dst)
-                here = orig_idx + 1                       # this switch's index in raw_path
-                out_port = physical_port(raw_key[orig_idx], raw_path[here + 1], 0)
-                in_port = physical_port(raw_key[orig_idx], raw_path[here - 1], 0)
+                here = orig_idx + 1     # this switch's index in raw_path; hop `here` leaves it
+                out_port = physical_port(raw_key[orig_idx], raw_path[here + 1], cables[here])
+                in_port = physical_port(raw_key[orig_idx], raw_path[here - 1], cables[here - 1])
                 if out_port is not None:
                     entry['ports'].add(out_port)
                 if in_port is not None:
@@ -1365,7 +1364,7 @@ def _reduce_tree_entries(flow_id, dst, tree, rank_map, entries, physical_port, r
         elif len(entry['next_hops']) != 1:
             raise AssertionError(f'flow {flow_id}: merged stream at switch {switch} leaves toward '
                                  f'{sorted(entry["next_hops"])}')
-    return {'dst_gpu': dst, 'legs': [{'src_gpu': c, 'switches': list(sw)}
+    return {'dst_gpu': dst, 'legs': [_path_record('src_gpu', c, sw, tree.cables_from(c))
                                      for c, sw in tree.legs]}
 
 
@@ -1410,7 +1409,7 @@ def build_switch_routes(flow_manifest, switch_rank_map, programmable_switches=No
     Returns {'format': 2,
              'switch_id_map': {switch_id_str: raw_node_id},
              'flows': {flow_id_str: {'src_gpu', 'branches': [{'dst_gpu', 'switches'[, 'cables']}]}
-                                  | {'dst_gpu', 'legs': [{'src_gpu', 'switches'}]}},
+                                  | {'dst_gpu', 'legs': [{'src_gpu', 'switches'[, 'cables']}]}},
              'switches': {switch_id_str: {flow_id_str: {'ports', 'next_hops'[, 'reduce']}}}}.
     """
     # Rank over the switches this table actually covers, so its ids stay dense 0..k-1 rather than
@@ -1449,13 +1448,12 @@ def build_switch_routes(flow_manifest, switch_rank_map, programmable_switches=No
             continue
 
         if is_tree(path_key):
-            branches = [(receiver, switches, None) for receiver, switches in path_key.branches]
+            branches = [(r, switches, path_key.cables_to(r)) for r, switches in path_key.branches]
         else:
             switches, cables = unqualify_path_key(path_key)
             branches = [(record['dst'], tuple(switches or ()), cables)]
-        flows[flow_id] = {'src_gpu': src, 'branches': [
-            dict({'dst_gpu': d, 'switches': list(sw)}, **({'cables': list(c)} if c else {}))
-            for d, sw, c in branches]}
+        flows[flow_id] = {'src_gpu': src, 'branches': [_path_record('dst_gpu', d, sw, c)
+                                                       for d, sw, c in branches]}
 
         # A switch where the tree branches must be programmable: nothing else tells it to copy.
         if is_tree(path_key):
@@ -1799,9 +1797,10 @@ def _build_port_qualifier(schedule, topology, lp_format, multicast=True):
     emission rather than silently produce a program that overruns a port.
 
     With `multicast` (the default, as build_algorithm emits), a multicast send is ONE
-    transmission: its branches stay out of the packing and its tree is charged once per link
-    (port_split.tree_loads). With multicast=False every branch is its own unicast send, so every
-    "7-Flows" line is a load of its own, as before.
+    transmission: its tree is packed as one route, each of its links charged once and given one
+    port (port_split.TreeFlow), and parse_sends reads those ports with `qualify.tree`. With
+    multicast=False every branch is its own unicast send, so every "7-Flows" line is a load of its
+    own, as before.
 
     A reduction ("11-Reduces") has no "7-Flows": its legs stand in for them
     (port_split.reduce_flow_lines), with an in-switch reduction's legs one tree like a multicast
@@ -1811,49 +1810,20 @@ def _build_port_qualifier(schedule, topology, lp_format, multicast=True):
     if topology is None or not getattr(topology, 'ports', None):
         return None, None
     try:                                  # sibling module; this file runs both as a script
-        from port_split import (Flow, assign_ports, assert_port_capacity,   # noqa: E402
-                                flow_loads, multicast_branch_keys, occupancy_grid,
-                                reduce_flow_lines, tree_loads)
+        from port_split import (PortQualifier, assign_ports, assert_port_capacity,  # noqa: E402
+                                flow_loads, occupancy_grid, reduce_flow_lines)
     except ImportError:                   # ... and as part of the teccl package
-        from teccl.ncclize.port_split import (Flow, assign_ports, assert_port_capacity,
-                                              flow_loads, multicast_branch_keys,
-                                              occupancy_grid, reduce_flow_lines, tree_loads)
+        from teccl.ncclize.port_split import (PortQualifier, assign_ports, assert_port_capacity,
+                                              flow_loads, occupancy_grid, reduce_flow_lines)
 
     if '11-Reduces' in schedule:
         schedule = dict(schedule, **{'7-Flows': reduce_flow_lines(schedule)})
         lp_format = False
     subdivision = _compute_subdivision(schedule) if lp_format else 1
-    grid = occupancy_grid(schedule, subdivision)
-    skip = multicast_branch_keys(schedule) if multicast else frozenset()
-    trees = tree_loads(schedule, grid, topology.port_count) if multicast else {}
-    loads = flow_loads(schedule, grid, skip=skip)
+    loads = flow_loads(schedule, occupancy_grid(schedule, subdivision), trees=multicast)
     assignment = assign_ports(loads, topology.port_count, topology.port_capacity)
-    assert_port_capacity(loads, assignment, topology.port_count, topology.port_capacity,
-                         trees=trees)
-
-    def qualify(src_raw, dst_raw, path_key, origin, chunk, epoch):
-        """The path key for one send: its SUBFLOW's key, or the route unchanged.
-
-        The piece address only selects WHICH subflow -- it is never part of the key. A flow the
-        packing kept whole has one subflow, so its key is the same for every piece and the
-        `(channel, peer)` connection stays single; only a partitioned flow resolves to more than
-        one, and those are genuinely different routes on different wires.
-
-        Returned unchanged when the route touches no multi-port link, so a topology declaring no
-        ports emits byte-identical keys.
-        """
-        flow = Flow(src_raw, tuple(path_key or ()), dst_raw)
-        if not any(topology.port_count(*h) > 1 for h in flow.hops()):
-            return path_key
-        try:
-            return assignment.subflow_of(flow, origin, chunk, epoch).key
-        except KeyError:
-            raise AssertionError(
-                f"chunk {chunk} from {origin} in epoch {epoch} on route {flow} appears in the "
-                f"schedule section this parser reads but not in '7-Flows', which the port "
-                f"split was computed from; the two sections disagree about what exists")
-
-    return qualify, assignment
+    assert_port_capacity(loads, assignment, topology.port_count, topology.port_capacity)
+    return PortQualifier(assignment, topology.port_count), assignment
 
 
 def build_algorithm(schedule, name='teccl', topology=None, multicast=True):

@@ -116,6 +116,15 @@ cross-pod delivery), and all 16 are single-port, so nothing there carries a deci
 links that would be split are single-hop-index. The incremental case is reachable but untested
 here; `HeteroTaperedCluster` is where it would first bite.
 
+**Trees** (multicast sends and in-switch reductions) are one transmission each, so a tree is ONE
+route (`TreeFlow`, its set of links) and gets one cable per LINK: branches that share a link share
+its cable. The sweep runs by DEPTH, a path's hop index generalized: a link's depth is one more than
+the deepest of the route's links into its tail, so every link's in-port is decided first. An
+out-tree link has one link into its tail; an in-tree link where streams merge has several, and
+its in-port is the lowest of theirs (only the bucket and tie-break rules read it). Otherwise a
+tree packs exactly as a path: whole on one cable per link while it fits, its pieces partitioned
+when not, one route per part.
+
 **Guard.** Assert each record's switch path is simple (no repeated node), so hop index is
 strictly increasing along a record. A hairpin `...u->v->u...` inside one record would break the
 ordering argument, and it is already an upstream invariant -- `flat_schedule` raises on a cycle
@@ -380,7 +389,10 @@ here runs at exactly 100%, so per-port balance is forced by capacity and no fit 
 worse. Schedules with partly loaded multi-port links have since appeared (OptCCL's rail256 AllToAll, our
 own AllToAll on the tapered 4-pod fabric), and spreading keeps every flow of both whole, so they
 never reach the packing. A link used at several hop indices AND declaring more than one port is
-what would first distinguish the packing rules on real data.
+what would first distinguish the packing rules on real data. Trees on multi-port links are
+covered by synthetic tests and one real schedule (rail256 makespan-only AllGather with switch
+copies: 254 tree routes over the 16-cable leaf-spine links, all spread whole, simulated and
+verified); no real tree has yet needed partitioning.
 
 6. DONE -- real port NUMBERING (section 1's second layer). `Topology.port_map` plus
    `port_order` / `radix` / `physical_port`, built for every topology at construction and

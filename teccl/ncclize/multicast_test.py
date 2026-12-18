@@ -12,6 +12,10 @@ Gurobi:
   [5] the hetero switch-copy run: GPU 4's copy is one send at 50 GB/s (was two, 100 GB/s on a 50
       GB/s uplink), and the uplink load read back from the XML fits every uplink; the switch table
       gives that flow two ports on switch 17
+Gurobi-free, again:
+  [6] trees across a 2-cable link: each tree gets one cable for its links (branches sharing a link
+      share its cable), two trees spread over the two cables, the switch table replicates onto
+      those cables' ports, and one tree carrying two chunks stays one route on one cable
 
 Run from the repo root:
     PYTHONPATH=. conda run -n teccl python teccl/ncclize/multicast_test.py
@@ -74,6 +78,77 @@ def broadcast_schedule():
     return {"0-Collective": "broadcast", "0-Formulation": "LP", "0-Root": 0,
             "1-Epoch_Duration": 1.0, "9-Chunk_Size": 1.0, "7-Flows": [],
             "8-Chunk paths": demands, "10-Sends": sends}
+
+
+# GPUs 0, 1 on switch s0 (node 4), GPUs 2, 3 on s1 (node 5), s0 <-> s1 two cables of 50 GB/s.
+BUNDLE_TOPO = """module main(){
+    node g0 type=gpu; node g1 type=gpu; node g2 type=gpu; node g3 type=gpu;
+    node s0 type=switch; node s1 type=switch;
+    link g0 s0 bandwidth=50[GBps] latency=700[ns]; link g1 s0 bandwidth=50[GBps] latency=700[ns];
+    link g2 s1 bandwidth=50[GBps] latency=700[ns]; link g3 s1 bandwidth=50[GBps] latency=700[ns];
+    link s0 s1 bandwidth=50[GBps] latency=700[ns]; link s0 s1 bandwidth=50[GBps] latency=700[ns];
+}"""
+
+
+def bundle_topology():
+    """BUNDLE_TOPO as the CLI loads a .topo (also reduction_ncclize_test's)."""
+    from teccl_ncclize import load_topology
+    with tempfile.NamedTemporaryFile("w", suffix=".topo", delete=False) as f:
+        f.write(BUNDLE_TOPO)
+    try:
+        return load_topology(f.name)
+    finally:
+        os.unlink(f.name)
+
+
+def bundle_broadcast_schedule(same_tree=False):
+    """GPU 0 broadcasts chunks 0 and 1 to GPUs 1-3. Chunk 0 is ONE send that s0 copies to GPU 1
+    and, over the s0 -> s1 bundle, to s1, which copies it to GPUs 2 and 3; chunk 1 takes the tree
+    to GPUs 2 and 3 only, and reaches GPU 1 by unicast an epoch later (`same_tree`: the same tree
+    as chunk 0). Both trees run in epoch 0 at 25: GPU 0's uplink carries 50, and each cable could
+    hold both, so only spreading separates them."""
+    def send(chunk, epoch, receivers):
+        return {"chunk": chunk, "from": 0, "sender": 0, "epoch": epoch, "span": 1, "rate": 25.0,
+                "volume": 1, "branches": [{"to": t, "via": [4] if t == 1 else [4, 5],
+                                           "ready": epoch + 1} for t in receivers]}
+    sends = [send(0, 0, (1, 2, 3)),
+             *([send(1, 0, (1, 2, 3))] if same_tree else [send(1, 0, (2, 3)), send(1, 1, (1,))])]
+    late = set() if same_tree else {(1, 1)}         # (chunk, gpu) met by the epoch-1 unicast
+    demands = {f"Demand at {t} for chunk {c} from 0 met by epoch {2 if (c, t) in late else 1}": []
+               for t in (1, 2, 3) for c in (0, 1)}
+    return {"0-Collective": "broadcast", "0-Formulation": "LP", "0-Root": 0,
+            "1-Epoch_Duration": 1.0, "9-Chunk_Size": 1.0, "7-Flows": [],
+            "8-Chunk paths": demands, "10-Sends": sends}
+
+
+def test_trees_across_a_bundle():
+    topo = bundle_topology()
+
+    def trees(**kw):
+        _root, routes, _ = emit(bundle_broadcast_schedule(**kw), topology=topo,
+                                programmable=topo.programmable_switch_indices)
+        return routes, {fid: f for fid, f in routes['flows'].items() if len(f['branches']) > 1}
+
+    routes, flows = trees()
+    s0, s1 = (next(d for d, raw in routes['switch_id_map'].items() if raw == n) for n in (4, 5))
+    assert len(flows) == 2, flows
+    bundle_ports = set()
+    for fid, flow in flows.items():
+        cables = {b['dst_gpu']: b['cables'] for b in flow['branches']}
+        # every branch through the bundle crosses it on the same cable: it is one transmission
+        assert cables[2] == cables[3] and cables.get(1, [0, 0]) == [0, 0], cables
+        # s0 replicates to GPU 1 (port 1) if it is a receiver, and onto that cable's port, 2 + cable
+        want = [1] * (1 in cables) + [2 + cables[2][1]]
+        assert routes['switches'][s0][fid]['ports'] == want, (routes['switches'][s0][fid], want)
+        assert routes['switches'][s1][fid]['ports'] == [0, 1], routes['switches'][s1][fid]
+        bundle_ports.add(2 + cables[2][1])
+    assert bundle_ports == {2, 3}, bundle_ports      # spread: one tree per cable
+    # one tree carrying both chunks is ONE route, so one cable, as a path carrying two is
+    _, flows = trees(same_tree=True)
+    assert len(flows) == 1, flows
+    print("  [6] two trees across a 2-cable bundle: one cable each, shared by the branches that "
+          "cross it, and the switches replicate onto those cables' ports; one tree carrying two "
+          "chunks stays one route on one cable")
 
 
 def test_one_send_many_receivers():
@@ -195,6 +270,7 @@ if __name__ == "__main__":
     test_tree_and_unicast_are_different_routes()
     test_switch_json_format_2()
     test_no_multicast_fallback()
+    test_trees_across_a_bundle()
     if "--no-gurobi" not in sys.argv:
         test_hetero_switch_copy()
     print("multicast output tests OK")

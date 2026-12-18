@@ -886,7 +886,9 @@ Designed now; implemented when a runtime or simulator exists.
 - Switch JSON format 2 gets one entry per merging switch:
   `{"reduce": {"in_ports": [...], "out_port": p, "expected": n}}`.
 - Like multicast, it fails loudly on a stock runtime, by design.
-- Merges at non-reducing switches, and merges over port-split links, are refused.
+- Merges at non-reducing switches are refused. Merges over port-split links were too, until
+  2026-12-18: the in-tree now gets one cable per link (port_split.TreeFlow, as a multicast's
+  out-tree), and each reducing switch's `in_ports` name the cables its streams arrive on.
 
 ### 8.3.1 Implemented (2026-11-29)
 
