@@ -10,6 +10,8 @@ not done. The bound must be EXACT -- remove no schedule -- so on every lexicogra
       pure feasibility search (lexicographic.feasibility_tier): it still finishes in that epoch,
       and its solve gets NOREL_SHARE_OF_LIMIT of its limit as NoRel search and no cuts, while a
       later tier's solve gets cuts back.
+  [5] an in-link with several pace classes and beta 0 is bounded too (rows summed, see
+      ingress_landing_bound): the FASTEST_LINK and reduce-scatter models get a nonzero bound.
 
 Models over the size-limited Gurobi license are SKIPPED (`source ~/gurobi.sh` first for all).
 Run from the repo root (in the teccl env):
@@ -58,6 +60,8 @@ def test_all():
         if finish == earliest:
             assert abs(_tiers(fixed)["makespan"] - floor) < 0.5, (name, _tiers(fixed), floor)
         bound_used += earliest > 0
+        if "pace classes" in name or "RS" in name:
+            assert earliest > 0, f"{name}: its multi-class beta-0 in-links were not bounded"
         print(f"  {name}: {fixed.num_epochs} epochs, ingress bound {earliest}, finishes in epoch "
               f"{finish} (same without the bound); makespan {_tiers(fixed)['makespan']:g}, "
               f"floor {floor}")
