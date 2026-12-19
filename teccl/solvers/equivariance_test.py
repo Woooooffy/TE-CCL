@@ -22,6 +22,7 @@ bound:
   [7] with no quotient (forced) the rung and the traffic tier restrict the original by tie rows,
       kept through the traffic tier, and reach the same values (within the last tier's MIP gap)
       as the quotient.
+  [8] a rung out of time with no schedule (forced) keeps searching instead of giving way.
 
 Each model solves in seconds. Run from the repo root (in the teccl env, `source ~/gurobi.sh` first):
     python -m teccl.solvers.equivariance_test
@@ -244,6 +245,31 @@ def test_quotient_matches_rows():
     q.model.dispose()
 
 
+def test_timed_out_rung_keeps_searching():
+    """Rung 1's first attempt forced out of time (TimeLimit 0, no schedule): it keeps searching on
+    its quotient with the rest of the run instead of giving way, and certifies."""
+    original = lexicographic._tier_params
+    calls = []
+
+    def first_out_of_time(model, *args, **kwargs):
+        text = original(model, *args, **kwargs)
+        calls.append(text)
+        if len(calls) == 1:
+            model.Params.TimeLimit = 0
+        return text
+
+    lexicographic._tier_params = first_out_of_time
+    try:
+        roots, log = _run(_pod(2, 2, 2))
+    finally:
+        lexicographic._tier_params = original
+    assert any("not proven infeasible, so it keeps searching" in l for l in log), log
+    assert not any("next rung" in l or "unrestricted model next" in l for l in log), log
+    assert any(re.search(r"rung 1 schedule -1 .* = the floor -1", l) for l in log), log
+    assert dict(roots[0].objective_tier_values)["makespan"] == -1
+    print("[8] rung 1 out of time with no schedule: kept searching, certified at the floor")
+
+
 if __name__ == "__main__":
     test_group_and_first_rung()
     test_untwisted_rack_rotation_is_dead()
@@ -252,4 +278,5 @@ if __name__ == "__main__":
     test_traffic_tier_on_the_quotient()
     test_no_paths_no_group()
     test_quotient_matches_rows()
+    test_timed_out_rung_keeps_searching()
     print("equivariance_test: all passed")

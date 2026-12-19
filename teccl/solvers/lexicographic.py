@@ -20,10 +20,11 @@ in a pass environment the log does not show, and its last pass hung in concurren
      solve the rung's quotient model (teccl/solvers/quotient.py: every orbit one column), so their
      values are optimal among equivariant schedules and their bounds bound that restriction. (On
      pod256 b = 1 and rail256 half-GB the unrestricted tiers explored 0 branch-and-bound nodes in
-     900 s; restricted, host_relay reached its optimum on all four runs.) A rung that finds nothing, or nothing at the floor,
-     gives way to the next smaller group and then to the unrestricted model, which starts from the
-     best schedule found on the way. An epoch probe takes any rung schedule, and never sees a
-     rung's INFEASIBLE. On pod_tapered_256gpu b4 the order-32 rung reaches the floor in seconds
+     900 s; restricted, host_relay reached its optimum on all four runs.) A rung that is
+     infeasible, or finds nothing at the floor, gives way to the next smaller group and then to
+     the unrestricted model, which starts from the best schedule found on the way; a rung that
+     runs out of its time with nothing keeps searching with the rest of the run. An epoch probe
+     takes any rung schedule, and never sees a rung's INFEASIBLE. On pod_tapered_256gpu b4 the order-32 rung reaches the floor in seconds
      with and without switch copies, where the unrestricted solve took 704 s and never reached it.
   2. Every later tier, unless InstanceParams.reduce_traffic is off: the tier above is PINNED at
      its value (a row, expr <= value + max(rel_tol * |value|, 1e-6), as Gurobi's own reltol),
@@ -333,11 +334,13 @@ def _equivariant_rungs(f, model: gp.Model, expr: gp.LinExpr, floor: Optional[flo
     unrestricted model too (and in an epoch probe any schedule answers the question). Its schedule
     is lifted onto the original, which stays unrestricted, and its quotient is kept in
     f.equivariance_quotient (with its rows path: the rows in f.equivariance_rows) for the traffic
-    tiers, which keep the restriction. A rung that finds nothing, or a schedule above the floor, gives way to
-    the next, smaller group, and after the last to the unrestricted model; the best schedule found
-    on the way is the start of the solves after it (a schedule of a larger group is one of every
-    smaller group). Each rung gets RUNG_SHARE of what is left of the run, at least
-    RUNG_MIN_SECONDS and at most half of it. Returns (certified, start) with start = (variables,
+    tiers, which keep the restriction. A rung that is INFEASIBLE, or finds a schedule above the
+    floor, gives way to the next, smaller group, and after the last to the unrestricted model; the
+    best schedule found on the way is the start of the solves after it (a schedule of a larger
+    group is one of every smaller group). Each rung gets RUNG_SHARE of what is left of the run, at
+    least RUNG_MIN_SECONDS and at most half of it; a rung that runs out of it with no schedule and
+    no proof of infeasibility keeps searching with the rest of the run instead of giving way
+    (except in an epoch probe). Returns (certified, start) with start = (variables,
     values) or None."""
     ladder, text = equivariance.ladder(f)
     _log(model, f"equivariance: {text}")
@@ -368,6 +371,22 @@ def _equivariant_rungs(f, model: gp.Model, expr: gp.LinExpr, floor: Optional[flo
             _first_schedule_then_branch(work, work_expr)
         else:
             work.optimize()
+        # Out of time with no schedule is a search that ran short, not a dead group: the smaller
+        # rungs are larger models and the unrestricted one larger still, and at the sizes where
+        # this happens none of them has ever found a schedule (pod256 b = 1 nocopy, 2026-12-19:
+        # rung 1 none in 1118 s where it had found one in 606 s and 688 s; rungs 2 and 3 none in
+        # ~1000 s each; the unrestricted model none in 18414 s). So the rung keeps searching with
+        # the rest of the run; only INFEASIBLE gives way. An epoch probe still gives way: its
+        # horizon search needs an answer within the probe's limit.
+        if (work.SolCount == 0 and work.Status not in (GRB.INFEASIBLE, GRB.INF_OR_UNBD)
+                and not probe and remaining() >= 1):
+            _log(model, f"equivariance: rung {r + 1}: no schedule after {time.time() - began:.1f} s"
+                        f", not proven infeasible, so it keeps searching with the rest of the run, "
+                        + tier_params(remaining(), work, work_expr))
+            if two_step:
+                _first_schedule_then_branch(work, work_expr)
+            else:
+                work.optimize()
         seconds = time.time() - began
         values = None
         if work.SolCount > 0:
@@ -398,12 +417,16 @@ def _equivariant_rungs(f, model: gp.Model, expr: gp.LinExpr, floor: Optional[flo
             outcome = "infeasible"
         else:
             outcome = f"no schedule (status {work.Status})"
+        spent = values is None and outcome != "infeasible" and not probe
         _log(model, f"equivariance: rung {r + 1}: {outcome} after {seconds:.1f} s; "
-                    + ("next rung" if r + 1 < len(ladder) else "unrestricted model next"))
+                    + ("the run's time is spent" if spent else
+                       "next rung" if r + 1 < len(ladder) else "unrestricted model next"))
         if quot is not None:
             quot.model.dispose()
         else:
             equivariance.remove_rows(model, rows)
+        if spent:                         # the run's time went to this rung
+            break
     return False, ((all_vars, start[0]) if start else None)
 
 

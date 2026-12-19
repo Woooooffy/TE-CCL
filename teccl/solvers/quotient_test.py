@@ -4,7 +4,7 @@ the original model with its tie rows:
 
   [1] ties, a tie to 0, a max_ over tied operands (one tied to 0), duplicate rows: the quotient's
       optimum equals the original's with tie rows, its lift is equivariant and feasible in the
-      original, and the images of a row are merged.
+      original, the images of a row are merged, and it logs to the original's log file.
   [2] an expression over the original's variables, written over the quotient, has the same value
       at the lifted point.
   [3] unsupported content (an SOS) gives no quotient and says why.
@@ -12,6 +12,9 @@ the original model with its tie rows:
 Run from the repo root (in the teccl env, `source ~/gurobi.sh` first):
     python teccl/solvers/quotient_test.py
 """
+import os
+import tempfile
+
 import gurobipy as gp
 import numpy as np
 from gurobipy import GRB
@@ -62,8 +65,10 @@ def test_quotient_equals_rows():
     best = m.ObjVal
     m.remove(rows)                   # the quotient restricts by the partition, not by rows
     m.update()
+    m.Params.LogFile = os.path.join(tempfile.mkdtemp(), "q.log")
     q, why = quotient.build(m, *_partition(x))
     assert q is not None, why
+    assert q.model.Params.LogFile == m.Params.LogFile, "a .prm file leaves LogFile out"
     q.model.Params.OutputFlag = 0
     q.model.optimize()
     assert abs(q.model.ObjVal - best) < 1e-6, (q.model.ObjVal, best)

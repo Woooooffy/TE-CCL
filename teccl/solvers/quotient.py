@@ -172,10 +172,13 @@ def build(model: gp.Model, classes: List[List[gp.Var]], zero: List[gp.Var]
         maxes.add((int(q_res), tuple(sorted(set(int(q) for q in q_ops if q >= 0))), constant))
 
     quotient = gp.Model(model.ModelName + "_quotient", env=get_gurobi_env())
-    with tempfile.TemporaryDirectory() as tmp:          # the original's parameters, LogFile too
+    with tempfile.TemporaryDirectory() as tmp:          # the original's parameters
         path = os.path.join(tmp, "params.prm")
         model.write(path)
         quotient.read(path)
+    # A .prm file leaves LogFile out (2026-12-19: the rungs' and tiers' Gurobi output and their
+    # lexicographic lines went to the console only), so the quotient logs to the same file here.
+    quotient.Params.LogFile = model.Params.LogFile
     quotient.ModelSense = model.ModelSense
     quotient.ObjCon = model.ObjCon
     y = quotient.addMVar(r, lb=qlb, ub=qub, obj=qobj, vtype=qtype)
