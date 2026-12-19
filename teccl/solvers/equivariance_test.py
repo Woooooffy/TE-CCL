@@ -5,8 +5,9 @@ teccl/solvers/lexicographic.py), on shrunk copies of pod_tapered_256gpu.topo (po
 bound:
 
   [1] the group search finds a group REGULAR on the hosts with no link fixed (4x2x2: order 16), and
-      the first rung reaches the floor; the schedule is a schedule of the UNRESTRICTED model (rows
-      removed, integers fixed, still feasible). Same without switch copies.
+      the first rung, solved on the quotient (quotient.py), reaches the floor; the lifted schedule
+      is a schedule of the UNRESTRICTED model (integers fixed, still feasible), which never got a
+      tie row. Same without switch copies.
   [2] the stabilizer rule: rotating the racks alone fixes every aggregation cable (1 bundle per
       epoch) with an element of order 2, so _admissible rejects it.
   [3] the ladder: a rung that is infeasible (the untwisted rack rotation forced on as the only
@@ -15,10 +16,12 @@ bound:
   [4] an epoch probe (num_epochs -1, the scheduler's horizon search) with that infeasible group
       forced finds the same horizon as with no group at all: a restricted INFEASIBLE never reaches
       the scheduler.
-  [5] with the traffic tier on, the rows are released before it, and the run ends without them.
+  [5] the traffic tier goes on solving the certified rung's quotient (never the unrestricted
+      model), and the lifted final schedule is a schedule of the unrestricted model.
   [6] a topology without node paths (a hand-written class) gets no group.
-  [7] with equivariant_tiers the rows stay through the traffic tier, and the final schedule is
-      still a schedule of the unrestricted model.
+  [7] with no quotient (forced) the rung and the traffic tier restrict the original by tie rows,
+      kept through the traffic tier, and reach the same values (within the last tier's MIP gap)
+      as the quotient.
 
 Each model solves in seconds. Run from the repo root (in the teccl env, `source ~/gurobi.sh` first):
     python -m teccl.solvers.equivariance_test
@@ -45,7 +48,7 @@ TMP = tempfile.mkdtemp()
 
 
 def _pod(pods: int, racks: int, hosts: int, copy: bool = True, num_epochs=None,
-         reduce_traffic: bool = False, equivariant_tiers: bool = False) -> UserInputParams:
+         reduce_traffic: bool = False) -> UserInputParams:
     """The pod b4 input on a pods x racks x hosts copy of the pod topology."""
     text = (open(POD_TOPO).read()
             .replace("for h in (0, 1)", f"for h in (0, {hosts - 1})")
@@ -71,7 +74,6 @@ def _pod(pods: int, racks: int, hosts: int, copy: bool = True, num_epochs=None,
     ui.instance.num_epochs = (-(-2 * (n - 1) // 8)) if num_epochs is None else num_epochs
     ui.instance.switch_copy = [copy, False]
     ui.instance.reduce_traffic = reduce_traffic
-    ui.instance.equivariant_tiers = equivariant_tiers
     ui.instance.hierarchy_side_outputs = False
     ui.instance.hierarchy_prefix = os.path.join(TMP, tag)
     ui.instance.schedule_output_file = os.path.join(TMP, f"{tag}_flat.json")
@@ -138,10 +140,13 @@ def test_group_and_first_rung():
         assert not ladder[0].fixed_links, ladder[0].describe()
         assert any(re.search(r"equivariance: rung 1 schedule -1 .* = the floor -1", l) for l in log), log
         assert dict(f.objective_tier_values)["makespan"] == -1
-        assert f.equivariance_rows, "a certified rung keeps its rows until a later tier"
+        assert any(re.search(r"equivariant rung 1 of .*quotient model", l) for l in log), log
+        assert any("rung 1 schedule lifted to the original model" in l for l in log), log
+        assert f.equivariance_rows is None, "the rung solved the quotient, no rows on the original"
+        assert not any(c.ConstrName.startswith("eqv_") for c in f.model.getConstrs())
         assert _valid_unrestricted(f)
         print(f"[1] 4x2x2 {'copy' if copy else 'no copy'}: {ladder[0].describe()}; rung 1 at the "
-              f"floor; valid without the rows")
+              f"floor on the quotient; lifted schedule valid on the unrestricted model")
 
 
 def test_untwisted_rack_rotation_is_dead():
@@ -177,15 +182,18 @@ def test_probe_horizon_unchanged():
     print(f"[4] epoch search with a dead group forced: {dead} epochs, as without a group")
 
 
-def test_rows_released_for_the_traffic_tier():
+def test_traffic_tier_on_the_quotient():
     roots, log = _run(_pod(2, 2, 2, reduce_traffic=True))
     f = roots[0]
-    assert any("rows released" in l for l in log), log
+    assert any("traffic tiers on the certified rung's quotient model" in l for l in log), log
+    assert any("quotient schedule lifted to the original model" in l for l in log), log
+    assert not any("unrestricted" in l and "solved on" in l for l in log), log
     assert f.equivariance_rows is None
     assert not any(c.ConstrName.startswith("eqv_") for c in f.model.getConstrs())
-    assert "switch_chain" in dict(f.objective_tier_values)
-    print(f"[5] traffic tier: rows released first, switch_chain "
-          f"{dict(f.objective_tier_values)['switch_chain']:g}")
+    chain = dict(f.objective_tier_values)["switch_chain"]
+    assert _valid_unrestricted(f)
+    print(f"[5] traffic tier on the rung's quotient, switch_chain {chain:g}, lifted schedule valid "
+          f"on the unrestricted model")
 
 
 def test_no_paths_no_group():
@@ -208,17 +216,32 @@ def test_no_paths_no_group():
     print(f"[6] hand-written topology: no group ({seen[0][1]})")
 
 
-def test_rows_kept_with_equivariant_tiers():
-    roots, log = _run(_pod(2, 2, 2, reduce_traffic=True, equivariant_tiers=True))
+def test_quotient_matches_rows():
+    """The quotient is the rows-restricted model with the tied columns merged: the same values,
+    within the last tier's MIP gap, as restricting the original by its tie rows."""
+    from teccl.solvers import quotient
+    roots, _ = _run(_pod(2, 2, 2, reduce_traffic=True))
+    with_q = dict(roots[0].objective_tier_values)
+    build = quotient.build
+    quotient.build = lambda *args: (None, "disabled by the test")
+    try:
+        roots, log = _run(_pod(2, 2, 2, reduce_traffic=True))
+    finally:
+        quotient.build = build
+    assert any("no quotient model (disabled by the test)" in l for l in log), log
+    assert any("tie rows kept, switch_chain is solved among equivariant" in l for l in log), log
+    with_rows = dict(roots[0].objective_tier_values)
+    assert abs(with_q["makespan"] - with_rows["makespan"]) < 1e-3, (with_q, with_rows)
+    a, b = with_q["switch_chain"], with_rows["switch_chain"]
+    assert abs(a - b) <= lexicographic.LAST_TIER_MIP_GAP * max(a, b) + 1e-6, (a, b)
+    # the quotient itself: one column per orbit, no tie rows
     f = roots[0]
-    assert any("rows kept (equivariant_tiers)" in l for l in log), log
-    assert not any("rows released" in l for l in log), log
-    assert f.equivariance_rows, "the rows stay for every tier"
-    assert any(c.ConstrName.startswith("eqv_") for c in f.model.getConstrs())
-    chain = dict(f.objective_tier_values)["switch_chain"]
-    assert _valid_unrestricted(f)
-    print(f"[7] equivariant_tiers: rows kept through the traffic tier, switch_chain {chain:g}, "
-          f"valid without the rows")
+    ladder, _ = equivariance.ladder(f)
+    q, why = quotient.build(f.model, *equivariance.tie_classes(f, ladder[0]))
+    assert q is not None, why
+    assert q.model.NumVars < f.model.NumVars and q.model.NumConstrs < f.model.NumConstrs
+    print(f"[7] quotient = rows: switch_chain {a:g} vs {b:g}; {q.summary}")
+    q.model.dispose()
 
 
 if __name__ == "__main__":
@@ -226,7 +249,7 @@ if __name__ == "__main__":
     test_untwisted_rack_rotation_is_dead()
     test_ladder_falls_back()
     test_probe_horizon_unchanged()
-    test_rows_released_for_the_traffic_tier()
+    test_traffic_tier_on_the_quotient()
     test_no_paths_no_group()
-    test_rows_kept_with_equivariant_tiers()
+    test_quotient_matches_rows()
     print("equivariance_test: all passed")
