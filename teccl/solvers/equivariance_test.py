@@ -153,7 +153,8 @@ def test_group_and_first_rung():
 def test_untwisted_rack_rotation_is_dead():
     roots, _ = _run(_pod(4, 2, 2))
     inst, g, elems = _untwisted_rack_group(roots[0])
-    assert equivariance._admissible(inst, elems) is None
+    assert equivariance._admissible(
+        inst, [equivariance._fixed_by(inst, e) for e in elems]) is None
     fixed = [(i, j) for (i, j) in inst.links if g[i] == i and g[j] == j
              and inst.epoch_capacity[(i, j)] < 2]
     assert fixed, "the rack rotation fixes the 1-bundle aggregation cables"
