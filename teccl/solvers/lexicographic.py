@@ -1,8 +1,8 @@
 """
 ObjectiveType.LEXICOGRAPHIC for the MILP, solved one tier at a time.
 
-The MILP's tiers are makespan > switch_chain, or with InstanceParams.reduce_relay makespan >
-host_relay > switch_chain (MILPFormulation.hierarchical_objective_tiers).
+The MILP's tiers are makespan > host_relay > switch_chain, without host_relay when
+InstanceParams.reduce_relay is off (MILPFormulation.hierarchical_objective_tiers).
 Gurobi's multi-objective optimize() would run both inside one call, with every per-tier setting
 in a pass environment the log does not show, and its last pass hung in concurrent LP on the
 256-GPU model. So the MILP solves its tiers itself (solve_lexicographic):
@@ -24,8 +24,9 @@ in a pass environment the log does not show, and its last pass hung in concurren
      infeasible, or finds nothing at the floor, gives way to the next smaller group and then to
      the unrestricted model, which starts from the best schedule found on the way; a rung that
      runs out of its time with nothing keeps searching with the rest of the run. An epoch probe
-     takes any rung schedule, and never sees a rung's INFEASIBLE. On pod_tapered_256gpu b4 the order-32 rung reaches the floor in seconds
-     with and without switch copies, where the unrestricted solve took 704 s and never reached it.
+     takes any rung schedule, and never sees a rung's INFEASIBLE. On pod_tapered_256gpu b4 the
+     order-32 rung reaches the floor in seconds with and without switch copies, where the
+     unrestricted solve took 704 s and never reached it.
   2. Every later tier, unless InstanceParams.reduce_traffic is off: the tier above is PINNED at
      its value (a row, expr <= value + max(rel_tol * |value|, 1e-6), as Gurobi's own reltol),
      the tier is installed as THE objective, and the previous tier's solution is the start.

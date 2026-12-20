@@ -3,9 +3,9 @@ Behavioral tests for ObjectiveType.LEXICOGRAPHIC, run against BOTH formulations.
 differ by formulation:
 
   LP    latency > host_relay > switch_chain    (LPFormulation.hierarchical_objective_tiers)
-  MILP  makespan > switch_chain               (MILPFormulation.hierarchical_objective_tiers),
-        where switch_chain counts flow on every link into a switch, as the LP's does; the MILP
-        has no relay or latency tier.
+  MILP  makespan > host_relay > switch_chain   (MILPFormulation.hierarchical_objective_tiers),
+        where host_relay and switch_chain count flow on the links the LP's do; the MILP has no
+        latency tier.
 
 The probes below decide every case either by makespan or by a tie on it, so the same routing
 assertions hold on both.
@@ -14,18 +14,16 @@ Each test runs an AllGather between two GPUs on a tiny topology (teccl.topologie
 objective_probes) that offers two routes, and asserts WHICH route the objective picks:
 
   [1] direct_vs_switch   equal-bandwidth direct link vs one-switch path.
-      Latency (and on the LP host relay) ties, so the switch-chain term decides: take the direct
+      Latency and host relay tie, so the switch-chain term decides: take the direct
       link, 0 switch hops.
 
   [2] one_vs_two_switch  equal-bandwidth one-switch path vs two-switch path.
-      Latency (and on the LP host relay) ties again, so the switch-chain term decides: take the shorter
+      Latency and host relay tie again, so the switch-chain term decides: take the shorter
       chain.
 
   [3] slow_switch_vs_relay  a slow one-switch path vs a fast path relaying through a passive
-      GPU. When the relay is strictly faster it MUST be used (the finish outranks the LP's relay
-      tier), and when the switch path is as fast it must be dropped: by the LP's relay tier, and on
-      the MILP by latency, since the relay's two store-and-forward hops land a chunk an epoch
-      later than the cut-through switch path. Both directions are checked --
+      GPU. When the relay is strictly faster it MUST be used (the finish outranks the relay tier),
+      and when the switch path is as fast the relay tier must drop it. Both directions are checked --
       that is what makes it a test of the hierarchy rather than of any single term.
 
 Every test runs on the MILP (MILPFormulation) and on the LP (LPFormulation, which is what
@@ -201,7 +199,7 @@ def assert_hierarchy_installed(m):
     solved model carried the named objectives (makespan first on the MILP), and Gurobi's own
     optimal value for the makespan/relay/chain tiers equals what we measured off the solution.
     """
-    expected = (["makespan", "switch_chain"] if m["formulation"] == Formulation.MILP
+    expected = (["makespan", "host_relay", "switch_chain"] if m["formulation"] == Formulation.MILP
                 else ["latency", "host_relay", "switch_chain"])
     assert m["num_obj"] == len(expected), \
         f"expected {len(expected)} lexicographic objectives on the solved model, found " \

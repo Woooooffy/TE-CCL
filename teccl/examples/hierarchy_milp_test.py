@@ -14,8 +14,8 @@ Gurobi-free:
 Gurobi (size-limited license is enough; SKIPPED if the model does not fit):
   [6] end to end on the bridged-islands pair, co-located and RELAYED transit, through ncclize's
       check_implements
-  [7] mini_2gpu_2nic with every chunk relayed through a host (the dual of a ReduceScatter: no
-      host_relay tier, no switch copy) lowers within every fine link
+  [7] mini_2gpu_2nic with every chunk relayed through a host (the dual of a ReduceScatter,
+      host_relay tier off, no switch copy) lowers within every fine link
 
 Run from the repo root:
     PYTHONPATH=. conda run -n teccl python teccl/examples/hierarchy_milp_test.py
@@ -389,7 +389,7 @@ def test_end_to_end():
 def test_relays_everywhere():
     """Regression for the hierarchical MILP ReduceScatter on mini_2gpu_2nic (2026-11-27).
 
-    The dual drops the host_relay tier and copies at no switch, so the coarse MILP relays every
+    With the host_relay tier off and no switch copying, the coarse MILP of the dual relays every
     chunk through some host, and a host's two NICs see ordinary and transit landings in the same
     epoch. Placed column by column, an ordinary landing took the one GPU a later transit could
     forward from, and the transit was committed on top of it (25 GB/s on a 12.5 GB/s downlink).
@@ -405,6 +405,7 @@ def test_relays_everywhere():
         topo_file="teccl/topologies/topology-dsl-frontend/examples/mini_2gpu_2nic.topo"))
     for setting in ({}, {"switch_no_drop": True, "symmetry": False, "mip_focus": 1}):
         ui = _ui(Collective.ALLGATHER, "holder", reduction_dual=True)
+        ui.instance.reduce_relay = False        # the tier would leave nothing to test here
         for k, v in setting.items():
             setattr(ui.gurobi if k == "mip_focus" else ui.instance, k, v)
         try:

@@ -1379,8 +1379,8 @@ class MILPFormulation(BaseFormulation):
 
           tier 0, makespan:     the epoch by which every demand is met (makespan_tier), with the
                                 epochs before ingress_earliest_epoch fixed as not done.
-          tier 1, host_relay:   only with InstanceParams.reduce_relay: flow leaving a host for a
-                                chunk that did not originate there, one unit per forwarding send
+          tier 1, host_relay:   unless InstanceParams.reduce_relay is off: flow leaving a host for
+                                a chunk that did not originate there, one unit per forwarding send
                                 (a send a switch copies is still one).
           last,   switch_chain: flow on every link INTO a switch (switch_ingress_links), one unit
                                 per hop: 0 for a direct GPU link, 1 for gpu -> switch -> gpu, 3 for
@@ -1404,10 +1404,10 @@ class MILPFormulation(BaseFormulation):
         collective takes. It counts relays, not the longest chain: at 0 (its floor) every delivery
         is one send from its source, the shortest chain there is; above 0, two relays cost the same
         in a row or side by side. On rail_optimized_256gpu_dual_plane b4 a schedule with 0 relays
-        has a longest chain of 5 GPU sends after lowering, those with 53-165 relays 9-11. It is off
-        by default. (It was dropped from the MILP on 2026-11-28, when it always ran, because it
-        moves sends back onto the source and cost up to 96 units of the last tier; what it also
-        guarded then, a cell forwarding in its arrival epoch, is forward_dwell_constraints now.)
+        has a longest chain of 5 GPU sends after lowering, those with 53-165 relays 9-11. It is on
+        by default since 2026-12-20. (It was out of the MILP from 2026-11-28 because it moves sends
+        back onto the source and cost up to 96 units of the last tier; what it also guarded before
+        that, a cell forwarding in its arrival epoch, is forward_dwell_constraints now.)
 
         The tiers are solved one at a time (SEQUENTIAL_LEXICOGRAPHIC,
         teccl/solvers/lexicographic.py): makespan first, then -- unless
