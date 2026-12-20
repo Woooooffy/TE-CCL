@@ -5,8 +5,9 @@ teccl/solvers/lexicographic.py), on shrunk copies of pod_tapered_256gpu.topo (po
 bound:
 
   [1] the group search finds a group REGULAR on the hosts with no link fixed (4x2x2: order 16), and
-      the first rung reaches the floor; the schedule is a schedule of the UNRESTRICTED model (rows
-      removed, integers fixed, still feasible). Same without switch copies.
+      the first rung, solved on the quotient (quotient.py), reaches the floor; the lifted schedule
+      is a schedule of the UNRESTRICTED model (integers fixed, still feasible), which never got a
+      tie row. Same without switch copies.
   [2] the stabilizer rule: rotating the racks alone fixes every aggregation cable (1 bundle per
       epoch) with an element of order 2, so _admissible rejects it.
   [3] the ladder: a rung that is infeasible (the untwisted rack rotation forced on as the only
@@ -15,8 +16,13 @@ bound:
   [4] an epoch probe (num_epochs -1, the scheduler's horizon search) with that infeasible group
       forced finds the same horizon as with no group at all: a restricted INFEASIBLE never reaches
       the scheduler.
-  [5] with the traffic tier on, the rows are released before it, and the run ends without them.
+  [5] the traffic tier goes on solving the certified rung's quotient (never the unrestricted
+      model), and the lifted final schedule is a schedule of the unrestricted model.
   [6] a topology without node paths (a hand-written class) gets no group.
+  [7] with no quotient (forced) the rung and the traffic tier restrict the original by tie rows,
+      kept through the traffic tier, and reach the same values (within the last tier's MIP gap)
+      as the quotient.
+  [8] a rung out of time with no schedule (forced) keeps searching instead of giving way.
 
 Each model solves in seconds. Run from the repo root (in the teccl env, `source ~/gurobi.sh` first):
     python -m teccl.solvers.equivariance_test
@@ -135,10 +141,13 @@ def test_group_and_first_rung():
         assert not ladder[0].fixed_links, ladder[0].describe()
         assert any(re.search(r"equivariance: rung 1 schedule -1 .* = the floor -1", l) for l in log), log
         assert dict(f.objective_tier_values)["makespan"] == -1
-        assert f.equivariance_rows, "a certified rung keeps its rows until a later tier"
+        assert any(re.search(r"equivariant rung 1 of .*quotient model", l) for l in log), log
+        assert any("rung 1 schedule lifted to the original model" in l for l in log), log
+        assert f.equivariance_rows is None, "the rung solved the quotient, no rows on the original"
+        assert not any(c.ConstrName.startswith("eqv_") for c in f.model.getConstrs())
         assert _valid_unrestricted(f)
         print(f"[1] 4x2x2 {'copy' if copy else 'no copy'}: {ladder[0].describe()}; rung 1 at the "
-              f"floor; valid without the rows")
+              f"floor on the quotient; lifted schedule valid on the unrestricted model")
 
 
 def test_untwisted_rack_rotation_is_dead():
@@ -174,15 +183,18 @@ def test_probe_horizon_unchanged():
     print(f"[4] epoch search with a dead group forced: {dead} epochs, as without a group")
 
 
-def test_rows_released_for_the_traffic_tier():
+def test_traffic_tier_on_the_quotient():
     roots, log = _run(_pod(2, 2, 2, reduce_traffic=True))
     f = roots[0]
-    assert any("rows released" in l for l in log), log
+    assert any("traffic tiers on the certified rung's quotient model" in l for l in log), log
+    assert any("quotient schedule lifted to the original model" in l for l in log), log
+    assert not any("unrestricted" in l and "solved on" in l for l in log), log
     assert f.equivariance_rows is None
     assert not any(c.ConstrName.startswith("eqv_") for c in f.model.getConstrs())
-    assert "switch_chain" in dict(f.objective_tier_values)
-    print(f"[5] traffic tier: rows released first, switch_chain "
-          f"{dict(f.objective_tier_values)['switch_chain']:g}")
+    chain = dict(f.objective_tier_values)["switch_chain"]
+    assert _valid_unrestricted(f)
+    print(f"[5] traffic tier on the rung's quotient, switch_chain {chain:g}, lifted schedule valid "
+          f"on the unrestricted model")
 
 
 def test_no_paths_no_group():
@@ -205,11 +217,66 @@ def test_no_paths_no_group():
     print(f"[6] hand-written topology: no group ({seen[0][1]})")
 
 
+def test_quotient_matches_rows():
+    """The quotient is the rows-restricted model with the tied columns merged: the same values,
+    within the last tier's MIP gap, as restricting the original by its tie rows."""
+    from teccl.solvers import quotient
+    roots, _ = _run(_pod(2, 2, 2, reduce_traffic=True))
+    with_q = dict(roots[0].objective_tier_values)
+    build = quotient.build
+    quotient.build = lambda *args: (None, "disabled by the test")
+    try:
+        roots, log = _run(_pod(2, 2, 2, reduce_traffic=True))
+    finally:
+        quotient.build = build
+    assert any("no quotient model (disabled by the test)" in l for l in log), log
+    assert any("tie rows kept, switch_chain is solved among equivariant" in l for l in log), log
+    with_rows = dict(roots[0].objective_tier_values)
+    assert abs(with_q["makespan"] - with_rows["makespan"]) < 1e-3, (with_q, with_rows)
+    a, b = with_q["switch_chain"], with_rows["switch_chain"]
+    assert abs(a - b) <= lexicographic.LAST_TIER_MIP_GAP * max(a, b) + 1e-6, (a, b)
+    # the quotient itself: one column per orbit, no tie rows
+    f = roots[0]
+    ladder, _ = equivariance.ladder(f)
+    q, why = quotient.build(f.model, *equivariance.tie_classes(f, ladder[0]))
+    assert q is not None, why
+    assert q.model.NumVars < f.model.NumVars and q.model.NumConstrs < f.model.NumConstrs
+    print(f"[7] quotient = rows: switch_chain {a:g} vs {b:g}; {q.summary}")
+    q.model.dispose()
+
+
+def test_timed_out_rung_keeps_searching():
+    """Rung 1's first attempt forced out of time (TimeLimit 0, no schedule): it keeps searching on
+    its quotient with the rest of the run instead of giving way, and certifies."""
+    original = lexicographic._tier_params
+    calls = []
+
+    def first_out_of_time(model, *args, **kwargs):
+        text = original(model, *args, **kwargs)
+        calls.append(text)
+        if len(calls) == 1:
+            model.Params.TimeLimit = 0
+        return text
+
+    lexicographic._tier_params = first_out_of_time
+    try:
+        roots, log = _run(_pod(2, 2, 2))
+    finally:
+        lexicographic._tier_params = original
+    assert any("not proven infeasible, so it keeps searching" in l for l in log), log
+    assert not any("next rung" in l or "unrestricted model next" in l for l in log), log
+    assert any(re.search(r"rung 1 schedule -1 .* = the floor -1", l) for l in log), log
+    assert dict(roots[0].objective_tier_values)["makespan"] == -1
+    print("[8] rung 1 out of time with no schedule: kept searching, certified at the floor")
+
+
 if __name__ == "__main__":
     test_group_and_first_rung()
     test_untwisted_rack_rotation_is_dead()
     test_ladder_falls_back()
     test_probe_horizon_unchanged()
-    test_rows_released_for_the_traffic_tier()
+    test_traffic_tier_on_the_quotient()
     test_no_paths_no_group()
+    test_quotient_matches_rows()
+    test_timed_out_rung_keeps_searching()
     print("equivariance_test: all passed")

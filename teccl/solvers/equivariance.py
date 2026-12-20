@@ -427,10 +427,16 @@ def ladder(f) -> Tuple[List[Group], str]:
     return cache[key]
 
 
-def add_rows(f, group: Group) -> List[gp.Constr]:
-    """Tie every flow variable, and every pace-class variable, to its orbit's representative under
-    `group` (module docstring); a variable whose orbit reaches a send the model does not have is 0.
-    Returns the rows.
+def tie_classes(f, group: Group) -> Tuple[List[List[gp.Var]], List[gp.Var]]:
+    """The orbits under `group` (module docstring) of the flow and pace-class variables: (classes,
+    zero), each class an orbit of two or more variables with its representative first, zero the
+    variables whose orbit reaches a send the model does not have (so they are 0)."""
+    variables, classes, zero = _orbit_keys(f, group)
+    return [[variables[k] for k in keys] for keys in classes], [variables[k] for k in zero]
+
+
+def _orbit_keys(f, group: Group):
+    """tie_classes by key: (variables by key, classes of keys, keys tied to 0).
 
     PACE CLASSES ARE PART OF THE SCHEDULE. On a link that may carry several classes (a pinned epoch
     shorter than the slowest link's chunk time), flow = sum of one integer var per class, and the
@@ -440,7 +446,6 @@ def add_rows(f, group: Group) -> List[gp.Constr]:
     flows) rung 1 presolved to 674K columns, against 823K unrestricted, and found no schedule in
     1,080 s; with the classes tied it presolves to 25.5K. A link with one class has no separate var
     (its pace var IS the flow), so this changes nothing at SLOWEST_LINK epochs."""
-    model = f.model
     variables: Dict[tuple, gp.Var] = {}
     for s, by_i in f.flow.items():
         for i, by_j in by_i.items():
@@ -488,21 +493,34 @@ def add_rows(f, group: Group) -> List[gp.Constr]:
     for key in variables:
         members.setdefault(find(key), []).append(key)
 
-    def tag(key) -> str:
-        return "_".join(str(x) for x in key)
-
-    rows = []
+    classes: List[List[tuple]] = []
+    zero: List[tuple] = []
     for root, keys in members.items():
         keys.sort(key=lambda key: (key[0] == "pace", key[1:] if key[0] == "pace" else key))
         if root == ZERO:
-            for key in keys:
-                rows.append(model.addConstr(variables[key] == 0, name="eqv_zero_" + tag(key)))
-        else:
-            rep = variables[keys[0]]
-            for key in keys[1:]:
-                rows.append(model.addConstr(variables[key] == rep, name="eqv_" + tag(key)))
+            zero.extend(keys)
+        elif len(keys) > 1:
+            classes.append(keys)
+    return variables, classes, zero
+
+
+def add_rows(f, group: Group) -> List[gp.Constr]:
+    """Tie every flow variable, and every pace-class variable, to its orbit's representative under
+    `group` (tie_classes); a variable whose orbit reaches a send the model does not have is 0.
+    Returns the rows. The rungs solve the quotient instead (quotient.py); these rows restrict the
+    original when the quotient cannot be built."""
+    model = f.model
+    variables, classes, zero = _orbit_keys(f, group)
+
+    def tag(key) -> str:
+        return "_".join(str(x) for x in key)
+
+    rows = [model.addConstr(variables[k] == 0, name="eqv_zero_" + tag(k)) for k in zero]
+    for keys in classes:
+        rep = variables[keys[0]]
+        rows.extend(model.addConstr(variables[k] == rep, name="eqv_" + tag(k)) for k in keys[1:])
     model.update()
-    logging.debug(f"equivariance: {len(rows)} rows, {len(members)} orbits of {len(variables)} flows")
+    logging.debug(f"equivariance: {len(rows)} rows, {len(classes)} orbits")
     return rows
 
 
