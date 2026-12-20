@@ -1382,21 +1382,12 @@ class MILPFormulation(BaseFormulation):
           tier 1, host_relay:   unless InstanceParams.reduce_relay is off: flow leaving a host for
                                 a chunk that did not originate there, one unit per forwarding send
                                 (a send a switch copies is still one).
-          last,   switch_chain: flow on every link INTO a switch (switch_ingress_links), one unit
-                                per hop: 0 for a direct GPU link, 1 for gpu -> switch -> gpu, 3 for
-                                leaf -> spine -> leaf. The LP's switch_chain tier counts the same.
 
-        Charging the hop from a GPU into its first switch is what makes a copy worth having: one
-        send up to a leaf that copies it to many cells costs one hop, the same deliveries sent
-        separately cost one each. Charging only switch -> switch hops (2026-11-28, 69be1d0) lost
-        that: on rail_optimized_256gpu_dual_plane b4 AllGather the spine-free optimum is 0, the
-        tier took the first zero-spine schedule it found, with 10x the coarse sends of the
-        merged-tier one (1526 against 153, fan-out 4 against 25) and a flat finish 0.8% later.
-
-        There is no latency half: the left shift (teccl/retime.py) re-times the schedule
-        afterwards, and on SyCCL's 32-GPU ReduceScatter latency + hops ran to its 2 h cap at a
-        30.6% gap while hops alone gave the same schedule (85 fine epochs, 256 coarse
-        switch -> switch hops) at once.
+        EXPERIMENTAL BRANCH: main has a third tier, switch_chain (flow on every link into a
+        switch), which is what minimizes traffic. Here nothing charges for it: among the schedules
+        with the fewest relays, the one returned may take more switch hops, or copy less, than it
+        needs to. Sends no delivery uses are still pruned after the solve
+        (dfs_remove_unnecessary_flows). The LP's tiers are unchanged.
 
         host_relay is about dependency CHAINS, not traffic: a forward by a GPU that wants the chunk
         replaces a send from its source one for one, so it costs no bandwidth, but it cannot start
@@ -1411,10 +1402,10 @@ class MILPFormulation(BaseFormulation):
 
         The tiers are solved one at a time (SEQUENTIAL_LEXICOGRAPHIC,
         teccl/solvers/lexicographic.py): makespan first, then -- unless
-        InstanceParams.reduce_traffic is off -- the tiers after it, each with those above pinned.
-        Both have no negative coefficient, so they are COST tiers: each gets a pre-root NoRel
-        search, stops the moment it reaches its floor, and stops after
-        lexicographic.LAST_TIER_TIME_LIMIT at the latest (switch_chain also at LAST_TIER_MIP_GAP).
+        InstanceParams.reduce_traffic is off -- host_relay with makespan pinned. host_relay has no
+        negative coefficient, so it is a COST tier: it gets a pre-root NoRel search, stops the
+        moment it reaches its floor or its LP relaxation, where it is optimal, and stops after
+        lexicographic.LAST_TIER_TIME_LIMIT at the latest.
 
         Only variables that were actually created are read; the sparse flow container returns
         0.0 for the (s, i, j, c, k) combinations initialize_variables skipped, which add into
@@ -1428,11 +1419,6 @@ class MILPFormulation(BaseFormulation):
             lambda k: (self.total_demand_sat[s][d][c][k] for s, d, c in demanded),
             earliest=self.makespan_earliest)
 
-        switch_chain = gp.LinExpr(0.0)
-        for (i, j) in self.switch_ingress_links():
-            for s, c, k in product(self.sources, self.chunks, self.epochs):
-                switch_chain.add(self.flow[s][i][j][c][k], 1.0)
-
         tiers = [("makespan", makespan, instance.objective_makespan_rel_tol)]
         if instance.reduce_relay:
             relay = gp.LinExpr(0.0)
@@ -1444,7 +1430,6 @@ class MILPFormulation(BaseFormulation):
                         if s != n:
                             relay.add(self.flow[s][n][j][c][k], 1.0)
             tiers.append(("host_relay", relay, instance.objective_relay_rel_tol))
-        tiers.append(("switch_chain", switch_chain, 0.0))
         return tiers
 
     def encode_problem(self, use_one_less_epoch: bool = False) -> int:

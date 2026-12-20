@@ -20,8 +20,7 @@ bound:
       model), and the lifted final schedule is a schedule of the unrestricted model.
   [6] a topology without node paths (a hand-written class) gets no group.
   [7] with no quotient (forced) the rung and the traffic tier restrict the original by tie rows,
-      kept through the traffic tier, and reach the same values (within the last tier's MIP gap)
-      as the quotient.
+      kept through the traffic tier, and reach the same values as the quotient.
   [8] a rung out of time with no schedule (forced) keeps searching instead of giving way.
 
 Each model solves in seconds. Run from the repo root (in the teccl env, `source ~/gurobi.sh` first):
@@ -192,9 +191,9 @@ def test_traffic_tier_on_the_quotient():
     assert not any("unrestricted" in l and "solved on" in l for l in log), log
     assert f.equivariance_rows is None
     assert not any(c.ConstrName.startswith("eqv_") for c in f.model.getConstrs())
-    chain = dict(f.objective_tier_values)["switch_chain"]
+    relays = dict(f.objective_tier_values)["host_relay"]
     assert _valid_unrestricted(f)
-    print(f"[5] traffic tier on the rung's quotient, switch_chain {chain:g}, lifted schedule valid "
+    print(f"[5] traffic tier on the rung's quotient, host_relay {relays:g}, lifted schedule valid "
           f"on the unrestricted model")
 
 
@@ -219,8 +218,8 @@ def test_no_paths_no_group():
 
 
 def test_quotient_matches_rows():
-    """The quotient is the rows-restricted model with the tied columns merged: the same values,
-    within the last tier's MIP gap, as restricting the original by its tie rows."""
+    """The quotient is the rows-restricted model with the tied columns merged: the same values as
+    restricting the original by its tie rows."""
     from teccl.solvers import quotient
     roots, _ = _run(_pod(2, 2, 2, reduce_traffic=True))
     with_q = dict(roots[0].objective_tier_values)
@@ -231,18 +230,18 @@ def test_quotient_matches_rows():
     finally:
         quotient.build = build
     assert any("no quotient model (disabled by the test)" in l for l in log), log
-    assert any("tie rows kept, switch_chain is solved among equivariant" in l for l in log), log
+    assert any("tie rows kept, host_relay is solved among equivariant" in l for l in log), log
     with_rows = dict(roots[0].objective_tier_values)
     assert abs(with_q["makespan"] - with_rows["makespan"]) < 1e-3, (with_q, with_rows)
-    a, b = with_q["switch_chain"], with_rows["switch_chain"]
-    assert abs(a - b) <= lexicographic.LAST_TIER_MIP_GAP * max(a, b) + 1e-6, (a, b)
+    a, b = with_q["host_relay"], with_rows["host_relay"]
+    assert abs(a - b) < 0.5, (a, b)
     # the quotient itself: one column per orbit, no tie rows
     f = roots[0]
     ladder, _ = equivariance.ladder(f)
     q, why = quotient.build(f.model, *equivariance.tie_classes(f, ladder[0]))
     assert q is not None, why
     assert q.model.NumVars < f.model.NumVars and q.model.NumConstrs < f.model.NumConstrs
-    print(f"[7] quotient = rows: switch_chain {a:g} vs {b:g}; {q.summary}")
+    print(f"[7] quotient = rows: host_relay {a:g} vs {b:g}; {q.summary}")
     q.model.dispose()
 
 

@@ -93,13 +93,13 @@ def run_assertions():
     failures = []
     for formulation in FORMULATIONS:
         print(f"  {formulation.name}:")
-        for test in TESTS:
+        for test in TESTS[formulation]:
             try:
                 test(formulation)
             except AssertionError as e:
                 failures.append(f"{formulation.name}/{test.__name__}: {e}")
                 print(f"    FAILED {test.__name__}: {e}")
-    total = len(TESTS) * len(FORMULATIONS)
+    total = sum(len(TESTS[f]) for f in FORMULATIONS)
     print(f"\n{total - len(failures)}/{total} behavior tests passed.")
     return failures
 

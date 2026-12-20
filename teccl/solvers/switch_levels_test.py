@@ -8,7 +8,7 @@ from below, so copying switches cannot feed each other in a circle.
       only between peer switches, on every switch link in the fallback
   [3] no phantom: with every node's sends fixed to 0, no chunk can arrive anywhere -- and without
       rule or ordering rows one can, so the check bites
-  [4] the rule costs no optimum: same finish epoch and same least switch_chain as with ordering rows
+  [4] the rule costs no optimum: same finish epoch and same least host_relay as with ordering rows
       on every link, and the schedule traces under milp_trace_test's independent validator
 
 Needs the full Gurobi license for the larger models of [4], which are SKIPPED without it
@@ -178,15 +178,15 @@ def test_same_optimum():
                     continue
                 raise
             ends = [f.find_demand_satisfied_k() for f in (ruled, ordered)]
-            chains = [_tiers(f)["switch_chain"] for f in (ruled, ordered)]
-            assert ends[0] == ends[1] and abs(chains[0] - chains[1]) < 0.5, (name, ends, chains)
+            relays = [_tiers(f)["host_relay"] for f in (ruled, ordered)]
+            assert ends[0] == ends[1] and abs(relays[0] - relays[1]) < 0.5, (name, ends, relays)
 
             ruled.get_schedule()
             raw, met, _buf, _k = ruled.get_flows_buffer_demand()
             assert ruled.untraced_demands == [], (name, ruled.untraced_demands)
             problems = validate_paths(ruled, raw, met) + validate_sends(ruled, met)
             assert not problems, f"{name}: {problems[:5]}"
-            print(f"  [4] {name}: finishes in epoch {ends[0]}, least switch_chain {chains[0]:g}, as "
+            print(f"  [4] {name}: finishes in epoch {ends[0]}, least host_relay {relays[0]:g}, as "
                   f"with every link ordered; schedule traces ({ruled.loop_rule()})")
             ran += 1
     finally:

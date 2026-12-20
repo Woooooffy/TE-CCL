@@ -2,15 +2,13 @@
 The MILP's one-tier-at-a-time lexicographic solve (teccl/solvers/lexicographic.py), on AllGather
 with switch copy and on a ReduceScatter's dual with bounded reducing switches:
 
-  [1] reduce_traffic off keeps the makespan solve's schedule; on, the finish epoch is the same
-      and switch_chain is no larger (far smaller here: the makespan solve ignores traffic).
-  [2] the traffic tier, stopped at LAST_TIER_MIP_GAP, is within that gap of its exact optimum
-      (the same tier solved with gap 0).
+  [1] reduce_traffic off keeps the makespan solve's schedule; on, the finish epoch is the same and
+      no more sends are forwarded by GPUs for others.
+  [2] the relay tier stops at its optimum: the value it reaches when solved to its own proof,
+      without the LP relaxation to stop at, and the number of relays in the schedule.
   [3] the schedule the model ends holding is a real one: every demand traced, every path and
       send valid under milp_trace_test's independent validator.
-  [4] reduce_relay puts host_relay between the two: the finish epoch is the same, the tier's value
-      is the number of sends GPUs forward for others, it is no larger than without the tier, the
-      traffic tier after it does not raise it, and [3] holds. With reduce_traffic off neither runs.
+  [4] with reduce_relay off, makespan is the only tier (no switch_chain on this branch).
   [5] a tier that runs out of time before it has its start, or that the run has no time for, leaves
       the previous tier's schedule in place.
 
@@ -33,7 +31,7 @@ logging.disable(logging.WARNING)
 EXAMPLES = "teccl/topologies/topology-dsl-frontend/examples"
 
 
-def _ui(epoch_type=EpochType.SLOWEST_LINK, reduce_traffic=True, reduce_relay=False,
+def _ui(epoch_type=EpochType.SLOWEST_LINK, reduce_traffic=True, reduce_relay=True,
         collective=Collective.ALLGATHER,
         num_epochs=-1, epoch_duration=-1):
     ui = UserInputParams()
@@ -107,7 +105,6 @@ def _check_schedule(f, name):
 
 
 def test_all():
-    gap = lexicographic.LAST_TIER_MIP_GAP
     ran = 0
     for name, build, ui in _instances():
         try:
@@ -118,48 +115,32 @@ def test_all():
                 continue
             raise
         solved = _solve(build, **ui)
-        try:
-            lexicographic.LAST_TIER_MIP_GAP = 0.0
+        assert [n for n, _, _ in solved.objective_tiers] == ["makespan", "host_relay"]
+        bound = lexicographic.relaxation_bound
+        try:                              # no bound to stop at: the tier solved to its own proof
+            lexicographic.relaxation_bound = lambda model, limit: None
             exact = _solve(build, **ui)
         finally:
-            lexicographic.LAST_TIER_MIP_GAP = gap
+            lexicographic.relaxation_bound = bound
 
-        start, found, best = (_tiers(x)["switch_chain"] for x in (plain, solved, exact))
         for x in (solved, exact):
             # The pin row's 1e-6 slack can leave the continuous all_met indicators a hair below 1
             # (-3.999999); the finish epoch itself cannot move.
             assert (x.find_demand_satisfied_k() == plain.find_demand_satisfied_k() and
                     abs(_tiers(x)["makespan"] - _tiers(plain)["makespan"]) < 0.5), \
-                f"{name}: the traffic tier moved the makespan ({_tiers(x)} vs {_tiers(plain)})"
-        assert found <= start, (name, found, start)
-        # Gurobi's gap is (incumbent - bound) / incumbent, and bound <= optimum.
-        assert best <= found <= best / (1 - gap) + 1e-6, \
-            f"{name}: switch_chain {found} is not within {gap:.0%} of the optimum {best}"
-
-        relays = _relays(solved)
+                f"{name}: the relay tier moved the makespan ({_tiers(x)} vs {_tiers(plain)})"
+        start, found, best = (round(_tiers(x)["host_relay"]) for x in (plain, solved, exact))
+        assert found == best <= start, (name, start, found, best)
+        assert _relays(solved) == found, (name, _relays(solved), _tiers(solved))
         _check_schedule(solved, name)
 
-        short = _solve(build, reduce_relay=True, **ui)
-        assert [n for n, _, _ in short.objective_tiers] == ["makespan", "host_relay",
-                                                            "switch_chain"]
-        assert short.find_demand_satisfied_k() == plain.find_demand_satisfied_k(), \
-            f"{name}: the relay tier moved the makespan"
-        kept = _relays(short)
-        # The tier values are read after the last solve, so this also says switch_chain kept it.
-        assert kept == round(_tiers(short)["host_relay"]) and kept <= relays, \
-            f"{name}: {kept} relays with the tier ({_tiers(short)}), {relays} without"
-        short_chain = _tiers(short)["switch_chain"]
-        assert short_chain >= best - 1e-6, (name, short_chain, best)
-        _check_schedule(short, name + ", reduce_relay")
         if ran == 0:
-            off = _solve(build, reduce_relay=True, reduce_traffic=False, **ui)
-            assert _tiers(off)["makespan"] == _tiers(plain)["makespan"] and \
-                abs(_tiers(off)["switch_chain"] - start) < 1e-6, \
-                f"{name}: reduce_traffic off still ran a tier after makespan"
-        print(f"  {name}: makespan {_tiers(plain)['makespan']:g}; switch_chain {start:g} after the "
-              f"makespan solve, {found:g} after the traffic tier (optimum {best:g}); schedule "
-              f"traces; relays {relays} -> {kept} with reduce_relay, at switch_chain "
-              f"{short_chain:g}")
+            alone = _solve(build, reduce_relay=False, **ui)
+            assert [n for n, _, _ in alone.objective_tiers] == ["makespan"]
+            assert alone.find_demand_satisfied_k() == plain.find_demand_satisfied_k()
+            _check_schedule(alone, name + ", reduce_relay off")
+        print(f"  {name}: makespan {_tiers(plain)['makespan']:g}; relays {start} after the makespan "
+              f"solve, {found} after the relay tier, the optimum; schedule traces")
         ran += 1
     assert ran, "every model was skipped"
 

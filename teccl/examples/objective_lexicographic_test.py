@@ -3,9 +3,9 @@ Behavioral tests for ObjectiveType.LEXICOGRAPHIC, run against BOTH formulations.
 differ by formulation:
 
   LP    latency > host_relay > switch_chain    (LPFormulation.hierarchical_objective_tiers)
-  MILP  makespan > host_relay > switch_chain   (MILPFormulation.hierarchical_objective_tiers),
-        where host_relay and switch_chain count flow on the links the LP's do; the MILP has no
-        latency tier.
+  MILP  makespan > host_relay                  (MILPFormulation.hierarchical_objective_tiers),
+        where host_relay counts flow on the links the LP's does. EXPERIMENTAL BRANCH: no
+        switch_chain tier, so [1] and [2], which only that tier decides, run on the LP alone.
 
 The probes below decide every case either by makespan or by a tie on it, so the same routing
 assertions hold on both.
@@ -26,7 +26,7 @@ objective_probes) that offers two routes, and asserts WHICH route the objective 
       and when the switch path is as fast the relay tier must drop it. Both directions are checked --
       that is what makes it a test of the hierarchy rather than of any single term.
 
-Every test runs on the MILP (MILPFormulation) and on the LP (LPFormulation, which is what
+The tests run on the MILP (MILPFormulation) and on the LP (LPFormulation, which is what
 the hierarchical solver uses). The LP is the harder case: its flow is continuous and
 per-source aggregated, so it can SPLIT a chunk across both routes at identical cost -- exactly
 the degeneracy a tie-breaking tier has to resolve. Assertions are therefore written with a
@@ -199,7 +199,7 @@ def assert_hierarchy_installed(m):
     solved model carried the named objectives (makespan first on the MILP), and Gurobi's own
     optimal value for the makespan/relay/chain tiers equals what we measured off the solution.
     """
-    expected = (["makespan", "host_relay", "switch_chain"] if m["formulation"] == Formulation.MILP
+    expected = (["makespan", "host_relay"] if m["formulation"] == Formulation.MILP
                 else ["latency", "host_relay", "switch_chain"])
     assert m["num_obj"] == len(expected), \
         f"expected {len(expected)} lexicographic objectives on the solved model, found " \
@@ -304,19 +304,22 @@ def test_slow_switch_vs_relay(formulation=Formulation.MILP):
     return {"slow": slow, "fast": fast}
 
 
-TESTS = [test_direct_vs_switch, test_one_vs_two_switch, test_slow_switch_vs_relay]
+TESTS = {
+    Formulation.LP: [test_direct_vs_switch, test_one_vs_two_switch, test_slow_switch_vs_relay],
+    Formulation.MILP: [test_slow_switch_vs_relay],      # no switch_chain tier to decide the others
+}
 
 
 def run_all(formulation):
     print(f"\n{formulation.name}:")
-    for test in TESTS:
+    for test in TESTS[formulation]:
         test(formulation)
 
 
 def main():
     for formulation in FORMULATIONS:
         run_all(formulation)
-    print(f"\nAll {len(TESTS) * len(FORMULATIONS)} lexicographic-objective behavior tests passed "
+    print(f"\nAll {sum(len(TESTS[f]) for f in FORMULATIONS)} lexicographic-objective behavior tests passed "
           f"({', '.join(f.name for f in FORMULATIONS)}).")
 
 

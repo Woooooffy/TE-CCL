@@ -1,8 +1,10 @@
 """
 ObjectiveType.LEXICOGRAPHIC for the MILP, solved one tier at a time.
 
-The MILP's tiers are makespan > host_relay > switch_chain, without host_relay when
-InstanceParams.reduce_relay is off (MILPFormulation.hierarchical_objective_tiers).
+The MILP's tiers are makespan > host_relay, makespan alone when InstanceParams.reduce_relay is off
+(MILPFormulation.hierarchical_objective_tiers). EXPERIMENTAL BRANCH: main's last tier, switch_chain,
+is left out. Only that tier may stop within LAST_TIER_MIP_GAP of its bound, so here every tier is
+solved as one "before the last" below, and host_relay stops AT its bound.
 Gurobi's multi-objective optimize() would run both inside one call, with every per-tier setting
 in a pass environment the log does not show, and its last pass hung in concurrent LP on the
 256-GPU model. So the MILP solves its tiers itself (solve_lexicographic):
@@ -192,7 +194,7 @@ def solve_lexicographic(f) -> int:
                     e: Optional[gp.LinExpr] = None) -> str:
         return _tier_params(model if m is None else m, expr if e is None else e, limits[0],
                             budget, after_makespan=False,
-                            last=len(tiers) == 1, feasibility=feasibility, probe=probe,
+                            last=False, feasibility=feasibility, probe=probe,
                             two_step=two_step)
 
     certified, eqv_start = _equivariant_rungs(f, model, expr, floor, probe, two_step, head,
@@ -264,7 +266,7 @@ def solve_lexicographic(f) -> int:
                         name=f"lex_pin_{prev_name}")
         model.setObjective(expr)
         model.update()
-        last = index == len(tiers) - 1
+        last = name == "switch_chain"     # the tier that may stop within a gap (module docstring)
         began = time.time()
         bound = relaxation_bound(model, RELAXATION_SHARE_OF_LIMIT * min(
             remaining(), _hours(limits[index], LAST_TIER_TIME_LIMIT)))
