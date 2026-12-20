@@ -11,6 +11,16 @@ in a pass environment the log does not show, and its last pass hung in concurren
      solution to start the search from, but NoRel needs none: on pod_tapered_256gpu the 256-GPU
      AllGather found no incumbent in 6 h (0.31 s epochs, 450K nodes) or never left a root LP
      whose crossover ran 5.9 h (SLOWEST_LINK), and no heuristic ran before the root in either.
+     Before that, the makespan tier is solved RESTRICTED TO EQUIVARIANT SCHEDULES, one rung per
+     group of the instance's symmetry ladder (teccl/solvers/equivariance.py: every source does
+     what the first source does, moved by a symmetry of the instance, in the same epochs;
+     _equivariant_rungs). A rung that reaches the tier's floor ends the solve -- its schedule is
+     optimal for the unrestricted model too, its rows stay until the next tier releases them, and
+     the later tiers run unrestricted from it. A rung that finds nothing, or nothing at the floor,
+     gives way to the next smaller group and then to the unrestricted model, which starts from the
+     best schedule found on the way. An epoch probe takes any rung schedule, and never sees a
+     rung's INFEASIBLE. On pod_tapered_256gpu b4 the order-32 rung reaches the floor in seconds
+     with and without switch copies, where the unrestricted solve took 704 s and never reached it.
   2. Every later tier, unless InstanceParams.reduce_traffic is off: the tier above is PINNED at
      its value (a row, expr <= value + max(rel_tol * |value|, 1e-6), as Gurobi's own reltol),
      the tier is installed as THE objective, and the previous tier's solution is the start.
@@ -69,6 +79,7 @@ import gurobipy as gp
 import numpy as np
 from gurobipy import GRB
 from teccl.input_data import GurobiParams
+from teccl.solvers import equivariance
 
 # The last tier stops at this relative gap or after this many seconds, whichever comes first.
 # Measured on the makespan > switch_chain tiers, 2026-11-28/29:
@@ -101,6 +112,11 @@ LAST_TIER_NOREL_SECONDS_PER_NZ = 1e-3
 NOREL_SHARE_OF_LIMIT = 0.9
 # Cuts of a pure-feasibility makespan solve (feasibility_tier): off. Its bound is already the floor.
 FEASIBILITY_CUTS = 0
+# Time of each equivariant rung of the makespan solve (_equivariant_rungs): this share of what is
+# left of the run, at least RUNG_MIN_SECONDS, at most half of it. On pod_tapered_256gpu b4 the
+# order-32 rung needs 1.8 s (switch copy) and 13 s (without); a 6 h run gives a rung 18 min.
+RUNG_SHARE = 0.05
+RUNG_MIN_SECONDS = 60.0
 
 
 def bound_floor(model: gp.Model, expr: gp.LinExpr) -> Optional[float]:
@@ -145,15 +161,26 @@ def solve_lexicographic(f) -> int:
     feasibility = feasibility_tier(f) and not probe
     floor = bound_floor(model, expr)
     two_step = earliest is not None and not feasibility and not probe
-    _log(model, f"lexicographic: tier 1 ({name})"
-                + (f", earliest finish epoch {earliest} by ingress count" if earliest else "")
-                + (" = the horizon's last, so a pure feasibility search" if feasibility else "")
-                + ", " + _tier_params(model, expr, limits[0], len(tiers) == 1, remaining(),
-                                      feasibility=feasibility, probe=probe, two_step=two_step))
-    if two_step:
-        _first_schedule_then_branch(model, expr)
-    else:
-        model.optimize()
+    head = (f"lexicographic: tier 1 ({name})"
+            + (f", earliest finish epoch {earliest} by ingress count" if earliest else "")
+            + (" = the horizon's last, so a pure feasibility search" if feasibility else ""))
+
+    def tier_params(budget: float) -> str:
+        return _tier_params(model, expr, limits[0], len(tiers) == 1, budget,
+                            feasibility=feasibility, probe=probe, two_step=two_step)
+
+    certified, eqv_start = _equivariant_rungs(f, model, expr, floor, probe, two_step, head,
+                                          tier_params, remaining)
+    if not certified:
+        if eqv_start is not None:
+            model.setAttr("Start", eqv_start[0], eqv_start[1])
+        _log(model, head + ", " + tier_params(remaining()))
+        if two_step:
+            _first_schedule_then_branch(model, expr)
+        else:
+            model.optimize()
+        if model.SolCount == 0 and eqv_start is not None:   # out of time before reading the start
+            _load_start(model, eqv_start[0], eqv_start[1])
     status = model.Status
     if model.SolCount == 0:
         if layered and status in (GRB.INFEASIBLE, GRB.INF_OR_UNBD):
@@ -186,6 +213,12 @@ def solve_lexicographic(f) -> int:
         prev_value = prev_expr.getValue()
         name, expr, _ = tiers[index]
         start_value = expr.getValue()
+        rows = getattr(f, "equivariance_rows", None)
+        if rows:                          # the restriction is for the makespan solve only
+            equivariance.remove_rows(model, rows)
+            f.equivariance_rows = None
+            _log(model, f"equivariance: {len(rows)} rows released, {name} is solved on the "
+                        f"unrestricted model from the equivariant schedule")
         model.addConstr(prev_expr <= prev_value + max(prev_tol * abs(prev_value), 1e-6),
                         name=f"lex_pin_{prev_name}")
         model.setObjective(expr)
@@ -210,6 +243,58 @@ def solve_lexicographic(f) -> int:
     _log(model, "lexicographic: " + ", ".join(f"{n} {v:g}" for n, v in f.objective_tier_values) +
                 f" after {time.time() - start:.0f} s")
     return status
+
+
+def _equivariant_rungs(f, model: gp.Model, expr: gp.LinExpr, floor: Optional[float], probe: bool,
+                       two_step: bool, head: str, tier_params, remaining):
+    """The makespan solve restricted to equivariant schedules (teccl/solvers/equivariance.py), one
+    RUNG per group of the ladder, largest group first. A rung that reaches the tier's floor ends
+    the ladder: its schedule is optimal for the unrestricted model too (and in an epoch probe any
+    schedule answers the question), so its rows stay in the model until the next tier releases
+    them. A rung that finds nothing, or a schedule above the floor, gives way to the next, smaller
+    group, and after the last to the unrestricted model; the best schedule found on the way is the
+    start of the solves after it (a schedule of a larger group is one of every smaller group).
+    Each rung gets RUNG_SHARE of what is left of the run, at least RUNG_MIN_SECONDS and at most
+    half of it. Returns (certified, start) with start = (variables, values) or None."""
+    ladder, text = equivariance.ladder(f)
+    _log(model, f"equivariance: {text}")
+    start = None
+    for r, group in enumerate(ladder):
+        budget = min(0.5 * remaining(), max(RUNG_MIN_SECONDS, RUNG_SHARE * remaining()))
+        if budget < 1:
+            break
+        rows = equivariance.add_rows(f, group)
+        if start is not None:
+            model.setAttr("Start", start[0], start[1])
+        _log(model, f"{head}, equivariant rung {r + 1} of {len(ladder)} (group {group.describe()}; "
+                    f"{len(rows)} rows), " + tier_params(budget))
+        began = time.time()
+        if two_step:
+            _first_schedule_then_branch(model, expr)
+        else:
+            model.optimize()
+        seconds = time.time() - began
+        if model.SolCount > 0:
+            value = expr.getValue()
+            if probe or (floor is not None and value <= floor + 1e-6):
+                why = ("any schedule answers an epoch probe" if probe else
+                       f"= the floor {floor:g}, so optimal without the restriction too")
+                _log(model, f"equivariance: rung {r + 1} schedule {value:g} after {seconds:.1f} s, "
+                            f"{why}")
+                f.equivariance_rows = rows
+                return True, None
+            variables = model.getVars()
+            if start is None or value < start[2]:
+                start = (variables, model.getAttr("X", variables), value)
+            outcome = f"schedule {value:g}, above the floor {floor}"
+        elif model.Status in (GRB.INFEASIBLE, GRB.INF_OR_UNBD):
+            outcome = "infeasible"
+        else:
+            outcome = f"no schedule (status {model.Status})"
+        _log(model, f"equivariance: rung {r + 1}: {outcome} after {seconds:.1f} s; "
+                    + ("next rung" if r + 1 < len(ladder) else "unrestricted model next"))
+        equivariance.remove_rows(model, rows)
+    return False, (start[:2] if start else None)
 
 
 def _stop_at_first_schedule(model: gp.Model, where: int) -> None:

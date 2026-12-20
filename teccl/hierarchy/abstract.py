@@ -303,6 +303,25 @@ def abstract(topology: Topology) -> Tuple[CoarseTopology, HierarchyMapping]:
             if c2 == cell and landers & senders)
     coarse.forward_bridges = forward_bridges
 
+    # Node paths, when the fine topology has them (DslTopology): a cell is the common prefix of
+    # its members' paths (('pod0', 'rack1', 'host0')), a passthrough node keeps its fine path. The
+    # MILP reads the loop indices in them to find its symmetry group (teccl/solvers/equivariance.py).
+    from teccl.solvers.equivariance import node_paths
+    fine_paths = node_paths(topology)
+    if fine_paths:
+        paths = [None] * num_coarse
+        for cid, cell in coarse_cells.items():
+            prefix = []
+            for parts in zip(*(fine_paths[m] for m in cell.members)):
+                if len(set(parts)) > 1:
+                    break
+                prefix.append(parts[0])
+            paths[cid] = tuple(prefix) or (f"cell{cid}",)
+        for cid, f in coarse_passthrough.items():
+            paths[cid] = fine_paths[f]
+        if len(set(paths)) == num_coarse:
+            coarse.node_paths = paths
+
     # Forwarding POOLS, per (cell, out-neighbour): the GPUs that own the out-link, when every
     # bridged in-neighbour lands on all of them and bridges to no other out-link. Then a chunk that
     # arrives over a bridged in-link can land on any GPU of the pool, and its re-sends in the epoch

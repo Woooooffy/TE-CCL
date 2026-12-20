@@ -1,0 +1,215 @@
+"""
+The equivariant makespan solve (teccl/solvers/equivariance.py, the ladder in
+teccl/solvers/lexicographic.py), on shrunk copies of pod_tapered_256gpu.topo (pods x racks x hosts,
+8 GPUs per host, the 8:1 aggregation taper kept), hierarchical MILP AllGather b4 at the ingress
+bound:
+
+  [1] the group search finds a group REGULAR on the hosts with no link fixed (4x2x2: order 16), and
+      the first rung reaches the floor; the schedule is a schedule of the UNRESTRICTED model (rows
+      removed, integers fixed, still feasible). Same without switch copies.
+  [2] the stabilizer rule: rotating the racks alone fixes every aggregation cable (1 bundle per
+      epoch) with an element of order 2, so _admissible rejects it.
+  [3] the ladder: a rung that is infeasible (the untwisted rack rotation forced on as the only
+      group) gives way to the unrestricted model, which still finishes at the floor, and no
+      equivariance row is left in the model.
+  [4] an epoch probe (num_epochs -1, the scheduler's horizon search) with that infeasible group
+      forced finds the same horizon as with no group at all: a restricted INFEASIBLE never reaches
+      the scheduler.
+  [5] with the traffic tier on, the rows are released before it, and the run ends without them.
+  [6] a topology without node paths (a hand-written class) gets no group.
+
+Each model solves in seconds. Run from the repo root (in the teccl env, `source ~/gurobi.sh` first):
+    python -m teccl.solvers.equivariance_test
+"""
+import contextlib
+import io
+import json
+import logging
+import os
+import re
+import tempfile
+
+import gurobipy as gp
+from gurobipy import GRB
+
+from teccl.input_data import (Collective, EpochType, Formulation, ObjectiveType, SolutionMethod,
+                              UserInputParams)
+from teccl.solvers import equivariance, lexicographic
+
+logging.disable(logging.WARNING)
+POD_TOPO = "teccl/topologies/pod_tapered_256gpu.topo"
+POD_INPUT = "teccl/examples/sample_inputs/pod_tapered_256gpu_hierarchical_allgather_milp_b4.json"
+TMP = tempfile.mkdtemp()
+
+
+def _pod(pods: int, racks: int, hosts: int, copy: bool = True, num_epochs=None,
+         reduce_traffic: bool = False) -> UserInputParams:
+    """The pod b4 input on a pods x racks x hosts copy of the pod topology."""
+    text = (open(POD_TOPO).read()
+            .replace("for h in (0, 1)", f"for h in (0, {hosts - 1})")
+            .replace("for r in (0, 3)", f"for r in (0, {racks - 1})")
+            .replace("for p in (0, 3)", f"for p in (0, {pods - 1})"))
+    tag = f"p{pods}x{racks}x{hosts}"
+    topo = os.path.join(TMP, f"{tag}.topo")
+    open(topo, "w").write(text)
+    raw = json.load(open(POD_INPUT))
+    n = pods * racks * hosts
+    ui = UserInputParams()
+    for k, v in raw["TopologyParams"].items():
+        setattr(ui.topology, k, v)
+    ui.topology.topo_file = topo
+    for k, v in raw["GurobiParams"].items():
+        setattr(ui.gurobi, k, v)
+    ui.gurobi.output_flag = 0
+    ui.gurobi.time_limit = 0.1
+    conv = {"objective_type": ObjectiveType, "solution_method": SolutionMethod,
+            "collective": Collective, "formulation": Formulation, "epoch_type": EpochType}
+    for k, v in raw["InstanceParams"].items():
+        setattr(ui.instance, k, conv[k](v) if k in conv else v)
+    ui.instance.num_epochs = (-(-2 * (n - 1) // 8)) if num_epochs is None else num_epochs
+    ui.instance.switch_copy = [copy, False]
+    ui.instance.reduce_traffic = reduce_traffic
+    ui.instance.hierarchy_side_outputs = False
+    ui.instance.hierarchy_prefix = os.path.join(TMP, tag)
+    ui.instance.schedule_output_file = os.path.join(TMP, f"{tag}_flat.json")
+    return ui
+
+
+def _run(ui, ladder=None):
+    """Solve `ui`; return the root level's formulation (the first MILP solved) and the log lines.
+    `ladder` replaces equivariance.ladder for this run."""
+    from teccl.scheduler import TECCLSolver
+    captured = []
+    original_solve, original_ladder = lexicographic.solve_lexicographic, equivariance.ladder
+
+    def solve(f):
+        captured.append(f)
+        return original_solve(f)
+
+    lexicographic.solve_lexicographic = solve
+    if ladder is not None:
+        equivariance.ladder = ladder
+    out = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(out):
+            TECCLSolver(ui).solve()
+    finally:
+        lexicographic.solve_lexicographic, equivariance.ladder = original_solve, original_ladder
+    return captured, out.getvalue().splitlines()
+
+
+def _valid_unrestricted(f) -> bool:
+    """The schedule f holds, checked in f's model WITHOUT the equivariance rows."""
+    m = f.model
+    values = {v: v.X for v in m.getVars()}
+    rows = [c for c in m.getConstrs() if c.ConstrName.startswith("eqv_")]
+    m.remove(rows)
+    m.update()
+    for v, x in values.items():
+        if v.VType != GRB.CONTINUOUS:
+            v.LB = v.UB = round(x)
+    m.Params.TimeLimit = 60
+    m.Params.NoRelHeurTime = 0
+    m.Params.BestObjStop = -GRB.INFINITY
+    m.optimize()
+    return m.SolCount > 0
+
+
+def _untwisted_rack_group(f):
+    """The rotation of the racks of every pod, nothing else: an automorphism, NOT admissible."""
+    inst = equivariance._Instance(f)
+    coords = equivariance._Coordinates(equivariance.node_paths(f.topology))
+    vec = tuple(1 if d == ("pod", "rack") else 0 for d in coords.dims)
+    g = coords.perm(vec)
+    assert g is not None and inst.is_automorphism(g)
+    elems = [coords.perm(v) for v in equivariance._span([vec], coords.sizes, 64)]
+    return inst, g, elems
+
+
+def test_group_and_first_rung():
+    for copy in (True, False):
+        roots, log = _run(_pod(4, 2, 2, copy=copy))
+        f = roots[0]
+        ladder, text = equivariance.ladder(f)
+        assert ladder and ladder[0].order == len(f.sources) == 16, text
+        assert not ladder[0].fixed_links, ladder[0].describe()
+        assert any(re.search(r"equivariance: rung 1 schedule -1 .* = the floor -1", l) for l in log), log
+        assert dict(f.objective_tier_values)["makespan"] == -1
+        assert f.equivariance_rows, "a certified rung keeps its rows until a later tier"
+        assert _valid_unrestricted(f)
+        print(f"[1] 4x2x2 {'copy' if copy else 'no copy'}: {ladder[0].describe()}; rung 1 at the "
+              f"floor; valid without the rows")
+
+
+def test_untwisted_rack_rotation_is_dead():
+    roots, _ = _run(_pod(4, 2, 2))
+    inst, g, elems = _untwisted_rack_group(roots[0])
+    assert equivariance._admissible(inst, elems) is None
+    fixed = [(i, j) for (i, j) in inst.links if g[i] == i and g[j] == j
+             and inst.epoch_capacity[(i, j)] < 2]
+    assert fixed, "the rack rotation fixes the 1-bundle aggregation cables"
+    print(f"[2] rack rotation alone: an automorphism, fixes {len(fixed)} links of capacity < 2 "
+          f"per epoch, rejected")
+
+
+def _forced_dead_ladder(f):
+    inst, g, _ = _untwisted_rack_group(f)
+    return [equivariance.Group(gens=[g], order=2, chunk_maps=[inst.chunk_map(g)])], "forced"
+
+
+def test_ladder_falls_back():
+    roots, log = _run(_pod(4, 2, 2), ladder=_forced_dead_ladder)
+    f = roots[0]
+    assert any("rung 1: infeasible" in l for l in log), log
+    assert dict(f.objective_tier_values)["makespan"] == -1
+    assert not any(c.ConstrName.startswith("eqv_") for c in f.model.getConstrs())
+    print("[3] dead rung: infeasible, unrestricted model at the floor, no row left")
+
+
+def test_probe_horizon_unchanged():
+    roots_ref, _ = _run(_pod(2, 2, 2, num_epochs=-1), ladder=lambda f: ([], "off"))
+    roots_dead, log = _run(_pod(2, 2, 2, num_epochs=-1), ladder=_forced_dead_ladder)
+    ref, dead = roots_ref[-1].num_epochs, roots_dead[-1].num_epochs
+    assert ref == dead, (ref, dead)
+    print(f"[4] epoch search with a dead group forced: {dead} epochs, as without a group")
+
+
+def test_rows_released_for_the_traffic_tier():
+    roots, log = _run(_pod(2, 2, 2, reduce_traffic=True))
+    f = roots[0]
+    assert any("rows released" in l for l in log), log
+    assert f.equivariance_rows is None
+    assert not any(c.ConstrName.startswith("eqv_") for c in f.model.getConstrs())
+    assert "switch_chain" in dict(f.objective_tier_values)
+    print(f"[5] traffic tier: rows released first, switch_chain "
+          f"{dict(f.objective_tier_values)['switch_chain']:g}")
+
+
+def test_no_paths_no_group():
+    from teccl.solvers.lexicographic_test import _solve
+    from teccl.solvers.milp_trace_test import _hetero_coarse
+    seen = []
+    original = equivariance.ladder
+
+    def spy(f):
+        out = original(f)
+        seen.append(out)
+        return out
+
+    equivariance.ladder = spy
+    try:
+        _solve(_hetero_coarse)
+    finally:
+        equivariance.ladder = original
+    assert seen and all(not lad for lad, _ in seen), seen
+    print(f"[6] hand-written topology: no group ({seen[0][1]})")
+
+
+if __name__ == "__main__":
+    test_group_and_first_rung()
+    test_untwisted_rack_rotation_is_dead()
+    test_ladder_falls_back()
+    test_probe_horizon_unchanged()
+    test_rows_released_for_the_traffic_tier()
+    test_no_paths_no_group()
+    print("equivariance_test: all passed")
