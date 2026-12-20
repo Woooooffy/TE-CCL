@@ -11,7 +11,7 @@ from gurobipy import GRB
 from teccl.gurobi_env import get_gurobi_env
 from teccl.input_data import *
 from teccl.solvers.base_formulation import BaseFormulation
-from teccl.solvers import symmetrize
+from teccl.solvers import equivariance, symmetrize
 from teccl.topologies.topology import Topology
 
 
@@ -25,6 +25,16 @@ class LPFormulation(BaseFormulation):
     reused unchanged. AllToAll is the canonical user, and AllGather can also be routed here
     (only meaningful with switch copy disabled: the LP aggregates flow per source and bounds
     a node's outgoing flow by its incoming+buffered flow, so it has no replication/copy).
+
+    ONE SOURCE PER SYMMETRY ORBIT. On a topology with repeated parts the model is built for
+    equivariant schedules only: every source does what its orbit's representative does, moved by a
+    symmetry of the instance, in the same epochs. For an LP that loses nothing, in any tier
+    (equivariance.fluid_group). So variables, demand rows and conservation rows exist for
+    self.solve_sources only, a capacity row for one link per orbit, and another source's flow is a
+    variable of its representative (flow_var). The full model is never built: on the 256-GPU
+    fabrics its Python build cost more than its solve (pod_tapered_256gpu hierarchical alltoall
+    root: 37 s against 9 s). Extraction traces the representatives' paths and moves them by the
+    group (_image_paths). Without a symmetry, solve_sources is self.sources and nothing changes.
     """
 
     def __init__(self, user_input: UserInputParams, topology: Topology) -> None:
@@ -42,26 +52,18 @@ class LPFormulation(BaseFormulation):
         logging.debug("starting to initialize the variables for the LP")
         start_time = time.time()
 
-        # compute the total demand across all nodes to set upper bound on flow variable.
-        self.all_demand = 0
-        for s, d in product(self.nodes, self.nodes):
-            for c in range(len(self.demand[s][d])):
-                self.all_demand += self.demand[s][d][c]
-
-        # calculate the demand at each node to set better variable limits.
         # total_demand_at_s : total volume of data that node s needs to send
         # demand_at_i : total volume of data node s needs to send to node i
+        # all_demand : total over all nodes, the upper bound on a flow variable
         # (computed before creating variables so we can restrict them to the
         # demand-bearing sources below.)
-        self.total_demand_at_s = defaultdict(float)
-        self.demand_at_i = defaultdict(float)
-        for s in self.nodes:
-            node_demand = 0
-            for d in self.nodes:
-                for c in self.chunks:
-                    node_demand += self.demand[s][d][c]
-                    self.demand_at_i[(s, d)] += self.demand[s][d][c]
-            self.total_demand_at_s[s] = node_demand
+        volume = np.asarray(self.demand).sum(axis=2)
+        self.all_demand = int(volume.sum())
+        self.total_demand_at_s = defaultdict(
+            float, {s: float(v) for s, v in enumerate(volume.sum(axis=1).tolist())})
+        self.demand_at_i = defaultdict(
+            float, {(s, d): float(v) for s, row in enumerate(volume.tolist())
+                    for d, v in enumerate(row)})
 
         # Only demand-bearing sources originate any flow. Every flow / buffer /
         # consume / demand-sat variable and every constraint is indexed by a
@@ -79,6 +81,7 @@ class LPFormulation(BaseFormulation):
         # flow[active_source][i][j] (the node/link dimension stays all num_nodes),
         # so ONLY the source dimension is restricted here.
         self.sources = [s for s in self.nodes if self.total_demand_at_s[s] > 0]
+        self._choose_orbits()
 
         # initialize flow variables.
         # Sparse container: the dense num_nodes^3 x num_epochs list this used to be
@@ -98,7 +101,7 @@ class LPFormulation(BaseFormulation):
             # consistent with use and keeps the container sparse (real links only).
             if self.topology.capacity[i][j] <= 0:
                 continue
-            for s in self.sources:
+            for s in self.solve_sources:
                 for k in self.epochs:
                     self.flow[s][i][j][k] = self.model.addVar(
                         0, self.all_demand, vtype=GRB.CONTINUOUS, name='f_%d_%d_%d_%d' % (s, i, j, k))
@@ -107,10 +110,10 @@ class LPFormulation(BaseFormulation):
 
         start_time = time.time()
 
-        # Dense lists indexed [source][node][epoch]; only the self.sources rows are
+        # Dense lists indexed [source][node][epoch]; only the self.solve_sources rows are
         # populated with variables, the rest stay 0.0 (matching the old np.zeros
         # default) and are never read, since every constraint loop below is also
-        # restricted to self.sources.
+        # restricted to them.
         self.buffer = np.zeros(
             (self.num_nodes, self.num_nodes, self.num_epochs)).tolist()
         self.consumed_at_k = np.zeros(
@@ -118,8 +121,8 @@ class LPFormulation(BaseFormulation):
         self.total_demand_sat = np.zeros(
             (self.num_nodes, self.num_nodes, self.num_epochs)).tolist()
 
-        # initialize remaining variables (source dimension restricted to self.sources)
-        for s, i, k in product(self.sources, self.nodes, self.epochs):
+        # initialize remaining variables (source dimension restricted to self.solve_sources)
+        for s, i, k in product(self.solve_sources, self.nodes, self.epochs):
             self.buffer[s][i][k] = self.model.addVar(
                 0, self.total_demand_at_s[s], vtype=GRB.CONTINUOUS, name='B_%d_%d_%d' % (s, i, k))
             self.consumed_at_k[s][i][k] = self.model.addVar(
@@ -127,15 +130,68 @@ class LPFormulation(BaseFormulation):
             self.total_demand_sat[s][i][k] = self.model.addVar(
                 0, self.demand_at_i[(s, i)], vtype=GRB.CONTINUOUS, name='t_%d_%d_%d' % (s, i, k))
 
+    def _choose_orbits(self) -> None:
+        """
+        Pick the sources the model is built for (class docstring):
+          solve_sources : one source per orbit, the lowest index
+          orbit_size    : sources per orbit, i.e. the group's order (it is free on the sources)
+          carriers      : representative -> the group's elements, identity first
+          carried       : source -> (its representative, the inverse of the element that moves the
+                          representative to it)
+        """
+        ident = tuple(self.nodes)
+        group, text = None, ""
+        objective = self.user_input.instance.objective_type
+        if objective in (ObjectiveType.LEXICOGRAPHIC, ObjectiveType.PAPER):
+            group, text = equivariance.fluid_group(self)
+        else:
+            # TOTAL_DEMAND's flow penalty (objective_formulation) reads one source and one
+            # destination, so it is not the same function on every image.
+            text = f"{objective} is not symmetric in the sources"
+        group = group or [ident]
+        self.orbit_size = len(group)
+        self.solve_sources: List[int] = []
+        self.carriers: Dict[int, List[Tuple[int, ...]]] = {}
+        self.carried: Dict[int, Tuple[int, Tuple[int, ...]]] = {}
+        inverses = [tuple(np.argsort(g).tolist()) for g in group]
+        for s in self.sources:
+            if s in self.carried:
+                continue
+            self.solve_sources.append(s)
+            self.carriers[s] = group
+            for g, inverse in zip(group, inverses):
+                self.carried[g[s]] = (s, inverse)
+        self.symmetry_text = (
+            f"LP symmetry: variables for {len(self.solve_sources)} of {len(self.sources)} sources; "
+            f"{text}")
+        logging.info(self.symmetry_text)
+
+    def flow_var(self, s: int, i: int, j: int, k: int):
+        """Source s's flow on link (i, j) in epoch k, for ANY source: the variable of its
+        representative that the symmetry carries to it (0.0 where there is no link)."""
+        rep, inverse = self.carried[s]
+        return self.flow[rep][inverse[i]][inverse[j]][k]
+
+    def _orbit_links(self) -> List[Tuple[int, int]]:
+        """One link per orbit of the symmetry group, the first in (i, j) order."""
+        group = self.carriers[self.solve_sources[0]] if self.solve_sources else [tuple(self.nodes)]
+        seen, links = set(), []
+        for i, j in product(self.nodes, self.nodes):
+            if self.topology.capacity[i][j] <= 0 or (i, j) in seen:
+                continue
+            links.append((i, j))
+            seen.update((g[i], g[j]) for g in group)
+        return links
+
     def destination_constraints(self) -> None:
         """
         add constraints to the model to account for how much of the demand is met at the end
         of each epoch.
         """
-        # s ranges only over demand-bearing sources (see initialize_variables):
+        # s ranges only over the sources the model is built for (see initialize_variables):
         # a zero-demand source's demand is 0 everywhere, so these constraints are
         # vacuous for it and its total_demand_sat/consumed vars are not created.
-        for s, d, k in product(self.sources, self.nodes, self.epochs):
+        for s, d, k in product(self.solve_sources, self.nodes, self.epochs):
             consume_constr = gp.LinExpr(0.0)
             # the demand met so far is the sum of all the chunk the node has consumed so far.
             if k > 0:
@@ -323,7 +379,7 @@ class LPFormulation(BaseFormulation):
         # is provably 0 for a zero-demand source, so its conservation constraints
         # are vacuous. This is the source-only restriction: relaying through
         # zero-demand nodes is preserved via the full n (and i/j) range.
-        for n, s, k in product(self.nodes, self.sources, self.epochs):
+        for n, s, k in product(self.nodes, self.solve_sources, self.epochs):
             self.node_constraint_helper(s, n, k)
 
     def capacity_constraints(self) -> None:
@@ -349,16 +405,16 @@ class LPFormulation(BaseFormulation):
         #             self.model_.addConstr(
         #                 buffer_constr <= self.buffer_limit_, name=f"buffer_limit_constr_{i}_{k}")
 
-        for i, j, k in product(self.nodes, self.nodes, self.epochs):
-            if self.topology.capacity[i][j] <= 0:
-                continue
+        # One link per orbit: the row of any other link is the same row (its sources' flows are the
+        # same variables, in another order).
+        for (i, j), k in product(self._orbit_links(), self.epochs):
             cap_constr = gp.LinExpr(0.0)
             # Only demand-bearing sources carry flow; a zero-demand source's
             # flow[s][i][j][k] is provably 0, so it contributes nothing to the
             # link's load. Summing over self.sources keeps the capacity constraint
             # identical while cutting its nonzero count from num_nodes to #sources.
             for s in self.sources:
-                cap_constr.add(self.flow[s][i][j][k])
+                cap_constr.add(self.flow_var(s, i, j, k))
             self._cap_constrs[(i, j, k)] = self.model.addConstr(
                 cap_constr <= (self.topology.capacity[i][j] * self.epoch_duration), name=f"cap_constr_link_{i}-{j}-{k}")
 
@@ -390,14 +446,15 @@ class LPFormulation(BaseFormulation):
         substitutes each var == var equality out, so the solved model is smaller, not larger.
 
         NOTE: this handles only the source-fixing (relay/switch) symmetry. Host
-        interchangeability under a symmetric demand is a source-PERMUTING symmetry and is
-        intentionally NOT covered here (it needs a separate, demand-gated mechanism).
+        interchangeability under a symmetric demand is a source-PERMUTING symmetry, which the model
+        is already built from (_choose_orbits); the two compose, since averaging over the group they
+        generate together satisfies both.
         """
         logging.debug('Adding symmetry constraints')
         start = time.time()
         for group in self.topology.equivalent_node_indices:
             for a, b in zip(group, group[1:]):
-                for s in self.sources:
+                for s in self.solve_sources:
                     for k in self.epochs:
                         for x in self.nodes:
                             # capacity[x][a] > 0 <=> capacity[x][b] > 0 for twins, so the
@@ -476,14 +533,16 @@ class LPFormulation(BaseFormulation):
         else:
             assert objective_type == ObjectiveType.PAPER, "wrong objective type"
             objective = gp.LinExpr(0.0)
-            for s, d, k in product(self.nodes, self.nodes, self.epochs):
+            # Each source stands for its orbit (_choose_orbits), so its terms count orbit_size times.
+            multiplier *= self.orbit_size
+            flow_cost = 10 * (pow(10, -1) / (self.num_epochs + 1)) * 2 * self.orbit_size
+            for s, d, k in product(self.solve_sources, self.nodes, self.epochs):
                 objective.add(
                     self.total_demand_sat[s][d][k], -1 * multiplier * pow(10, -1) / (k + 1))
                 for i in self.nodes:
                     if self.topology.capacity[i][d] <= 0:
                         continue
-                    objective.add(
-                        self.flow[s][i][d][k], 10 * (pow(10, -1) / (self.num_epochs + 1)) * 2)
+                    objective.add(self.flow[s][i][d][k], flow_cost)
         return objective
 
     def hierarchical_objective_tiers(self) -> List[Tuple[str, gp.LinExpr, float]]:
@@ -527,30 +586,32 @@ class LPFormulation(BaseFormulation):
             lower-priority objective instead of a calibrated GAMMA.
 
         The flow variables are per-source aggregates (no chunk index in the LP), so tiers 2
-        and 3 sum over sources, links and epochs only.
+        and 3 sum over sources, links and epochs only. Each tier sums over solve_sources with
+        weight orbit_size, which is its sum over all sources (_choose_orbits).
         """
         instance = self.user_input.instance
+        weight = float(self.orbit_size)
 
         latency = gp.LinExpr(0.0)
-        for s, d, k in product(self.sources, self.nodes, self.epochs):
-            latency.add(self.total_demand_sat[s][d][k], -1.0)
+        for s, d, k in product(self.solve_sources, self.nodes, self.epochs):
+            latency.add(self.total_demand_sat[s][d][k], -weight)
 
         relay = gp.LinExpr(0.0)
         for n in self.host_indices():
             for j in self.nodes:
                 if self.topology.capacity[n][j] <= 0:
                     continue
-                for s in self.sources:
+                for s in self.solve_sources:
                     if s == n:
                         continue
                     for k in self.epochs:
-                        relay.add(self.flow[s][n][j][k], 1.0)
+                        relay.add(self.flow[s][n][j][k], weight)
 
         switch_chain = gp.LinExpr(0.0)
         for (i, j) in self.switch_ingress_links():
-            for s in self.sources:
+            for s in self.solve_sources:
                 for k in self.epochs:
-                    switch_chain.add(self.flow[s][i][j][k], 1.0)
+                    switch_chain.add(self.flow[s][i][j][k], weight)
 
         return [
             ("latency", latency, instance.objective_latency_rel_tol),
@@ -616,6 +677,7 @@ class LPFormulation(BaseFormulation):
             #     self.model.write(self._log_file + '.lp')
 
         self.set_gurobi_params()
+        self.model.message(self.symmetry_text)
         self._model_built = True
         logging.debug(f'Total time for build {time.time() - setup_start}')
 
@@ -688,7 +750,8 @@ class LPFormulation(BaseFormulation):
     def get_flows_and_consumes(self) -> Tuple[List[Tuple[int, int, int, float, int]], Dict]:
         """
         this function returns the list of all the flows that the optimization assigned positive value to
-        and the time-series for each destination of when it consumed part of its demand.
+        and the time-series for each destination of when it consumed part of its demand, for the
+        sources that get traced (_traced_sources).
         """
         consumed = {}
         full_flow_list = []
@@ -711,6 +774,9 @@ class LPFormulation(BaseFormulation):
                 _, s, d, k = v.varName.split('_')
                 sat_values[(int(s), int(d), int(k))] = v.x
 
+        if self._traced_sources() is not self.solve_sources:
+            flow_values = self._on_every_source(flow_values, node_axes=(0, 1, 2))
+            sat_values = self._on_every_source(sat_values, node_axes=(0, 1))
         if self.user_input.instance.symmetry_average:
             flow_values, sat_values = self._symmetry_average(flow_values, sat_values)
 
@@ -721,6 +787,64 @@ class LPFormulation(BaseFormulation):
             if value > eps:
                 consumed.setdefault(d, []).append((s, k, round(value, 6)))
         return (full_flow_list, consumed)
+
+    def _traced_sources(self) -> List[int]:
+        """The sources whose paths are traced: one per orbit, the rest being images of those
+        (_image_paths) -- or every source, when symmetry_average moves the solution off the model's
+        own group or when the demand's chunk volumes do not line up along the group."""
+        if self.orbit_size == 1:
+            return self.solve_sources
+        if self.user_input.instance.symmetry_average or not self._chunks_line_up():
+            return self.sources
+        return self.solve_sources
+
+    def _demand_chunks(self) -> Dict[Tuple[int, int], List[int]]:
+        """(source, destination) -> the chunks asked for, in the order account_for_consume fills
+        them."""
+        chunks: Dict[Tuple[int, int], List[int]] = defaultdict(list)
+        for s, d, c in zip(*(x.tolist() for x in np.nonzero(self.demand))):
+            chunks[(s, d)].append(c)
+        return chunks
+
+    def _chunks_line_up(self) -> bool:
+        """Whether each pair's chunks have, in order, the same volumes as its representative's. The
+        group only promises equal TOTALS per pair, which is all the LP reads."""
+        if not hasattr(self, "_line_up"):
+            chunks = self._demand_chunks()
+            volumes = {pair: [self.demand[pair[0]][pair[1]][c] for c in cs]
+                       for pair, cs in chunks.items()}
+            self._line_up = all(
+                volumes[(s, d)] == volumes.get((g[s], g[d]))
+                for s, d in volumes if s in self.carriers for g in self.carriers[s])
+        return self._line_up
+
+    def _on_every_source(self, values: Dict[Tuple, float], node_axes: Tuple[int, ...]
+                         ) -> Dict[Tuple, float]:
+        """Solved values keyed (representative, ...), with their images under the group added."""
+        out = {}
+        for key, value in values.items():
+            for g in self.carriers[key[0]]:
+                image = list(key)
+                for axis in node_axes:
+                    image[axis] = g[key[axis]]
+                out[tuple(image)] = value
+        return out
+
+    def _image_paths(self) -> None:
+        """Give every source its representative's paths, moved by the group: per_chunk_flow_paths
+        holds solve_sources on entry and self.sources on exit. dig_to_source leaves a path of empty
+        hops for a chunk that a traced flow did not touch; those are dropped."""
+        chunks = self._demand_chunks()
+        out = {}
+        for (s, d, c), paths in self.per_chunk_flow_paths.items():
+            slot = chunks[(s, d)].index(c)
+            for g in self.carriers[s]:
+                image_c = chunks[(g[s], g[d])][slot]
+                out[(g[s], g[d], image_c)] = [
+                    [(g[o], g[i], g[j], image_c, volume, k)
+                     for o, i, j, _c, volume, k in (hop for hop in path if hop)]
+                    for path in paths if any(path)]
+        self.per_chunk_flow_paths = dict(sorted(out.items()))
 
     def _symmetry_average(self, flow_values, sat_values):
         """Project the solved LP onto the symmetric optimum (InstanceParams.symmetry_average).
@@ -1130,6 +1254,9 @@ class LPFormulation(BaseFormulation):
                     "there is a potential bug! there is traffic unaccounted for")
                 print(traffic)
                 assert 0, "potential bug, check code"
+
+        if self.orbit_size > 1 and self._traced_sources() is self.solve_sources:
+            self._image_paths()     # per_chunk_flows keeps the traced sources only (see below)
 
         per_chunk_flows = self.get_per_chunk_flows()
         chunk_str_paths = self.chunk_flow_paths_to_string()

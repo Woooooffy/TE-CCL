@@ -67,6 +67,7 @@ from itertools import product
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import gurobipy as gp
+import numpy as np
 
 # Whole group search, per (topology, epoch length, demand). A search that runs out keeps what it
 # has found so far.
@@ -75,6 +76,9 @@ SEARCH_SECONDS = 10.0
 MAX_SHIFTS = 50000
 # The ladder's longest run of restricted solves before the unrestricted one.
 MAX_RUNGS = 3
+# The LP's group (fluid_group): full-order groups scored before the one with the fewest fixed links
+# is taken. A count, not a time, so the same instance always gets the same group.
+MAX_REGULAR = 16
 
 Perm = Tuple[int, ...]
 
@@ -91,7 +95,7 @@ class Group:
         if self.fixed_links:
             sizes = sorted(set(self.fixed_links.values()))
             text += (f", {len(self.fixed_links)} link(s) fixed by a subgroup of order "
-                     f"{'/'.join(map(str, sizes))} (each divides the link's whole capacity)")
+                     f"{'/'.join(map(str, sizes))}")
         else:
             text += ", no link fixed"
         return text
@@ -118,10 +122,12 @@ class _Instance:
         reduces = set(getattr(f, "reducing_switches", ()) or ())
         sources = set(self.sources)
 
-        wants = [[int(sum(1 for c in self.chunks if self.demand[s][d][c])) for d in range(n)]
-                 for s in range(n)]
-        sent = {s: sum(wants[s]) for s in range(n)}
-        received = {d: sum(wants[s][d] for s in range(n)) for d in range(n)}
+        # Volume per (source, destination), summed over chunks: chunks asked for in the MILP's 0/1
+        # tensor, units of demand in the LP's weighted slot.
+        volume = np.asarray(self.demand).sum(axis=2)
+        wants = volume.tolist()
+        sent = volume.sum(axis=1).tolist()
+        received = volume.sum(axis=0).tolist()
         # Demand edges carry information only when the demand is not uniform: every source sending
         # the same number of chunks to every node that wants anything.
         wanters = {d for d in range(n) if received[d]}
@@ -139,16 +145,21 @@ class _Instance:
                     if wants[s][d]:
                         a, b, _ = edge_key.get((s, d), (0.0, -1.0, 0))
                         edge_key[(s, d)] = (a, b, wants[s][d])
-        self.edge_key = edge_key
+        # Compared as integer codes: equal codes are equal keys, 0 is "no link and no demand".
+        codes = {key: e for e, key in enumerate(sorted(set(edge_key.values())), 1)}
+        self.edges = np.array(list(edge_key), np.int64).reshape(-1, 2)
+        self.edge_codes = np.array([codes[key] for key in edge_key.values()], np.int64)
+        self.edge_code = np.zeros((n, n), np.int64)
+        self.edge_code[self.edges[:, 0], self.edges[:, 1]] = self.edge_codes
         self.bridges = getattr(topo, "forward_bridges", None) or {}
         self.pools = getattr(topo, "forward_pools", None) or {}
 
     def is_automorphism(self, g: Perm) -> bool:
         if any(self.node_key[g[i]] != self.node_key[i] for i in range(self.n)):
             return False
-        for (i, j), key in self.edge_key.items():
-            if self.edge_key.get((g[i], g[j])) != key:
-                return False
+        image = np.array(g)[self.edges]
+        if (self.edge_code[image[:, 0], image[:, 1]] != self.edge_codes).any():
+            return False
         for (cell, nb), into in self.bridges.items():
             if self.bridges.get((g[cell], g[nb])) != frozenset(g[h] for h in into):
                 return False
@@ -178,24 +189,33 @@ class _Instance:
         return maps
 
 
-def _admissible(inst: _Instance, elems: List[Perm]) -> Optional[Dict[Tuple[int, int], int]]:
-    """The fixed-link table of a group that is free on the sources and lossless on every link, or
-    None if it is not (module docstring)."""
-    n = inst.n
-    ident = tuple(range(n))
-    for e in elems:
-        if e != ident and any(e[s] == s for s in inst.sources):
-            return None
+def _fixed_by(inst: _Instance, g: Perm) -> Optional[np.ndarray]:
+    """Which links (in inst.links order) g fixes; None if g is not free on the sources, i.e. fixes
+    one of them without being the identity."""
+    image = np.array(g)
+    sources = np.array(inst.sources)
+    if (image[sources] == sources).any() and g != tuple(range(inst.n)):
+        return None
+    ends = np.array(inst.links)
+    return (image[ends] == ends).all(axis=1)
+
+
+def _admissible(inst: _Instance, fixes: List[Optional[np.ndarray]], fluid: bool = False
+                ) -> Optional[Dict[Tuple[int, int], int]]:
+    """The fixed-link table of the group whose elements' _fixed_by are `fixes`, if the group is free
+    on the sources and lossless on every link, or None if it is not (module docstring). `fluid`:
+    flows are divisible (the LP), so no load is lost to whole chunks and every link passes."""
+    if any(x is None for x in fixes):
+        return None
+    stabs = np.sum(fixes, axis=0)
     fixed = {}
-    for (i, j) in inst.links:
-        stab = sum(1 for e in elems if e[i] == i and e[j] == j)
-        if stab == 1:
-            continue
-        c = inst.epoch_capacity[(i, j)]
+    for e in np.flatnonzero(stabs > 1).tolist():
+        link, stab = inst.links[e], int(stabs[e])
+        c = inst.epoch_capacity[link]
         whole = abs(c - round(c)) < 1e-9 and round(c) >= 1
-        if not whole or round(c) % stab:
+        if not fluid and (not whole or round(c) % stab):
             return None
-        fixed[(i, j)] = stab
+        fixed[link] = stab
     return fixed
 
 
@@ -253,8 +273,25 @@ class _Coordinates:
         self.dims = sorted(self.values)
         self.sizes = [len(self.values[d]) for d in self.dims]
         self.position = {d: {v: e for e, v in enumerate(self.values[d])} for d in self.dims}
+        # The shifts of one dimension alone, as arrays. Each moves only its own index, so they
+        # commute and a shift vector is their composition (perm).
+        zero = [0] * len(self.dims)
+        self.single = [[self._perm_by_name(zero[:d] + [o] + zero[d + 1:]) for o in range(size)]
+                       for d, size in enumerate(self.sizes)]
+        self.composable = all(p is not None for by_offset in self.single for p in by_offset)
+        if self.composable:
+            self.single = [[np.array(p) for p in by_offset] for by_offset in self.single]
 
     def perm(self, shift: Sequence[int]) -> Optional[Perm]:
+        if not self.composable:
+            return self._perm_by_name(shift)
+        image = np.arange(len(self.parsed))
+        for by_offset, o in zip(self.single, shift):
+            if o:
+                image = by_offset[o][image]
+        return tuple(image.tolist())
+
+    def _perm_by_name(self, shift: Sequence[int]) -> Optional[Perm]:
         offset = dict(zip(self.dims, shift))
         image = []
         for parts in self.parsed:
@@ -273,27 +310,33 @@ class _Coordinates:
         return tuple(image) if len(set(image)) == len(image) else None
 
 
+def _extend(elems: Sequence[Tuple[int, ...]], gen: Tuple[int, ...], sizes: Sequence[int],
+            limit: int) -> Optional[List[Tuple[int, ...]]]:
+    """The group generated by the shift vectors `elems` (a group) and `gen` (mod sizes): the cosets
+    elems + k gen, until k gen falls back into elems. None past `limit` elements."""
+    have = set(elems)
+    out = list(elems)
+    step = gen
+    while step not in have:
+        if len(out) + len(elems) > limit:
+            return None
+        out.extend(tuple((a + b) % m for a, b, m in zip(e, step, sizes)) for e in elems)
+        step = tuple((a + b) % m for a, b, m in zip(step, gen, sizes))
+    return sorted(out)
+
+
 def _span(gens: Sequence[Tuple[int, ...]], sizes: Sequence[int], limit: int
           ) -> Optional[List[Tuple[int, ...]]]:
     """All sums of the shift vectors `gens` (mod sizes), or None past `limit` elements."""
-    zero = tuple(0 for _ in sizes)
-    elems = {zero}
-    frontier = [zero]
-    while frontier:
-        new = []
-        for e in frontier:
-            for g in gens:
-                h = tuple((a + b) % m for a, b, m in zip(e, g, sizes))
-                if h not in elems:
-                    elems.add(h)
-                    new.append(h)
-                    if len(elems) > limit:
-                        return None
-        frontier = new
-    return sorted(elems)
+    elems = [tuple(0 for _ in sizes)]
+    for g in gens:
+        elems = _extend(elems, g, sizes, limit)
+        if elems is None:
+            return None
+    return elems
 
 
-def choose_ladder(f) -> Tuple[List[Group], str]:
+def choose_ladder(f, fluid: bool = False) -> Tuple[List[Group], str]:
     """The groups to restrict the makespan solve by, largest first, and a line for the log.
 
     1. Coordinates from the node names (_Coordinates); every shift vector that is an automorphism
@@ -302,7 +345,9 @@ def choose_ladder(f) -> Tuple[List[Group], str]:
     2. A depth-first search for the largest subgroup that is free on the sources and lossless on
        every link (_admissible), stopping at a regular one (order = number of sources); among
        equally large groups the one with the fewest links fixed by a subgroup is kept.
-    The ladder is the chain spanned by the first k generators of that group, largest first."""
+    The ladder is the chain spanned by the first k generators of that group, largest first.
+    `fluid` (the LP, fluid_group): links may be fixed (_admissible), and chunk maps are not built --
+    the LP reads the demand summed over chunks, which is_automorphism checks."""
     began = time.time()
     paths = node_paths(f.topology)
     inst = _Instance(f)
@@ -338,7 +383,7 @@ def choose_ladder(f) -> Tuple[List[Group], str]:
         g = coords.perm(vec)
         if g is None or not inst.is_automorphism(g):
             continue
-        cmap = inst.chunk_map(g)
+        cmap = {} if fluid else inst.chunk_map(g)
         if cmap is None:
             continue
         perms[vec], maps[vec] = g, cmap
@@ -347,18 +392,32 @@ def choose_ladder(f) -> Tuple[List[Group], str]:
     def perm_of(vec):
         return perms.get(vec) or (tuple(range(inst.n)) if not any(vec) else coords.perm(vec))
 
+    fix_cache: Dict[Tuple[int, ...], Optional[np.ndarray]] = {}
+
+    def admissible(vecs):
+        for v in vecs:
+            if v not in fix_cache:
+                fix_cache[v] = _fixed_by(inst, perm_of(v))
+        return _admissible(inst, [fix_cache[v] for v in vecs], fluid)
+
     # candidate generators: shifts whose cyclic group is admissible by itself
     cands = []
+    rank = {}
     for vec in perms:
         cyc = _span([vec], sizes, limit)
-        if cyc is not None and _admissible(inst, [perm_of(v) for v in cyc]) is not None:
+        fixed = admissible(cyc) if cyc is not None else None
+        if fixed is not None:
             cands.append(vec)
-    cands.sort(key=lambda v: (-len(_span([v], sizes, limit) or []), v))
+            # Largest cyclic group first. The fluid search takes the best of its first MAX_REGULAR
+            # full-order groups, so it also tries shifts that fix fewer links first.
+            rank[vec] = (-len(cyc), len(fixed) if fluid else 0, vec)
+    cands.sort(key=rank.get)
     best = [((), [()], 0)]            # (generators, elements, fixed-link count)
     seen = set()
+    regular = [0]                     # groups of full order scored so far
 
     def score(elems):
-        fixed = _admissible(inst, [perm_of(v) for v in elems])
+        fixed = admissible(elems)
         return None if fixed is None else len(fixed)
 
     def grow(gens, elems) -> bool:
@@ -370,13 +429,16 @@ def choose_ladder(f) -> Tuple[List[Group], str]:
                 len(elems) == len(best[0][1]) and len(elems) > 1
                 and score(elems) < best[0][2]):
             best[0] = (tuple(gens), elems, score(elems))
-        if len(elems) == limit or time.time() > deadline:
-            return len(elems) == limit and best[0][2] == 0
+        if len(elems) == limit:
+            regular[0] += 1
+            return best[0][2] == 0 or (fluid and regular[0] >= MAX_REGULAR)
+        if time.time() > deadline:
+            return False
         have = set(elems)
         for vec in cands:
             if vec in have:
                 continue
-            bigger = _span(list(gens) + [vec], sizes, limit)
+            bigger = _extend(elems, vec, sizes, limit)
             if bigger is None or limit % len(bigger):
                 continue
             if score(bigger) is None:
@@ -397,10 +459,9 @@ def choose_ladder(f) -> Tuple[List[Group], str]:
     ladder = []
     for k in range(len(gens), 0, -1):
         elems = _span(gens[:k], sizes, limit)
-        group_perms = [perm_of(v) for v in elems]
         ladder.append(Group(gens=[perm_of(v) for v in gens[:k]], order=len(elems),
                             chunk_maps=[maps[v] for v in gens[:k]],
-                            fixed_links=_admissible(inst, group_perms) or {}))
+                            fixed_links=admissible(elems) or {}))
         if len(ladder) == MAX_RUNGS:
             break
     shifts = "; ".join(",".join(f"{'.'.join(d)}+{o}" for d, o in zip(coords.dims, v) if o)
@@ -425,6 +486,46 @@ def ladder(f) -> Tuple[List[Group], str]:
     if key not in cache:
         cache[key] = choose_ladder(f)
     return cache[key]
+
+
+def fluid_group(f) -> Tuple[Optional[List[Perm]], str]:
+    """(every element of the largest symmetry group for the LP, identity first; a line for the
+    log), or (None, why). Cached on the topology: the epoch length does not matter here.
+
+    For the LP the restriction costs NOTHING, so there is no ladder to fall back on. The feasible
+    set is convex and the group maps it to itself, so the average of a feasible point over the
+    group is feasible and equivariant, and every objective tier (the same linear function on every
+    image) keeps its value: the equivariant optimum is the optimum, in every lexicographic tier,
+    and the restricted model is infeasible only when the LP is. The same argument with divisible
+    flow removes the whole-chunk condition on links an element fixes. The group is still taken
+    FREE on the sources: each source then has exactly one element that carries its orbit's
+    representative to it, so LPFormulation writes every variable as one of the representative's
+    (LPFormulation.flow_var) without computing orbits."""
+    cache = getattr(f.topology, "_equivariance_cache", None)
+    if cache is None:
+        cache = {}
+        try:
+            f.topology._equivariance_cache = cache
+        except AttributeError:
+            pass
+    key = ("fluid", tuple(f.sources), hash(np.asarray(f.demand).tobytes()))
+    if key not in cache:
+        groups, text = choose_ladder(f, fluid=True)
+        cache[key] = ((_elements(groups[0].gens), text) if groups else (None, text))
+    return cache[key]
+
+
+def _elements(gens: Sequence[Perm]) -> List[Perm]:
+    """The group generated by `gens`, identity first."""
+    ident = tuple(range(len(gens[0])))
+    elems, have = [ident], {ident}
+    for e in elems:                   # grows while it is walked
+        for g in gens:
+            h = tuple(g[x] for x in e)
+            if h not in have:
+                have.add(h)
+                elems.append(h)
+    return elems
 
 
 def tie_classes(f, group: Group) -> Tuple[List[List[gp.Var]], List[gp.Var]]:
