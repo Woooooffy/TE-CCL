@@ -1402,8 +1402,9 @@ class MILPFormulation(BaseFormulation):
         teccl/solvers/lexicographic.py): makespan first, then -- unless
         InstanceParams.reduce_traffic is off -- switch_chain with makespan pinned. switch_chain
         has no negative coefficient, so it is a COST tier: it gets a pre-root NoRel search, stops
-        the moment it reaches its floor, and as the last tier stops at
-        lexicographic.LAST_TIER_MIP_GAP or LAST_TIER_TIME_LIMIT, whichever comes first.
+        the moment it reaches its floor, and as the last tier stops within
+        lexicographic.LAST_TIER_MIP_GAP of its LP relaxation, solved first, or after
+        LAST_TIER_TIME_LIMIT, whichever comes first.
 
         Only variables that were actually created are read; the sparse flow container returns
         0.0 for the (s, i, j, c, k) combinations initialize_variables skipped, which add into
