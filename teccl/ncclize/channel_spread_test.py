@@ -1,4 +1,4 @@
-"""Spreading a GPU's connections over channels (max_tbs_per_channel in ncclize).
+"""Spreading a GPU's connections over channels (max_tbs_per_channel and max_steps_per_tb in ncclize).
 
 A threadblock is one (gpu, direction, peer, channel). Channel numbers are chosen per edge, so
 without a bound every edge's first route lands on channel 0 and a GPU with many peers piles them
@@ -16,6 +16,12 @@ Gurobi-free:
       byte-identically without a bound and with one that does not bind; at a bound of 1 every
       (gpu, direction, channel) has at most one threadblock and the reduction still passes
       every check
+  [7] allocator, max_steps_per_tb: a route of N operations takes ceil(N / cap) channels and
+      round-robins over them, so no threadblock holds more than the cap; a cap the route is within,
+      and None, number exactly as before; extra channels stop at max_channels without an error
+  [8] end to end: at max_steps_per_tb 1 every threadblock of the committed all-to-all and
+      ReduceScatter has one step (channels allowing), and the connection FIFO, depid and write-race
+      checks and the reduction check pass
 
 Run from the repo root (in the teccl env):
     python -m teccl.ncclize.channel_spread_test
@@ -132,6 +138,39 @@ def test_cannot_fit_is_an_error():
     raise AssertionError("a route that cannot fit was placed")
 
 
+def test_steps_per_tb():
+    sets = [unicast(0, 1) for _ in range(10)] + [unicast(2, 1) for _ in range(3)]
+    plain, _ = allocate(sets, 3)
+    assert allocate(sets, 3, max_steps_per_tb=10)[0] == plain
+    chan_of, _ = allocate(sets, 3, max_steps_per_tb=4)
+    per = collections.Counter((sets[i][0].gpu, c) for i, c in chan_of.items())
+    assert {c for (g, c) in per if g == 0} == {0, 1, 2}, per        # ceil(10 / 4) = 3 channels
+    assert max(per.values()) <= 4, per
+    assert [chan_of[i] for i in range(6)] == [0, 1, 2, 0, 1, 2], chan_of   # round robin, both ends
+    assert {chan_of[i] for i in range(10, 13)} == {0}, chan_of      # within the cap: one channel
+    capped, _ = allocate(sets, 3, max_steps_per_tb=1, max_channels=4)
+    assert {capped[i] for i in range(10)} == {0, 1, 2, 3}, capped   # what is free, no error
+    print("  [7] 10 ops at cap 4: channels 0-2 round-robin, <= 4 each; within the cap and with "
+          "none, as before; at cap 1 below 4 channels, the 4 there are")
+
+
+def test_steps_per_tb_end_to_end():
+    import contextlib
+    import io
+    for name in ('mini_1gpu_1nic_alltoall_milp.json', 'mini_1gpu_1nic_reduce_scatter_innetwork_milp.json'):
+        with contextlib.redirect_stdout(io.StringIO()):
+            plain = lower(name)
+            split = lower(name, max_steps_per_tb=1, max_channels=512)
+        before = max(len(tb.findall('step')) for tb in ET.fromstring(plain.encode()).iter('tb'))
+        root = ET.fromstring(split.encode())
+        after = max(len(tb.findall('step')) for tb in root.iter('tb'))
+        problems = (check_depid_deps(root) + check_connection_fifo(root) + check_write_races(root)
+                    + (check_reduction(root) if 'reduce' in name else []))
+        assert not problems, problems[:5]
+        assert after == 1, after
+        print(f"  [8] {name}: longest threadblock {before} -> {after} step(s), checks pass")
+
+
 def lower(name, **kw):
     with open(os.path.join(REPO, 'Schedules', name)) as f:
         schedule = json.load(f)
@@ -182,4 +221,6 @@ if __name__ == "__main__":
     test_multicast_is_one_threadblock()
     test_cannot_fit_is_an_error()
     test_committed_schedules()
+    test_steps_per_tb()
+    test_steps_per_tb_end_to_end()
     print("channel spreading tests OK")

@@ -2120,6 +2120,12 @@ def main():
                          'default; 32 in the hardware executor). A GPU with more peers spreads them '
                          'over further channels; a schedule within the cap is numbered as without '
                          'one. 0 = no cap.')
+    p.add_argument('--max-steps-per-tb', type=int, default=0,
+                    help='spread a route over enough channels, while ids below --max-channels are '
+                         'free, that no threadblock of it holds more than this many operations: a '
+                         'threadblock runs its steps in order, so a long one (a GPU forwarding a '
+                         'host\'s arrivals to one NVLink peer) is a chain that bounds small sizes. '
+                         '0 (the default) = one channel per link, as before.')
     p.add_argument('--hierarchical', action='store_true',
                     help='this schedule came from the hierarchical (multi-level) solver, so the '
                          'flat-axis realizability feasibility check does not apply -- its epoch '
@@ -2179,6 +2185,7 @@ def main():
         fanin_chain_min_cnt=fanin_chain_min_cnt(schedule, args.fanin, args.fanin_chain_min_bytes),
         max_channels=args.max_channels,
         max_tbs_per_channel=args.max_tbs_per_channel or None,
+        max_steps_per_tb=args.max_steps_per_tb or None,
     )
 
     if args.no_rate:
