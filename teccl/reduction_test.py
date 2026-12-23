@@ -32,7 +32,7 @@ from teccl.reduction import (check_forest, check_reduce_schedule, contributors_o
                              reduction_joins, sends_of, serialize, shift_reduction, transposed)
 from teccl.sends import Branch, Send, link_windows
 from teccl.solvers.demand import (Demand, build_demand, build_demand_spec, dual, fan,
-                                  has_multicast, has_reduction, resolve_demand)
+                                  has_multicast, has_reduction, resolve_demand, solved_frame)
 from teccl.topologies.dsl_topology import DslTopology
 from teccl.topologies.hetero_tapered_cluster import HeteroTaperedCluster
 from teccl.topologies.ndv2 import NDv2
@@ -105,15 +105,15 @@ def test_demand_helpers():
     assert not has_multicast(Demand(ag.tensor, volumes=True))
     assert not has_reduction(Demand(ag.tensor, combining=True, volumes=True))
 
-    # resolve_demand: the frame flips a combining demand, and a bare override tensor is wrapped.
+    # resolve_demand: the frame flips a combining demand, and an explicit demand (what a solve
+    # hands its formulations) is put in the same frame by solved_frame.
     inst = InstanceParams(collective=Collective.REDUCE_SCATTER, num_chunks=2)
     assert resolve_demand(inst, topo).combining
     inst.reduction_dual = True
     d = resolve_demand(inst, topo)
     assert not d.combining and np.array_equal(d.tensor, ag.tensor)
-    topo.demand_override = t
-    assert np.array_equal(resolve_demand(inst, topo).tensor, t)
-    del topo.demand_override
+    assert not solved_frame(inst, Demand(t, combining=True)).combining
+    assert solved_frame(inst, Demand(t)).tensor is t
     print("  [1] helpers on fine, 2-participant, unicast-only coarse and volume demands")
 
 

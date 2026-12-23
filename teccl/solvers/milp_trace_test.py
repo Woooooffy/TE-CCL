@@ -43,6 +43,9 @@ import sys
 import tempfile
 from collections import defaultdict
 
+import numpy as np
+
+from teccl.solvers.demand import Demand
 from teccl.input_data import (Collective, EpochType, Formulation, InstanceParams, ObjectiveType,
                               SolutionMethod, TopologyParams, UserInputParams)
 
@@ -149,7 +152,8 @@ def validate_sends(f, demand_met):
 # ------------------------------------------------------------------------------------------------
 def _hetero_coarse():
     """HeteroTaperedCluster's coarse graph at 'cell' chunking: cells A=0, B=1, C=2, switches
-    T0=3, T1=4 with a T0 <-> T1 link -- the switch mesh where the phantom lives."""
+    T0=3, T1=4 with a T0 <-> T1 link -- the switch mesh where the phantom lives. Returned with its
+    demand, as (topology, Demand): a level hands its formulation both."""
     from teccl.hierarchy.abstract import abstract, rescale_level
     from teccl.hierarchy.milp_routing import coarsify_demand_preserving
     from teccl.solvers.demand import build_demand
@@ -159,8 +163,7 @@ def _hetero_coarse():
     coarse, mapping = abstract(fine)
     pd = coarsify_demand_preserving(build_demand(Collective.ALLGATHER, fine, 1), mapping, "cell")
     rescale_level(coarse, pd.b)
-    coarse.demand_override = pd.tensor
-    return coarse
+    return coarse, Demand(np.asarray(pd.tensor))
 
 
 def _ui(switch_copy, objective=ObjectiveType.PAPER, num_epochs=-1):
@@ -174,12 +177,13 @@ def _ui(switch_copy, objective=ObjectiveType.PAPER, num_epochs=-1):
     return ui
 
 
-def _replay(topology, switch_copy, flows, demand_met, buffers, copies=None):
-    """A model-less MILPFormulation whose 'solution' is the given flows (each carrying one
-    copy unless `copies` says otherwise)."""
+def _replay(level, switch_copy, flows, demand_met, buffers, copies=None):
+    """A model-less MILPFormulation of `level` = (topology, demand) whose 'solution' is the given
+    flows (each carrying one copy unless `copies` says otherwise)."""
     from teccl.solvers.milp_formulation import MILPFormulation
 
-    f = MILPFormulation(_ui(switch_copy), topology)
+    topology, demand = level
+    f = MILPFormulation(_ui(switch_copy), topology, demand)
     if copies:
         f.flow_copies = lambda *h: copies.get(h, 1)
     f.get_flows_buffer_demand = lambda: (list(flows), dict(demand_met), dict(buffers),
@@ -285,7 +289,7 @@ def _instances():
     def mini():
         return DslTopology(TopologyParams(
             name="Mini1GPU1NIC", chunk_size=1,
-            topo_file="teccl/topologies/topology-dsl-frontend/examples/mini_1gpu_1nic.topo"))
+            topo_file="teccl/topologies/topology-dsl-frontend/examples/mini_1gpu_1nic.topo")), None
 
     def bridged():
         from teccl.hierarchy.abstract import rescale_level
@@ -295,8 +299,7 @@ def _instances():
         coarse, mapping = abstract(fine)
         pd = coarsify_demand_preserving(build_demand(Collective.ALLGATHER, fine, 1), mapping,
                                         "holder")
-        coarse.demand_override = pd.tensor
-        return coarse
+        return coarse, Demand(np.asarray(pd.tensor))
 
     for copy in (True, False):
         for obj in (ObjectiveType.PAPER, ObjectiveType.TOTAL_DEMAND):
@@ -309,10 +312,10 @@ def test_real_solves():
     from teccl.scheduler import solve_on_topology
 
     for name, build, copy, obj in _instances():
-        topo = build()
+        topo, demand = build()
         try:
             with contextlib.redirect_stdout(io.StringIO()):
-                b = solve_on_topology(_ui(copy, obj), topo).best_solver
+                b = solve_on_topology(_ui(copy, obj), topo, demand).best_solver
                 b.get_schedule()
         except Exception as e:
             if "size-limited license" in str(e):

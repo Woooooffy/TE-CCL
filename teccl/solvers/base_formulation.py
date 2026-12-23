@@ -1,36 +1,40 @@
 import logging
 import math
 from abc import ABC, abstractmethod
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
 import gurobipy as gp
 import numpy as np
 from gurobipy import GRB
 from teccl.gurobi_env import get_gurobi_env
 from teccl.input_data import *
-from teccl.solvers.demand import resolve_demand
+from teccl.solvers.demand import Demand, resolve_demand, solved_frame
 from teccl.topologies.topology import Topology
 
 
 class BaseFormulation(ABC):
     @abstractmethod
-    def __init__(self, user_input: UserInputParams, topology: Topology) -> None:
+    def __init__(self, user_input: UserInputParams, topology: Topology,
+                 demand: Optional[Demand] = None) -> None:
         """
             Base class for all the solvers which creates the model and the variables common across solvers.
             Sets the epoch duration and the number of epochs using the user input and the topology.
+
+            `demand` is what this solve satisfies, in the unit its chunks stand for: a solve passes
+            it explicitly (the user's requested demand, or a hierarchy level's quantized one -- see
+            teccl/solvers/quantize.py). Omitted, the instance's collective is built on `topology`
+            (resolve_demand), which is what a formulation constructed on its own gets.
         """
         self.user_input = user_input
         self.solver_name = ""
         self.topology = topology
         self.model = gp.Model('Base', env=get_gurobi_env())
 
-        # What this solve satisfies, and what its entries mean (teccl.solvers.demand.Demand). A
-        # hierarchy level's coarse topology carries its own demand (`demand_override`, the
-        # coarsification of the fine demand), so a coarse solve routes the aggregated inter-cell
-        # volumes instead of regenerating a per-chunk demand for the collapsed graph; otherwise
-        # the requested collective is built here. Under reduction_dual a reducing collective
-        # arrives as its multicast dual, the same tensor, so nothing below ever sees a reduction.
-        self.demand_spec = resolve_demand(user_input.instance, self.topology)
+        # What this solve satisfies, and what its entries mean (teccl.solvers.demand.Demand).
+        # Under reduction_dual a reducing collective arrives as its multicast dual, the same
+        # tensor, so nothing below ever sees a reduction.
+        self.demand_spec = (solved_frame(user_input.instance, demand) if demand is not None
+                            else resolve_demand(user_input.instance, self.topology))
         if self.demand_spec.root is not None:
             self._validate_root(self.demand_spec.root)
         self.demand = np.asarray(self.demand_spec.tensor, dtype=np.int32)
@@ -173,6 +177,13 @@ class BaseFormulation(ABC):
     # ---------------------------------------------------------------------------------
     # Objective wiring
     # ---------------------------------------------------------------------------------
+
+    def write_participants(self, info: dict) -> None:
+        """Record the GPUs taking part ("0-Participants"), whichever of active_node_indices /
+        passive_node_indices the input used, so a schedule describes its own participation."""
+        active = getattr(self.topology, "active_indices", None)
+        if active is not None:
+            info["0-Participants"] = list(active)
 
     def host_indices(self) -> List[int]:
         """

@@ -1,7 +1,8 @@
 """
 Generate AllGather sample inputs on the RailOptimizedSpineLeaf (32-node / 256-GPU)
 topology where only a SUBSET of GPUs participate in the collective, using the
-`passive_node_indices` feature (present-but-no-demand relay nodes).
+`active_node_indices` input (every GPU not listed is a passive, present-but-no-demand relay;
+the active list is the shorter of the two for every placement below).
 
 Motivation: MoE inference. For a given batch only the GPUs holding *activated*
 experts take part in the expert exchange; the rest hold dormant experts and are
@@ -11,7 +12,8 @@ isolating one phenomenon you can then look for in the produced schedule.
 
 GPU index convention (see rail_optimized_spine_leaf.py):
     GPU(node n, rail r) = n * 8 + r      n in [0,32), r in [0,8)   -> [0,256)
-Switches (256-299) are never passive; passive = every GPU not in the active set.
+Switches (256-299) are never passive; passive = every GPU not in the active set, which
+Topology resolves from the active list.
 
 Run:  python3 -m teccl.examples.moe_subsets.gen_moe_subset_inputs
 """
@@ -25,12 +27,6 @@ NUM_GPUS = NUM_NODES * GPUS_PER_NODE  # 256
 
 def gpu(node: int, rail: int) -> int:
     return node * GPUS_PER_NODE + rail
-
-
-def passive_of(active):
-    """All GPUs not in the active set become passive relays."""
-    active = set(active)
-    return sorted(set(range(NUM_GPUS)) - active)
 
 
 # ---------------------------------------------------------------------------
@@ -82,7 +78,7 @@ def build_input(name: str, active):
             "name": "RailOptimizedSpineLeaf",
             "chassis": 1,
             "chunk_size": 1,
-            "passive_node_indices": passive_of(active),
+            "active_node_indices": sorted(active),
         },
         "GurobiParams": {
             "time_limit": 2,
@@ -124,7 +120,7 @@ def main():
         path = out_dir / f"moe_{name}_sample.json"
         with open(path, "w") as f:
             json.dump(cfg, f, indent=4)
-        print(f"{name:24s} active={len(active):3d} gpus  passive={len(cfg['TopologyParams']['passive_node_indices']):3d}  -> {path}")
+        print(f"{name:24s} active={len(active):3d} gpus  passive={NUM_GPUS - len(active):3d}  -> {path}")
         print(f"    active indices: {active}")
 
 

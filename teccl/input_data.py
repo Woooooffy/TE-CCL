@@ -11,6 +11,12 @@ class TopologyParams:
     alpha: tuple = (0 ,0) # (link alpha, switch alpha)
     side_length: int = 4 # Only for Mesh and Torus topology
     passive_node_indices: tuple = ()  # GPU indices present (can forward) but excluded from this collective's demand
+    # The complement form: the GPUs that TAKE PART, every other GPU being passive. Give whichever
+    # list is shorter, never both (Topology.__init__ resolves this to passive_indices, the only
+    # form anything downstream reads). Both lists take node ids, the topology's own numbering, and
+    # either may abbreviate a run of ids as an inclusive "lo-hi" string, e.g. ["0-7", 64, "70-71"].
+    # None = not given; an empty list is an error (a collective needs two participants).
+    active_node_indices: tuple = None
     # Path to a `.topo` file in the topology DSL (teccl/topologies/topology-dsl-frontend). When
     # set it SELECTS the topology -- TECCLSolver.get_topology builds a DslTopology from the file
     # instead of looking `name` up among the hand-written classes, and `name` stays a free-form

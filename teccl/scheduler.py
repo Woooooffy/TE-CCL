@@ -4,7 +4,7 @@ import logging
 import math
 import pathlib
 from time import time
-from typing import Dict, Tuple, Union
+from typing import Dict, Optional, Tuple, Union
 
 from gurobipy import GRB
 from teccl.input_data import *
@@ -12,7 +12,9 @@ from teccl.sends import schedule_json
 from teccl.solvers.milp_formulation import MILPFormulation
 from teccl.solvers.lp_formulation import LPFormulation
 from teccl.solvers.base_formulation import BaseFormulation
-from teccl.solvers.demand import has_multicast, has_reduction, resolve_demand
+from teccl.solvers.demand import (Demand, has_multicast, has_reduction, requested_demand,
+                                  solved_frame)
+from teccl.solvers.quantize import ChunkPolicy, quantize
 from teccl.reduction import ReductionContext, contributors_of, reduction_info, transposed
 from teccl.topologies.dgx1 import DGX1
 from teccl.topologies.dgx2 import DGX2
@@ -37,19 +39,35 @@ from teccl.topologies.dsl_topology import DslTopology
 from teccl.topologies.topology import Topology
 
 
-def solve_on_topology(user_input: UserInputParams, topology: Topology) -> "TECCLSolver":
-    """Run TECCLSolver.solve() against an already-built Topology (bypassing get_topology, which
-    only knows the named built-ins, not the CoarseTopology a hierarchical level constructs).
-    Returns the TECCLSolver so the caller can reach the solved formulation
-    (teccl_solver.best_solver) for post-processing.
+def solve_on_topology(user_input: UserInputParams, topology: Topology,
+                      demand: Optional[Demand] = None,
+                      epoch_search_chunks: Optional[int] = None) -> "TECCLSolver":
+    """Solve `demand` on an already-built `topology` with the formulation `user_input` selects,
+    and return the TECCLSolver so the caller can reach the solved formulation (`.best_solver`).
 
-    This lives in the core rather than beside the drivers because `hierarchy.solve` calls it on
-    every level that needs a real formulation: teccl/examples has no __init__.py, so
-    find_packages() never ships it and an INSTALLED teccl could not solve a level at all.
+    The one formulation entry every solve goes through: the user's own (TECCLSolver, after it has
+    built the topology and its requested demand) and each hierarchy level's (hierarchy.solve,
+    with the level's coarse topology and the demand quantize() expressed in the level's unit). A
+    level is a recursive call to the solver, not a special path: what differs is only the topology
+    and the demand handed in, never how they are solved.
+
+    `demand` omitted builds the instance's collective on `topology` (requested_demand) -- what a
+    driver solving a topology of its own wants. No reduction dual is entered and no hierarchy is
+    started here: a caller handing in a topology and a demand has already decided both.
+
+    `epoch_search_chunks` sizes the initial feasible-time search (feasible_solution_search);
+    None = the instance's num_chunks.
+
+    Lives in the core rather than beside the drivers because `hierarchy.solve` calls it on every
+    level that needs a real formulation, and teccl/examples is not an installed package.
     """
     solver = TECCLSolver.__new__(TECCLSolver)
     solver.user_input = user_input
     solver.topology_obj = topology
+    solver.reduction = None
+    solver._set_demand(demand if demand is not None
+                       else requested_demand(user_input.instance, topology),
+                       epoch_search_chunks)
     solver.solver = solver.get_solver(copy.deepcopy(user_input), topology)
     solver.solve()
     return solver
@@ -63,9 +81,14 @@ class TECCLSolver(object):
         # mirrored when written (teccl/reduction.py). Decided here, once, from the requested
         # demand; every level of a hierarchy inherits the frame through reduction_dual.
         self.reduction = None
-        requested = resolve_demand(user_input.instance, self.topology_obj)
+        requested = requested_demand(user_input.instance, self.topology_obj)
         if has_reduction(requested) and not user_input.instance.reduction_dual:
             self.topology_obj = self._enter_reduction_dual(requested)
+        # The user's demand, in the frame and the chunk unit this solve works in. The SAME
+        # quantize() a hierarchy level runs on its coarse demand (teccl/solvers/quantize.py); on
+        # the user's own identities the unit is the identity, so this is exact.
+        demand = quantize(solved_frame(user_input.instance, requested), ChunkPolicy("fine")).demand
+        self._set_demand(demand)
         if user_input.instance.hierarchical:
             # No flat solver: each level builds its own (see solve_hierarchy). Building one here
             # would not just waste a model on the full fine topology -- get_solver's LP AllGather
@@ -75,6 +98,14 @@ class TECCLSolver(object):
             self.solver = None
         else:
             self.solver = self.get_solver(copy.deepcopy(user_input), self.topology_obj)
+
+    def _set_demand(self, demand: Demand, epoch_search_chunks: Optional[int] = None) -> None:
+        """What every formulation this solve builds satisfies (get_solver hands it to each one, so
+        the feasible search and the iterative epoch search solve the same demand), and how many
+        chunks the initial feasible-time estimate assumes per (source, destination)."""
+        self.demand = demand
+        self.epoch_search_chunks = (epoch_search_chunks if epoch_search_chunks is not None
+                                    else self.user_input.instance.num_chunks)
 
     def _enter_reduction_dual(self, requested) -> Topology:
         """Remember the requested reduction, switch the instance to its dual frame, and return
@@ -174,33 +205,16 @@ class TECCLSolver(object):
         # The MILP wherever copying can help or a reduction is asked for: the LP can copy
         # neither, and a reduction's dual is a multicast. Read off the demand, not the
         # collective's name; under reduction_dual the demand is already the dual's.
-        d = resolve_demand(user_input.instance, topology or self.topology_obj)
+        d = self.demand
         if has_multicast(d) or has_reduction(d) or user_input.instance.reduction_dual:
             return Formulation.MILP
         return Formulation.LP
 
-    @staticmethod
-    def _scale_alltoall_num_chunks(user_input: UserInputParams, topology: Topology) -> UserInputParams:
-        """
-            AllToAll's chunk axis is per-DESTINATION: teccl.solvers.demand.all_to_all_demand lays
-            out a source's chunks as `device_chunk_map[t] + c * gpus`, so a request for
-            `num_chunks` chunks per (src, dst) PAIR needs a chunk axis `num_chunks * gpus` wide.
-            InstanceParams.num_chunks is per source per destination for every collective, so the
-            scaling happens here, once, for whichever formulation is about to run.
-
-            Done on a deep copy so the caller's instance is never mutated in place: get_solver is
-            called repeatedly (feasible search / iterative binary search) and an in-place scaling
-            would compound (num_chunks *= num_gpus every call), inflating every later solve.
-        """
-        scaled = copy.deepcopy(user_input)
-        scaled.instance.num_chunks = user_input.instance.num_chunks * \
-            (len(topology.capacity) - len(topology.switch_indices) - len(topology.passive_indices))
-        return scaled
-
     def get_solver(self, user_input: UserInputParams, topology: Topology) -> BaseFormulation:
+        """A formulation of THIS solve's demand (self.demand) under `user_input`."""
         collective = user_input.instance.collective
         formulation = self._resolve_formulation(user_input, topology)
-        demand = resolve_demand(user_input.instance, topology)
+        demand = self.demand
 
         if formulation == Formulation.MILP:
             # The MILP is demand-driven: any demand whose entries are identities (not the LP's
@@ -209,16 +223,10 @@ class TECCLSolver(object):
                 raise NotImplementedError(
                     "the MILP solves demands of chunk identities; this level's demand is "
                     "aggregate volumes (an LP coarse level)")
-            if collective == Collective.ALLTOALL:
-                # The MILP is demand-tensor driven exactly like the LP -- it never branches on
-                # the collective, it just satisfies self.demand -- so alltoall needs nothing but
-                # the alltoall demand tensor and its wider chunk axis. What it buys over the LP
-                # is INTEGRALITY: a chunk is an indivisible unit that takes ONE path, so
-                # num_chunks=1 is the single-path (ring-like, no multipath) baseline the
-                # fractional LP optimum is measured against.
-                return MILPFormulation(
-                    self._scale_alltoall_num_chunks(user_input, topology), topology)
-            return MILPFormulation(user_input, topology)
+            # Demand-tensor driven like the LP: it never branches on the collective. What it buys
+            # over the LP is INTEGRALITY -- a chunk is an indivisible unit that takes ONE path, so
+            # num_chunks=1 alltoall is the single-path baseline the LP optimum is measured against.
+            return MILPFormulation(user_input, topology, demand)
 
         # LP formulation: collective-agnostic, demand-matrix driven.
         assert formulation == Formulation.LP
@@ -238,11 +246,7 @@ class TECCLSolver(object):
                 raise NotImplementedError(
                     f"{collective.name} is solved through its multicast dual, which the LP cannot "
                     f"represent on a flat (per-identity) level; use the MILP.")
-        if collective == Collective.ALLTOALL:
-            return LPFormulation(
-                self._scale_alltoall_num_chunks(user_input, topology), topology)
-        # AllGather (and future demand-driven collectives): num_chunks passes through unscaled.
-        return LPFormulation(user_input, topology)
+        return LPFormulation(user_input, topology, demand)
 
     def feasible_solution_search(self, user_input: UserInputParams, topology_obj: Topology, final_epoch_duration: float) -> Union[Tuple[float, int], ValueError]:
         """
@@ -259,7 +263,7 @@ class TECCLSolver(object):
         max_time_chunk = topology_obj.get_largest_time_chunk()
 
         collective_time_estimate = num_epochs * max_time_chunk * \
-            user_input.instance.num_chunks * len(topology_obj.capacity) / 2
+            self.epoch_search_chunks * len(topology_obj.capacity) / 2
 
         # binary search on the time estimate
         lower_bound = 0
@@ -402,14 +406,6 @@ class TECCLSolver(object):
             # overwrite its own baseline.
             prefix = f"{prefix}_{algo}"
 
-        # num_chunks means the same thing in both modes: chunks per source per destination on the
-        # FINE topology. The flat path scales alltoall up by the participating-GPU count inside
-        # get_solver; the hierarchical path reaches build_demand directly, so scale it here.
-        num_chunks = instance.num_chunks
-        if instance.collective == Collective.ALLTOALL:
-            num_chunks *= (len(topology.capacity) - len(topology.switch_indices)
-                           - len(topology.passive_indices))
-
         level_input = copy.deepcopy(user_input)
         # Levels are flat solves; without this the root level would recurse into this method again.
         level_input.instance.hierarchical = False
@@ -420,8 +416,11 @@ class TECCLSolver(object):
         # timing is re-laid by the stitch, so a level never shifts its records.
         level_input.instance.left_shift = False
 
+        # The fine demand is this solve's own (requested_demand, quantized like any other), so
+        # num_chunks means the same thing in both modes: chunks per source per destination.
         info, solution = solve_hierarchical(
-            topology, level_input, instance.collective, num_chunks,
+            topology, level_input, instance.collective, instance.num_chunks,
+            fine_demand=self.demand.tensor,
             prefix=prefix, debug=instance.debug, level_chunk=instance.level_chunk,
             left_shift=instance.left_shift)
 

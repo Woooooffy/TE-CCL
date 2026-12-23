@@ -37,8 +37,8 @@ class LPFormulation(BaseFormulation):
     group (_image_paths). Without a symmetry, solve_sources is self.sources and nothing changes.
     """
 
-    def __init__(self, user_input: UserInputParams, topology: Topology) -> None:
-        super().__init__(user_input, topology)
+    def __init__(self, user_input: UserInputParams, topology: Topology, demand=None) -> None:
+        super().__init__(user_input, topology, demand)
         self.solver_name = f"{self.user_input.instance.collective.name}_LP"
 
     def initialize_variables(self) -> None:
@@ -1289,6 +1289,7 @@ class LPFormulation(BaseFormulation):
         # build the right collective instead of assuming alltoall.
         collective = self.user_input.instance.collective
         flow_str_info["0-Collective"] = collective.name.lower()
+        self.write_participants(flow_str_info)
         if self.demand_spec.root is not None:
             # Rooted collectives need the root GPU index to reconstruct the collective.
             flow_str_info["0-Root"] = self.demand_spec.root

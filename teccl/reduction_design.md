@@ -196,15 +196,15 @@ merges are the dual's copies, so "can this reduction merge in the network?" is
 `build_demand` keeps returning the tensor (`build_demand_spec(...).tensor`), so its callers do not
 change.
 
-**One resolver.** `resolve_demand(user_input, topology) -> Demand` is the one place that answers
-"what does this solve satisfy":
-1. take the topology's `demand_override` if it has one (§3.2 says how it is tagged); otherwise take
-   the builder's output;
-2. return `dual(d)` when `instance.reduction_dual` is set and d is combining.
+**One frame.** A solve hands its formulations an explicit demand (since 2026-12-23,
+teccl/demand_input_design.md §5): the user's from `requested_demand`, a level's from `quantize`.
+`solved_frame(instance, d)` puts any of them in the solved frame -- `dual(d)` when
+`instance.reduction_dual` is set and d is combining -- and `resolve_demand` (the builder's output in
+that frame) remains the fallback for a formulation constructed on its own.
 
 So the dual is a frame, not a second tensor. Because `dual(d).tensor` IS `d.tensor`, the formulation
 builds exactly the tensor it would build anyway. `BaseFormulation`, `get_solver` and the driver all
-call `resolve_demand`. The formulation therefore never sees a combining demand, and it never has to
+apply `solved_frame`. The formulation therefore never sees a combining demand, and it never has to
 know which collective was asked for.
 
 ### 3.2 Demand shapes at each hierarchy level
@@ -225,9 +225,11 @@ can help at that level. Those questions are asked of THAT level's tensor:
 | LP coarse level | `abstract.coarsify_demand`: one weighted slot, each identity counted once per destination cell | **false by construction** (tagged `volumes=True`). Fan-out is already folded per destination cell, and the LP is copy-free | partials cross between cells unmerged; the merging happens inside the cells |
 | crossbar / ring cell | `IntraCellDemand`; ingress fan-out (`copies_to`) only when `cell_switch_copy` holds | n/a (Gurobi-free) | under `reduction_dual`, the NVSwitch merges only if the cell switch is reducing (NVLS). Otherwise partials go unicast to the gateway and merge at that GPU |
 
-**Tagging coarse demands.** `gurobi_level_solver` (hierarchy/solve.py:311-347) is the only place that
-installs a coarse demand. It sets `topo.demand_override = Demand(tensor, volumes=(formulation == LP))`,
-and `BaseFormulation` reads `.tensor`.
+**Tagging coarse demands.** `teccl/solvers/quantize.py` is the only place that builds a coarse
+demand: `Demand(tensor, volumes=True)` for an LP level, `Demand(tensor)` for a MILP level.
+`gurobi_level_solver` hands it to the level's formulation explicitly (`solve_on_topology(ui, topo,
+demand)`), and `BaseFormulation` reads `.tensor`. (Before 2026-12-23 it travelled on
+`topo.demand_override`.)
 
 **Where coarse shapes stop being plain RS, R, AG or Broadcast**, and how each is handled:
 - **unicast-only coarse levels** (the two-cell case above): no copies at that level;

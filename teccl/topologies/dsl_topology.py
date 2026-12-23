@@ -141,9 +141,15 @@ class DslTopology(Topology):
         declared_passive = [i for i in self.gpu_indices
                             if self._node_attrs(i).get("passive")]
         if declared_passive:
+            # A GPU the user listed as ACTIVE but the file declares passive is a contradiction,
+            # not something to resolve by union: the user asked for it to take part.
+            clash = sorted(set(declared_passive) & set(self.explicit_active_indices or ()))
+            if clash:
+                raise ValueError(
+                    f"GPU(s) {clash} are listed in active_node_indices but declared passive=1 in "
+                    f"{self.topo_file}")
             self.passive_indices = sorted(set(self.passive_indices) | set(declared_passive))
-            assert not set(self.passive_indices) & set(self.switch_indices), \
-                "A node cannot be both a switch and a passive forwarding node"
+            self._refresh_active_indices()
 
     # --- IR -> nodes --------------------------------------------------------------------------
     def _index_nodes(self) -> None:

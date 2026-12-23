@@ -276,7 +276,8 @@ def _chunk_label(ci: int, subdivision: int, dst_major: bool, num_gpus: int,
 def serialize(records: Sequence[Send],
               paths: Dict[Tuple[int, Identity], List[Delivery]],
               scale: ChunkScale, delta: float, collective: str,
-              num_sources: int, subdivision: int = 1) -> Dict:
+              num_sources: int, subdivision: int = 1,
+              participants: Optional[Sequence[int]] = None) -> Dict:
     """Build the flow_str_info dict, in the nested (LP) format.
 
     Chunk labels are PER-SOURCE: a demand key names the source separately ("for chunk {ci} from
@@ -343,6 +344,7 @@ def serialize(records: Sequence[Send],
     finish = delta * epochs_required
     info: Dict = {
         "0-Collective": collective,
+        **({"0-Participants": list(participants)} if participants is not None else {}),
         # The parser axis: this is an LP-formulation schedule (nested per-demand paths), whatever
         # collective it implements. Without it, is_lp_format falls back to sniffing the structure.
         "0-Formulation": "LP",
@@ -615,5 +617,6 @@ def build_flat_schedule(res: IdentityResolution, intra_flows: Sequence[IntraFlow
                              for t in range(len(fine_demand))
                              for ci in range(len(fine_demand[s][t]))))
     info = serialize(records, paths, res.scale, delta, collective, num_sources,
-                     subdivision=res.subdivision)
+                     subdivision=res.subdivision,
+                     participants=getattr(fine_topology, "active_indices", None))
     return info, records

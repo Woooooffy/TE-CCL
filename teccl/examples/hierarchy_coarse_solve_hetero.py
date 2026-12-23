@@ -6,7 +6,7 @@ exercise the phase-3 machinery the symmetric rail topology never triggers.
 Unlike the rail driver, the coarse AllGather here is NON-UNIFORM: cells have different GPU
 counts, so the coarse demand is the heterogeneous 4/4/6 volume matrix produced by
 coarsify_demand (collective-agnostic) rather than a uniform num_chunks-per-source generator.
-The coarse demand is injected via topology.demand_override, so the coarse solve satisfies the
+The coarse demand is handed to the coarse formulation explicitly, so the coarse solve satisfies the
 aggregated inter-cell volumes directly. AllToAll is also supported (coarse volume |U|*|V|).
 
 Runs the FULL hierarchical pipeline: coarse solve -> identity resolution -> phase-3 intra-cell
@@ -40,8 +40,8 @@ def _make_input(formulation: Formulation, collective: Collective, out_file: str)
     ui.instance = InstanceParams(
         collective=collective,
         formulation=formulation,
-        # num_chunks is irrelevant for the coarse solve: the demand is injected via
-        # demand_override (a single weighted slot), so BaseFormulation sets num_chunks == 1.
+        # num_chunks is irrelevant for the coarse solve: the level's demand (a single weighted
+        # slot) is handed to its formulation explicitly, so BaseFormulation sets num_chunks == 1.
         num_chunks=1,
         # Heterogeneous BW tiers (50 / 100 / 200). Size the epoch to the slow uplink so the
         # model stays small (see hierarchy_coarse_solve for the rationale); epoch size is only a
@@ -79,7 +79,7 @@ def main() -> None:
     #
     # CHUNKS_PER_PAIR is the flat input num_chunks (per source, per destination). AllGather passes
     # it through unscaled, so fine_chunks == CHUNKS_PER_PAIR. AllToAll is DIFFERENT: the scheduler
-    # scales the flat input by the participating-GPU count (scheduler.get_solver, ALLTOALL branch:
+    # scales the flat input by the participating-GPU count (teccl.solvers.demand.chunk_axis:
     # num_chunks *= num_gpus), and build_demand then lays down fine_chunks // num_gpus chunks per
     # ordered pair -- so to reproduce the flat alltoall we must pre-scale here to
     # CHUNKS_PER_PAIR * num_gpus (build_demand is called DIRECTLY, it does not go through the

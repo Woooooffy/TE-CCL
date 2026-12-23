@@ -1,3 +1,4 @@
+import logging
 from abc import ABC, abstractmethod
 from collections import Counter
 from itertools import product
@@ -5,6 +6,49 @@ from typing import Dict, List, Optional, Tuple
 
 from teccl.hierarchy.cell import Cell
 from teccl.input_data import *
+
+
+def expand_index_list(entries, field: str = "node index list") -> List[int]:
+    """A node-id list as written by a user: each entry an int or an inclusive "lo-hi" string.
+
+    Expanded in order and NOT deduplicated -- a repeated id is the caller's to reject, since a
+    repeat (including two ranges that overlap) almost always means a typo in the input.
+    """
+    out: List[int] = []
+    for e in entries or ():
+        if isinstance(e, bool):
+            raise ValueError(f"{field}: {e!r} is not a node id")
+        if isinstance(e, int):
+            out.append(e)
+            continue
+        if isinstance(e, str):
+            lo, sep, hi = e.strip().partition("-")
+            if sep and lo.strip().isdigit() and hi.strip().isdigit():
+                lo, hi = int(lo), int(hi)
+                if lo > hi:
+                    raise ValueError(f"{field}: range {e!r} is empty (lo > hi)")
+                out.extend(range(lo, hi + 1))
+                continue
+            if e.strip().isdigit():
+                out.append(int(e))
+                continue
+        raise ValueError(f"{field}: {e!r} is neither a node id nor an inclusive 'lo-hi' range")
+    return out
+
+
+def validated_gpu_list(ids: List[int], gpus: List[int], field: str) -> List[int]:
+    """`ids` as a sorted list, after checking every one names a distinct GPU of this topology."""
+    seen, dup = set(), set()
+    for i in ids:
+        (dup if i in seen else seen).add(i)
+    if dup:
+        raise ValueError(f"{field}: node id(s) {sorted(dup)} listed more than once")
+    gpu_set = set(gpus)
+    bad = sorted(i for i in ids if i not in gpu_set)
+    if bad:
+        raise ValueError(f"{field}: node id(s) {bad} are not GPUs of this topology (switch or out "
+                         f"of range; GPUs are {len(gpus)} of the node ids)")
+    return sorted(ids)
 
 
 class Topology(ABC):
@@ -65,9 +109,7 @@ class Topology(ABC):
         self.get_epoch_duration_fast_link()
         self.get_epoch_duration_slow_link()
         self.set_switch_indicies()
-        self.passive_indices: List[int] = list(topo_input.passive_node_indices)
-        assert not set(self.passive_indices) & set(self.switch_indices), \
-            "A node cannot be both a switch and a passive forwarding node"
+        self._resolve_participation(topo_input)
         self.programmable_switch_indices: List[int] = (
             list(topo_input.programmable_switch_indices)
             if topo_input.programmable_switch_indices is not None
@@ -228,6 +270,55 @@ class Topology(ABC):
     @abstractmethod
     def set_switch_indicies(self) -> None:
         pass
+
+    def gpu_node_indices(self) -> List[int]:
+        """Every node that is not a switch: the ids a participation list may name."""
+        switches = set(self.switch_indices)
+        return [i for i in range(len(self.capacity)) if i not in switches]
+
+    def _resolve_participation(self, topo_input: TopologyParams) -> None:
+        """Set passive_indices (the form everything downstream reads) and active_indices from
+        whichever of TopologyParams.active_node_indices / passive_node_indices was given.
+
+        Exactly one place resolves the two, so no reader ever has to know which one the user
+        wrote. Called right after set_switch_indicies(), because both lists are checked against
+        the GPU set. A topology that declares more passive nodes of its own (DslTopology) adds them
+        afterwards and calls _refresh_active_indices().
+        """
+        gpus = self.gpu_node_indices()
+        passive_in = expand_index_list(topo_input.passive_node_indices, "passive_node_indices")
+        active_in = getattr(topo_input, "active_node_indices", None)
+        if active_in is not None:
+            if passive_in:
+                raise ValueError(
+                    "give active_node_indices or passive_node_indices, not both: one is the "
+                    "other's complement, so stating both only creates a way for them to disagree")
+            active = validated_gpu_list(expand_index_list(active_in, "active_node_indices"), gpus,
+                                        "active_node_indices")
+            if len(active) < 2:
+                raise ValueError(f"active_node_indices names {len(active)} GPU(s); a collective "
+                                 f"needs at least two participants")
+            if list(expand_index_list(active_in)) != active:
+                logging.warning("active_node_indices is not in ascending order; the order is not "
+                                "used (rank r is always the r-th active GPU by node id)")
+            self.explicit_active_indices: Optional[List[int]] = active
+            active_set = set(active)
+            self.passive_indices: List[int] = [g for g in gpus if g not in active_set]
+        else:
+            self.explicit_active_indices = None
+            self.passive_indices = validated_gpu_list(passive_in, gpus, "passive_node_indices")
+            active_count = len(gpus) - len(self.passive_indices)
+            if active_count and len(self.passive_indices) >= 4 * active_count:
+                logging.info("passive_node_indices lists %d GPUs; active_node_indices would list "
+                             "only %d", len(self.passive_indices), active_count)
+        self._refresh_active_indices()
+
+    def _refresh_active_indices(self) -> None:
+        """active_indices = the GPUs not in passive_indices. Re-run after passive_indices grows."""
+        passive = set(self.passive_indices)
+        assert not passive & set(self.switch_indices), \
+            "A node cannot be both a switch and a passive forwarding node"
+        self.active_indices: List[int] = [g for g in self.gpu_node_indices() if g not in passive]
 
     def default_programmable_switch_indices(self) -> List[int]:
         """

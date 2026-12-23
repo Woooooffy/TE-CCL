@@ -21,6 +21,8 @@ Run from the repo root (needs the `teccl` env for gurobipy):
 import os
 import tempfile
 
+import numpy as np
+
 from teccl.hierarchy.abstract import abstract
 from teccl.input_data import (Collective, EpochType, Formulation, InstanceParams, ObjectiveType,
                               SolutionMethod, TopologyParams, UserInputParams)
@@ -42,9 +44,8 @@ def _solve(coarse, demand_pairs, num_cells):
     demand = [[[0] for _ in range(n)] for _ in range(n)]
     for s, d in demand_pairs:
         demand[s][d][0] = 1
-    coarse.demand_override = demand
-
     from teccl.scheduler import solve_on_topology
+    from teccl.solvers.demand import Demand
     ui = UserInputParams()
     ui.topology = TopologyParams(name=type(coarse).__name__, chunk_size=coarse.chunk_size)
     out = os.path.join(tempfile.mkdtemp(), "coarse.json")
@@ -54,7 +55,7 @@ def _solve(coarse, demand_pairs, num_cells):
         solution_method=SolutionMethod.ONE_SHOT, switch_copy=False, num_epochs=8,
         schedule_output_file=out)
     ui.gurobi.output_flag = 0
-    best = solve_on_topology(ui, coarse).best_solver
+    best = solve_on_topology(ui, coarse, Demand(np.asarray(demand))).best_solver
     flows, _ = best.get_schedule()
     _, demand_met, buffers, _ = best.get_flows_buffer_demand()
     # Every demand must trace back to its source. A relay that also WANTS the chunk shares its

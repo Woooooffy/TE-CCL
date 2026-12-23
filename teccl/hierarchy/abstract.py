@@ -527,11 +527,8 @@ def rescale_level(coarse: CoarseTopology, g: int, scale: Optional[ChunkScale] = 
     plus that divide, and stays the only entry point for a weighted demand. g == 1 is an exact
     no-op on the topology.
     """
-    root = scale or ChunkScale(bytes_per_chunk=coarse.chunk_size, num_chunks=1)
-    level = root.coarsen(g)
-    root.assert_conserves(level)
-    coarse.rescale_to_chunk(g)
-    return level
+    from teccl.solvers.quantize import apply_unit
+    return apply_unit(coarse, g, scale)
 
 
 def lift_demand(mapping: HierarchyMapping, num_sub_chunks: int = None) -> None:

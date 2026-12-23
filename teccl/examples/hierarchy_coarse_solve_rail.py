@@ -23,7 +23,8 @@ What is different from the hetero driver, and why:
     source index, so it is not a valid relay-twin symmetry.
 
   * The coarse demand still comes from the generic collective-agnostic path (build_demand on the
-    fine topology -> coarsify_demand -> demand_override), not from a uniform per-cell generator.
+    fine topology -> coarsify_demand -> the level's explicit demand), not from a uniform per-cell
+    generator.
     The rail cells happen to be uniform (8 GPUs each), so this reduces to the uniform lift; going
     through coarsify_demand anyway keeps one code path with the hetero driver.
 
@@ -65,8 +66,8 @@ def _make_input(formulation: Formulation, collective: Collective, out_file: str,
     ui.instance = InstanceParams(
         collective=collective,
         formulation=formulation,
-        # num_chunks is irrelevant for the coarse solve: the demand is injected via
-        # demand_override (a single weighted slot), so BaseFormulation sets num_chunks == 1.
+        # num_chunks is irrelevant for the coarse solve: the level's demand (a single weighted
+        # slot) is handed to its formulation explicitly, so BaseFormulation sets num_chunks == 1.
         num_chunks=1,
         # The coarse topology mixes two bandwidth tiers -- the 50 GB/s rail uplinks and the
         # 400 GB/s leaf-spine mesh (an 8x spread). FASTEST_LINK would pin the epoch to the fast
@@ -105,7 +106,7 @@ def main() -> None:
     lift_demand(mapping)
 
     # AllGather passes CHUNKS_PER_PAIR through unscaled. AllToAll is different: the scheduler
-    # scales the flat input by the participating-GPU count (scheduler.get_solver, ALLTOALL branch:
+    # scales the flat input by the participating-GPU count (teccl.solvers.demand.chunk_axis:
     # num_chunks *= num_gpus) and build_demand then lays down fine_chunks // num_gpus chunks per
     # ordered pair. build_demand is called DIRECTLY here, bypassing that scaling, so pre-scale.
     num_participating = sum(len(c.gpus) for c in mapping.coarse_cells.values())

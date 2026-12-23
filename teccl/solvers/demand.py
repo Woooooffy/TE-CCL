@@ -153,21 +153,43 @@ def build_demand(collective: Collective, topology: Topology, num_chunks: int,
 
 
 def resolve_demand(instance, topology: Topology) -> Demand:
-    """The one answer to "what does this solve satisfy".
+    """The instance's collective built on `topology`, in the frame the formulation solves.
 
-    A hierarchy level's coarse topology carries its demand (`demand_override`, a Demand or, from
-    older callers, a bare tensor); otherwise the instance's collective is built on `topology`.
-    Under `instance.reduction_dual` a combining demand is returned as its dual, so a formulation
-    never sees a combining demand -- and since the dual is the same tensor, it builds exactly the
-    model it would build anyway.
+    `instance.num_chunks` is taken as the CHUNK AXIS width, as build_demand_spec reads it (for
+    AllToAll that is per-pair chunks x participants, see requested_demand). Under
+    `instance.reduction_dual` a combining demand is returned as its dual, so a formulation never
+    sees a combining demand -- and since the dual is the same tensor, it builds exactly the model it
+    would build anyway.
+
+    This is the fallback for a formulation constructed without an explicit demand. A solve passes
+    its demand explicitly (scheduler.TECCLSolver / solve_on_topology): the user's from
+    requested_demand, a hierarchy level's from quantize (teccl/solvers/quantize.py).
     """
-    override = getattr(topology, "demand_override", None)
-    if override is None:
-        d = build_demand_spec(instance.collective, topology, instance.num_chunks, instance.root)
-    elif isinstance(override, Demand):
-        d = override
-    else:
-        d = Demand(np.asarray(override))
+    d = build_demand_spec(instance.collective, topology, instance.num_chunks, instance.root)
+    return solved_frame(instance, d)
+
+
+def solved_frame(instance, d: Demand) -> Demand:
+    """`d` as the formulation solves it: its multicast dual under `instance.reduction_dual`."""
     if getattr(instance, "reduction_dual", False) and d.combining:
         d = dual(d)
     return d
+
+
+def chunk_axis(collective: Collective, topology: Topology, num_chunks: int) -> int:
+    """The chunk-axis width build_demand_spec needs for `num_chunks` chunks per source per
+    destination. AllToAll's axis is per DESTINATION (all_to_all_demand lays a source's chunks out
+    as `dst_slot + c * gpus`), so it is num_chunks x the participating GPUs; every other collective
+    uses num_chunks as is."""
+    if collective == Collective.ALLTOALL:
+        return num_chunks * len(_demand_sources(topology))
+    return num_chunks
+
+
+def requested_demand(instance, topology: Topology) -> Demand:
+    """The demand the user asked for: `instance.num_chunks` chunks per (source, destination),
+    in the frame the formulation solves (solved_frame). The ONE place a user's num_chunks becomes a
+    chunk axis, for flat and hierarchical solves alike."""
+    num = chunk_axis(instance.collective, topology, instance.num_chunks)
+    d = build_demand_spec(instance.collective, topology, num, instance.root)
+    return solved_frame(instance, d)

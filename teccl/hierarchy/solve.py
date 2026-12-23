@@ -21,7 +21,11 @@ which is what the forward-plan note always claimed it was.
 
 ONE PASS THROUGH A LEVEL, in order, and each step's output is the next one's input:
 
-    solve_flat        this level's routing, by whichever solver the table picked
+    quantize          this level's chunk unit and its demand in it -- the same quantize() the
+                      user's solve runs (teccl/solvers/quantize.py)
+    solve_flat        this level's routing, by whichever solver the table picked; a real
+                      formulation is reached through the same entry as the user's solve
+                      (scheduler.solve_on_topology), so a level is a recursive call to the solver
     step A            which identity rode which piece (reconstruct.assign_identities_*)
     step B            integerize + emit -> THE NEXT LEVEL'S PROBLEM (build_child_problems)
     derive_grid       this level's m: how many of the child's rounds fit in one of my epochs
@@ -46,8 +50,7 @@ from collections import defaultdict
 from typing import Callable, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
 from teccl.hierarchy import crossbar_solve, ring_solve
-from teccl.hierarchy.abstract import (abstract, coarsify_demand, lift_demand, rescale_level,
-                                      set_level_chunk)
+from teccl.hierarchy.abstract import abstract, lift_demand
 from teccl.hierarchy.bands import assign_bands
 from teccl.hierarchy.crossbar_solve import IntraFlow
 from teccl.hierarchy.problem import CoarseSolution, LevelDemand, LevelSolution, Subproblem
@@ -59,7 +62,9 @@ from teccl.hierarchy.scale import ChunkScale
 from teccl.hierarchy.flat_schedule import build_flat_schedule
 from teccl.hierarchy.flatten import assert_bands_fit, derive_grid, rebase
 from teccl.hierarchy.subtopology import induce
+from teccl.input_data import Formulation
 from teccl.solvers.demand import build_demand
+from teccl.solvers.quantize import ChunkPolicy, CollapsedDemand, Quantized, apply_unit, quantize
 from teccl.topologies.topology import Topology
 
 logger = logging.getLogger(__name__)
@@ -239,8 +244,12 @@ def level_epoch_duration(topo, ctx: LevelContext, depth: int) -> float:
 # The base case: solve one level's routing, by whichever solver its shape calls for
 # ------------------------------------------------------------------------------------------------
 def solve_flat(problem: Subproblem, ctx: LevelContext,
-               mapping=None, demand_tensor=None) -> CoarseSolution:
+               mapping=None, quantized: Optional[Quantized] = None) -> CoarseSolution:
     """Route this level's demand on this level's graph. The base-case dispatch table.
+
+    `quantized` is the level's demand already in the level's own chunk unit (quantize), which is
+    what a real formulation is handed; a closed-form row reads the identities off the mapping
+    instead.
 
     Returns a `CoarseSolution` whatever ran, so the lowering half never learns which solver it was
     -- only whether the solver kept chunk identity, which decides the step-A variant.
@@ -251,7 +260,7 @@ def solve_flat(problem: Subproblem, ctx: LevelContext,
                               epoch_duration=level_epoch_duration(topo, ctx, problem.depth),
                               step_a="closed_form")
     if ctx.solve_flat_hook is not None:
-        return ctx.solve_flat_hook(problem, ctx, mapping, demand_tensor)
+        return ctx.solve_flat_hook(problem, ctx, mapping, quantized)
     raise NotImplementedError(
         f"level depth={problem.depth} on a {len(topo.capacity)}-node topology is neither a "
         f"crossbar nor degenerate, so it needs a real formulation, but no solver hook was supplied. "
@@ -314,9 +323,31 @@ def level_milp_chunking(ctx: LevelContext, depth: int):
     return resolve_milp_chunking(instance, depth) if instance is not None else "holder"
 
 
-def gurobi_level_solver(problem: Subproblem, ctx: LevelContext, mapping, demand_tensor
-                        ) -> CoarseSolution:
-    """The true base case: hand this level to a real formulation via TECCLSolver.
+def level_chunk_policy(ctx: LevelContext, depth: int, milp: bool) -> ChunkPolicy:
+    """How the level at `depth` picks its chunk unit (teccl/solvers/quantize.py).
+
+    MILP: the user's milp_chunking at this depth. LP (and a closed-form row): the gcd of the
+    level's (cell, destination cell) volumes -- the coarsest unit keeping every demand whole --
+    unless a driver reproducing pre-coarsening behaviour forced the root's unit (`level_chunk`).
+    """
+    if milp:
+        return ChunkPolicy(level_milp_chunking(ctx, depth))
+    if depth == 0 and ctx.root_level_chunk is not None:
+        return ChunkPolicy(int(ctx.root_level_chunk))
+    return ChunkPolicy("cell")
+
+
+def gurobi_level_solver(problem: Subproblem, ctx: LevelContext, mapping,
+                        quantized: Quantized) -> CoarseSolution:
+    """The true base case: solve this level with a real formulation -- the SAME entry the user's
+    solve goes through (scheduler.solve_on_topology), handed this level's coarse topology and its
+    quantized demand. Nothing about the demand is passed sideways: what makes this a level is only
+    which topology and demand go in.
+
+    What this adds is the level's own settings, all read off the user's input at this depth: the
+    formulation (always a scalar here -- a level must not fall through to the flat per-collective
+    default), level_depth (how every per-level list selects its entry), and the output path (only
+    the root level writes one).
 
     Imported lazily and used only when the shape needs it, so every Gurobi-free path -- which is all
     of them below the root on today's topologies -- stays Gurobi-free and locally testable.
@@ -330,46 +361,28 @@ def gurobi_level_solver(problem: Subproblem, ctx: LevelContext, mapping, demand_
             "know the formulation, collective and objective this level should be solved under")
     topo = problem.topology
     formulation = level_formulation(ctx, problem.depth)
-    milp_demand = None
-    if formulation == Formulation.MILP:
-        from teccl.hierarchy.milp_routing import PreservingDemand
-        assert isinstance(demand_tensor, PreservingDemand), (
-            "a MILP level needs the identity-preserving count demand "
-            "(milp_routing.coarsify_demand_preserving), not the LP's weighted slot")
-        milp_demand, demand_tensor = demand_tensor, demand_tensor.tensor
-    if demand_tensor is not None:
-        # Tagged with what its entries are: an LP level's single weighted slot holds aggregate
-        # VOLUMES (so no per-identity question, e.g. "can copying help here", has an answer),
-        # a MILP level's preserving tensor holds identities (teccl/reduction_design.md, 3.2).
-        import numpy as np
-        from teccl.solvers.demand import Demand
-        topo.demand_override = Demand(np.asarray(demand_tensor),
-                                      volumes=(formulation == Formulation.LP))
+    if (formulation == Formulation.MILP) != (quantized.milp_demand is not None):
+        raise AssertionError(
+            f"level depth={problem.depth} is solved by the {formulation.name} but its demand was "
+            f"quantized for the {'MILP' if quantized.milp_demand is not None else 'LP'}")
     ui = copy.deepcopy(ctx.user_input)
-    # Always a scalar, always explicit: a level must not fall through to the FLAT per-collective
-    # default (TECCLSolver._resolve_formulation: ALLGATHER -> MILP), which is how a hierarchical
-    # allgather that never named a formulation used to land on the MILP's weighted-demand failure.
     ui.instance.formulation = formulation
-    # num_chunks is irrelevant with a demand_override in place -- BaseFormulation reads the injected
-    # tensor and sets num_chunks from it -- but a level below the root must not inherit the root's
-    # output path, or each one would overwrite the last.
-    ui.instance.num_chunks = 1
-    # How the per-level list forms of epoch_type / epoch_duration select their entry
-    # (input_data.resolve_epoch_policy). Without this every level would read the root's epoch
-    # policy, which is exactly the thing the list form exists to avoid.
     ui.instance.level_depth = problem.depth
     if problem.depth > 0:
         ui.instance.schedule_output_file = ""
-    solver = solve_on_topology(ui, topo)
+    # A level's demand is a handful of coarse commodities, so its initial feasible-time search is
+    # sized for one chunk per (source, destination) -- what it has always been sized for.
+    solver = solve_on_topology(ui, topo, quantized.demand, epoch_search_chunks=1)
     best = getattr(solver, "best_solver", None)
     if best is None:
         raise RuntimeError(f"level depth={problem.depth} produced no solved formulation")
-    if milp_demand is not None:
+    if quantized.milp_demand is not None:
         from teccl.hierarchy.milp_routing import level_sends
         best.get_schedule()
         return CoarseSolution(per_chunk_flow_paths=None, topology=best.topology,
                               epoch_duration=best.epoch_duration, step_a="integral",
-                              sends=level_sends(best, milp_demand), milp_demand=milp_demand)
+                              sends=level_sends(best, quantized.milp_demand),
+                              milp_demand=quantized.milp_demand)
     # Carry the solver's own numeric tolerance forward: it is what the lowering half sizes its
     # rational snap against (reconstruct.snap_tolerance). Read it off `ui` rather than a default so
     # a level solved under a tightened feasibility_tol gets a correspondingly tighter grid check.
@@ -465,30 +478,27 @@ def _solve_recursive(problem: Subproblem, ctx: LevelContext) -> LevelSolution:
     assert fine_tensor is not None, (
         f"level depth={problem.depth} has neither a root tensor nor demands to build one from")
 
-    if _uses_milp(ctx, problem.depth, coarse):
-        # The MILP's demand is a count tensor of b-identity bundles (milp_routing), so the level is
-        # put in its b-identity chunk WITHOUT dividing the demand -- it was built in that unit.
-        from teccl.hierarchy.milp_routing import coarsify_demand_preserving
-        coarse_demand = coarsify_demand_preserving(
-            fine_tensor, mapping, level_milp_chunking(ctx, problem.depth),
-            relabel=level_demand.relabel if level_demand is not None else None)
-        g = coarse_demand.b
-        rescale_level(coarse, g, scale=problem.scale)
-    else:
-        coarse_demand = coarsify_demand(fine_tensor, mapping)
-        # `level_chunk` is only ever forced at the root, by a driver reproducing pre-coarsening
-        # behaviour; below it the GCD of the level's own demands is the right answer by
-        # construction.
-        coarse_demand, g, _level_scale = set_level_chunk(
-            coarse, coarse_demand, scale=problem.scale,
-            g=ctx.root_level_chunk if problem.depth == 0 else None)
+    # The level's demand is the fine identities seen through the mapping, put into the level's own
+    # chunk unit by the same quantize() the user's solve runs (teccl/solvers/quantize.py); the
+    # coarse topology moves into that unit with it (apply_unit). Which classes the unit must keep
+    # whole depends on the formulation that will see them: the MILP's (holder, destination set)
+    # columns, or the LP's (cell, destination cell) volumes -- the LP also serves a closed-form
+    # row, which reads identities off the mapping and needs no tensor at all.
+    milp = _uses_milp(ctx, problem.depth, coarse)
+    quantized = quantize(
+        CollapsedDemand(fine_tensor, mapping,
+                        relabel=level_demand.relabel if level_demand is not None else None),
+        level_chunk_policy(ctx, problem.depth, milp),
+        Formulation.MILP if milp else Formulation.LP)
+    g = quantized.unit
+    apply_unit(coarse, g, scale=problem.scale)
     if problem.depth == 0:
         ctx.root_g = g
 
     solution = solve_flat(Subproblem(topology=coarse, demands=problem.demands,
                                      scale=problem.scale.coarsen(g), depth=problem.depth,
                                      band=problem.band, cell_id=problem.cell_id),
-                          ctx, mapping=mapping, demand_tensor=coarse_demand)
+                          ctx, mapping=mapping, quantized=quantized)
 
     res = _lower(solution, problem, coarse, mapping, fine_tensor, g, level_demand)
     if solution.integral and res.subdivision != 1:

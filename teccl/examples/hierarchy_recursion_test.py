@@ -45,7 +45,7 @@ from teccl.topologies.hetero_tapered_cluster import HeteroTaperedCluster
 from teccl.topologies.nested_cluster import NestedCluster
 
 
-def _no_gurobi(problem, ctx, mapping, tensor):
+def _no_gurobi(problem, ctx, mapping, quantized):
     raise AssertionError(
         f"level depth={problem.depth} cell={problem.cell_id} fell through to a formulation solve; "
         f"every level of NestedCluster is supposed to be a crossbar "
@@ -122,9 +122,9 @@ def test_recursion_actually_recursed():
 
     ctx_depths = []
 
-    def spy(problem, ctx, mapping, tensor):
+    def spy(problem, ctx, mapping, quantized):
         ctx_depths.append(problem.depth)
-        return _no_gurobi(problem, ctx, mapping, tensor)
+        return _no_gurobi(problem, ctx, mapping, quantized)
 
     import teccl.hierarchy.solve as S
     original = S.solve_level

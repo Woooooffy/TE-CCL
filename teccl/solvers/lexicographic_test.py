@@ -76,7 +76,11 @@ def _solve(build, **ui):
             solver = TECCLSolver(user_input)
             solver.solve()
             return solver.best_solver
-        return solve_on_topology(_ui(**ui), build()).best_solver
+        # A builder returns a topology, or (topology, demand) for a level whose demand is its own
+        # (a coarse level hands its formulation the demand quantize built, not the collective).
+        built = build()
+        topology, demand = built if isinstance(built, tuple) else (built, None)
+        return solve_on_topology(_ui(**ui), topology, demand).best_solver
 
 
 def _tiers(f):

@@ -54,8 +54,7 @@ def _solver(topo_file, num_epochs, objective=ObjectiveType.LEXICOGRAPHIC, demand
     """A built, unsolved LP. The epoch is `scale` times the shortest one in which a GPU's fastest
     link moves 16 chunks, so a handful of epochs is enough for AllToAll on 16 GPUs."""
     topo = DslTopology(TopologyParams(name="test", topo_file=topo_file, chunk_size=1))
-    if demand is not None:
-        topo.demand_override = Demand(demand(topo), volumes=True)
+    explicit = Demand(demand(topo), volumes=True) if demand is not None else None
     ui = UserInputParams()
     ui.topology.chunk_size = 1
     ui.instance.collective = Collective.ALLTOALL
@@ -70,7 +69,7 @@ def _solver(topo_file, num_epochs, objective=ObjectiveType.LEXICOGRAPHIC, demand
     ui.instance.symmetry_average = symmetry_average
     ui.gurobi.output_flag = 0
     ui.gurobi.feasibility_tol = ui.gurobi.optimality_tol = 1e-6
-    f = LPFormulation(ui, topo)
+    f = LPFormulation(ui, topo, explicit)
     f.build_model()
     return f
 

@@ -23,19 +23,16 @@ from teccl.input_data import (
     Collective, EpochType, Formulation, InstanceParams, ObjectiveType,
     SolutionMethod, TopologyParams, UserInputParams,
 )
-from teccl.scheduler import TECCLSolver
+from teccl.scheduler import TECCLSolver, solve_on_topology
 from teccl.topologies.rail_optimized_spine_leaf import RailOptimizedSpineLeaf
 from teccl.topologies.topology import Topology
 
 
 def _solve_on_topology(user_input: UserInputParams, topology: Topology) -> None:
-    """Run TECCLSolver.solve() against an already-built Topology object, bypassing
-    get_topology() (which only knows the named built-in topologies, not CoarseTopology)."""
-    solver = TECCLSolver.__new__(TECCLSolver)
-    solver.user_input = user_input
-    solver.topology_obj = topology
-    solver.solver = solver.get_solver(copy.deepcopy(user_input), topology)
-    solver.solve()
+    """Solve the instance's collective on an already-built Topology object (get_topology only
+    knows the named built-ins, not CoarseTopology) -- scheduler.solve_on_topology, the entry every
+    solve goes through."""
+    solve_on_topology(user_input, topology)
 
 
 def _make_input(formulation: Formulation, num_sub_chunks: int, out_file: str,

@@ -1,0 +1,773 @@
+# Variable-size collectives, one recursive solve call, and active/passive GPU input
+
+Status: DESIGN 2026-12-23 (rev 2), against main 6d883db. P0 and P1 BUILT 2026-12-23 on branch
+`demand-identity` (uncommitted); see §16 for what was built and how it deviates from the plan below.
+
+Rev 2 records three decisions (§12):
+* XML stays the output, for simulation.
+* Typical **predicted** matrices are the first target, with a test suite of patterns (§11).
+* Bundling keeps every gcd-multiple.
+
+It also makes **chunk quantization and the hierarchy's coarse solve one recursive call into one
+implementation** (§5). That refactor comes first, as a behaviour-preserving phase (P1, §13).
+
+## 1. Goal and scope
+
+The solvers already satisfy an arbitrary demand tensor `demand[s][t][c]` (teccl/solvers/demand.py).
+That tensor only ever comes from a closed-form collective, though, and everything downstream decodes
+chunk labels with formulas that assume each (source, destination) pair has the same chunk count.
+
+Separately, the demand reaches the formulations by two different routes:
+* **Flat solve:** `num_chunks` -> `build_demand_spec`.
+* **Hierarchical level:** a side channel, `topology.demand_override` plus `num_chunks = 1`, set by
+  `gurobi_level_solver`.
+
+Those two routes choose their chunk unit with two different pieces of code. This design:
+
+1. **One solve call.** It takes an identity-level demand and a chunk policy, quantizes, and then
+   either runs a formulation or abstracts and calls itself. The user's solve and a hierarchy level's
+   coarse solve become the same call (§5).
+2. **One quantizer** that serves all three ways a unit is chosen today:
+   * the user's bytes -> chunks;
+   * the LP level's gcd;
+   * the MILP level's bundle size b.
+   It offers gcd, any gcd-multiple, or an explicit size, rounded `exact` or `ceil` (§5.3).
+3. **AllToAllV, AllGatherV, ReduceScatterV** from a user matrix or vector, lowered to XML for
+   simulation (§4, §6, §7).
+4. **An active or passive GPU list**, whichever is shorter (§3). This change is independent and
+   ships first.
+
+Later, on the same data structures (P7): MoE dispatch with per-node dedup, which is sparse multicast
+(one identity, several but not all destinations), and MoE combine, which is sparse reduction.
+
+### What does NOT change
+
+* **LP and MILP formulations.** Both are demand-tensor driven already.
+* **Default formulation choice.** `_resolve_formulation` reads it off the demand: multicast or
+  reduction goes to the MILP, everything else to the LP.
+* **Hierarchy machinery.** `coarsify_demand` and `classify_identities` (collective-agnostic), the
+  crossbar and ring intra solvers, identity resolution, and the stitch are all unchanged.
+* **Symmetry.** `symmetrize.preserves_demand` and the equivariance chunk bijection check the actual
+  demand. They stay correct; skew just removes group elements (§10).
+* **Objectives.** Per-chunk sums (MILP) and demand-weighted latency (LP) already weigh a pair by its
+  volume.
+
+## 2. What breaks today
+
+| # | Assumption | Where |
+|---|---|---|
+| B1 | AllToAll's chunk index encodes the destination: `chunk = dst_slot + rep * P`, same `rep` count for every pair | `demand.all_to_all_demand`, `scheduler._scale_alltoall_num_chunks`, scheduler.py:409 |
+| B2 | Label decoders invert B1 arithmetically | `teccl_ncclize.parse_flows` (:193-301), `parse_flows_lp` (:761-886), `parse_sends` (:1040-1090), `flat_schedule._chunk_label` (:245) |
+| B3 | ncclize's collective is closed form, with one `chunk_up` factor | `teccl_ncclize._build_collective` (:1740), `taccl_collectives.py` |
+| B4 | Payload per GPU is uniform | `5-Algo_Bandwidth` (lp_formulation.py:1303, milp_formulation.py:1952, flat_schedule.py:353), `ChunkScale.num_chunks` / `payload_per_gpu` |
+| B5 | The feasible-search estimate scales with `num_chunks` | scheduler.py:262 |
+| B6 | XML `coll` is matched by substring (`"Alltoall" in name` also matches `"Alltoallv"`) | taccl_ncclize.py:1581-1597 |
+| B7 | The simulator derives bytes per chunk from the call's buffer size, and a v-collective has no single size | the XML consumer; fixed by `chunkbytes`, §7.3 |
+| B8 | Two solve paths and three unit choosers: the root takes `chunk_size` as given; the LP level uses `level_chunk_units` (gcd, exact); the MILP level uses `coarsify_demand_preserving` (named policy or int b, exact). The level demand arrives through `topology.demand_override` | `hierarchy/solve.py` `_solve_recursive`, `gurobi_level_solver`; `abstract.set_level_chunk`, `rescale_level`; `milp_routing.coarsify_demand_preserving` |
+
+## 3. Active or passive GPU input
+
+### 3.1 Input
+
+```python
+# TopologyParams
+passive_node_indices: tuple = ()     # existing
+active_node_indices: tuple = None    # NEW: GPUs that take part; every other GPU is passive
+```
+
+* Give at most one of the two; both non-empty is an error. `None` means not given. Fewer than two
+  active GPUs is an error.
+* Ids are **topology node ids**: the same numbering as `passive_node_indices`, the `.topo` file and
+  the GPU ids in the XML.
+* **Compact ranges.** An entry may be an int or an inclusive `"lo-hi"` string, in both lists, for
+  example `["0-7", "64-71", 200]`. They are expanded by one helper, `expand_index_list`; tuples of
+  ints keep working.
+
+### 3.2 Resolution: one place
+
+In `Topology.__init__` (topology.py:68), right after `set_switch_indicies()`:
+
+```python
+gpus = [i for i in range(len(self.capacity)) if i not in self.switch_indices]
+active_in = topo_input.active_node_indices
+passive_in = expand_index_list(topo_input.passive_node_indices)
+if active_in is not None:
+    if passive_in:
+        raise ValueError("give active_node_indices or passive_node_indices, not both")
+    active = _validated(expand_index_list(active_in), gpus, "active_node_indices")
+    if len(active) < 2:
+        raise ValueError("active_node_indices needs at least two GPUs")
+    self.passive_indices = sorted(set(gpus) - set(active))
+else:
+    self.passive_indices = _validated(passive_in, gpus, "passive_node_indices")
+self.active_indices = [g for g in gpus if g not in set(self.passive_indices)]
+```
+
+`_validated` rejects non-integers, ids out of range, switch ids and duplicates (including overlapping
+ranges), naming the offenders.
+
+* **`DslTopology`** merges `.topo`-declared passives after `super().__init__` (dsl_topology.py:140).
+  With an active list given, a GPU that is both listed active and declared `passive=1` is an error.
+  Recompute `active_indices` after the merge.
+* **Downstream reads only `passive_indices`**, as today: demand sources, root validation, the
+  hierarchy's own `TopologyParams` (subtopology.py:125, abstract.py:274), and ncclize.
+
+### 3.3 Rank order
+
+Rank r is the r-th active GPU in ascending node id. That is ncclize's existing participant-slot
+order and the order of matrix rows. Warn if `active_node_indices` is given out of order, since the
+order is not used. A custom rank -> GPU permutation is O6.
+
+### 3.4 Output
+
+* The schedule JSON records `"0-Participants"`.
+* An INFO line suggests the other list form when it would be at least 4x shorter.
+* `examples/moe_subsets/gen_moe_subset_inputs.py` writes active lists and drops `passive_of`.
+
+### 3.5 Tests (`teccl/topologies/participation_test.py`)
+
+1. An active list A and the passive complement of A give identical `passive_indices`, identical
+   demand tensors, and an identical LP model (`NumVars`, `NumConstrs`), on rail256 and on a DSL
+   topology.
+2. Errors: both lists; a switch id; an out-of-range id; overlapping ranges; fewer than two active;
+   active ∩ declared passive.
+3. A root that is not active is rejected.
+4. `["0-3", 8]` expands to `[0, 1, 2, 3, 8]`; `"3-1"` is an error.
+
+## 4. Demand input
+
+### 4.1 Collectives
+
+```python
+class Collective(Enum):
+    ...
+    ALLTOALLV = 7        # P x P byte matrix
+    ALLGATHERV = 8       # length-P byte vector; every rank receives every contribution
+    REDUCE_SCATTERV = 9  # length-P shard sizes, reduced to each owner (dual of ALLGATHERV)
+```
+
+* A v-collective needs a `demand` block; a fixed-size collective must not have one.
+* `num_chunks` stays at its default of 1 for v-collectives.
+
+### 4.2 JSON
+
+```json
+"TopologyParams": { "name": "RailOptimizedSpineLeaf", "chunk_size": 0.001,
+                    "active_node_indices": ["0-7", "64-71"] },
+"InstanceParams": {
+  "collective": 7,
+  "demand": { "source": "moe_expected", "tokens_per_rank": 4096, "bytes_per_token": 14336,
+              "top_k": 8, "num_experts": 64, "popularity": {"zipf": 1.0},
+              "chunk": {"unit": {"bytes": 1048576}, "rounding": "ceil"} }
+}
+```
+
+`demand.source` is one of:
+
+| source | fields | coll | notes |
+|---|---|---|---|
+| `matrix_file` | `matrix_file` | A2AV | **nccl-tests format** (`NCCL_TESTS_ALLTOALLV_MATRIX_FILE`): whitespace-separated, row i = sender rank i, entry [i][j] = bytes i -> j; exactly P x P |
+| `matrix` | `matrix` | A2AV | the same, inline |
+| `nccl_spread` | `size_bytes`, `elt_size` (4), `spread` (1.0) | A2AV | upstream nccl-tests' generated pattern, bit for bit (§4.3) |
+| `rccl_rotated` | `count`, `elt_size` (4) | A2AV | rccl-tests `alltoallv_perf` (§4.3) |
+| `moe_expected` | see §4.3 | A2AV | deterministic **predicted** MoE dispatch matrix |
+| `counts` / `counts_file` | length-P list, or one integer per line | AGV, RSV | rank i's contribution (AGV) or owned shard (RSV) |
+
+Common fields:
+* `unit` (`"bytes"` or `"chunks"`) and `scale`, the analogue of `NCCL_TESTS_ALLTOALLV_MATRIX_SCALE`.
+* `chunk`: the **root chunk policy**, the same `ChunkPolicy` type the hierarchy levels use (§5.3).
+  The default is `{"unit": {"bytes": chunk_size}, "rounding": "ceil"}`.
+* `max_identities`: a guard on the total chunk count, default 65536.
+
+`cli/solve.py` parses the block with `DemandInput.from_json`, which rejects unknown keys.
+
+**Diagonal.** Self traffic is kept in the buffers; it becomes a local copy in the XML. It is never a
+network demand, because the tensor leaves `s == t` empty. nccl-tests counts it in bandwidth, and so
+do we (§8).
+
+**Replay file.** Every v-run writes the realized matrix, in requested bytes, as
+`<prefix>_a2av_matrix.txt` in nccl-tests format. The same traffic can then be replayed with
+`NCCL_TESTS_ALLTOALLV_MATRIX_FILE`.
+
+### 4.3 Generators
+
+All generators are deterministic; any future random one must take a seed.
+
+**`nccl_spread`**, after upstream nccl-tests `src/alltoallv.cu`, computed in double precision and
+then cast, as the C code does:
+
+```
+count      = size_bytes // elt_size
+paramcount = (count // P) & ~(16 // elt_size - 1)
+total      = paramcount * P * elt_size
+d          = (j - i) mod P
+B[i][j]    = int((1 - s) * total / P  +  s * d * total / (P*(P-1)/2))  &  ~15
+```
+
+**`rccl_rotated`**, after rccl-tests `src/alltoallv.cu`:
+
+```
+chunk   = count * 2 // P
+C[r][i] = ((i + r) % P) * chunk + (count*P - chunk*(P-1)*P//2 if (i + r) % P == 0 else 0)
+B[r][i] = C[r][i] * elt_size
+```
+
+Parity with a given `-b` is unverified until rccl-tests' `common.cu` is read (O7).
+
+**`moe_expected`**: the expected dispatch traffic for a known or predicted expert load. This is the
+first target (decision O4).
+
+* **Fields:**
+  * `tokens_per_rank` (int, or a length-P list);
+  * `bytes_per_token` (hidden x dtype size);
+  * `top_k`;
+  * `num_experts`;
+  * `placement`: the expert -> rank list. Default is round-robin contiguous: `E/P` experts per
+    rank.
+  * `popularity`: an explicit length-E probability vector (from profiling, or EPLB's history), or
+    `{"zipf": alpha}` with p_e ∝ (e+1)^-alpha. The ordering of experts is a parameter:
+    `"hot_order": "spread" | "packed"` puts the hot experts on different ranks or on the same rank.
+* **Formula:**
+  ```
+  p_rank[t] = sum of p_e over experts e placed on t
+  B[s][t]   = round(tokens_s * top_k * p_rank[t] * bytes_per_token)
+  ```
+* **What it is:** an expectation, not a sample, so it is the "typical predicted matrix" a schedule
+  would be built for.
+* **Not included:** per-node dedup, i.e. a token sent once per node even when several of its top-k
+  experts live there. That makes the demand a multicast, so it is P7's identity form, not a matrix.
+
+### 4.4 The root quantization is a `ChunkPolicy`
+
+Bytes become chunks through the same `quantize` the levels use (§5.3). At the root:
+* a **class** is a (source GPU, destination set) pair;
+* its **size** is in bytes;
+* `{"unit": {"bytes": x}}` is the explicit chunk size;
+* `"holder"` is the gcd of the classes' bytes, which is what rev 1 called `gcd`;
+* `{"gcd_multiple": k}` is k times that gcd;
+* `rounding` is `exact` or `ceil`.
+
+The chunk byte size is applied to the topology with `Topology.set_chunk_bytes` (§5.2), not by
+rebuilding the topology.
+
+## 5. One solve call, recursive
+
+### 5.1 Today
+
+| | flat (user) solve | hierarchical coarse level |
+|---|---|---|
+| entry | `TECCLSolver.__init__ -> get_solver(user_input, topology)` | `_solve_recursive -> solve_flat -> gurobi_level_solver -> solve_on_topology(ui, coarse)` |
+| demand in | `build_demand_spec(collective, topology, num_chunks)` | `topology.demand_override = Demand(tensor, volumes=LP)`, plus `ui.instance.num_chunks = 1` |
+| unit chosen by | user's `chunk_size`, `num_chunks` (a2a pre-scaled by P twice: flat in `get_solver`, hierarchical at scheduler.py:409) | LP: `level_chunk_units` (gcd, exact). MILP: `coarsify_demand_preserving(policy)` (exact) |
+| topology rescaled by | nothing; built at `chunk_size` | `CoarseTopology.rescale_to_chunk(g)` via `set_level_chunk` / `rescale_level` (two entries, because the MILP builds its demand already in the bundle unit) |
+| scale | `ChunkScale(chunk_size, W)` built in `solve_hierarchical` | `problem.scale.coarsen(g)` |
+
+The two columns do the same thing: take identities, choose a unit, rescale, build a tensor, and
+solve. They do it with different code, and the level path smuggles its demand in sideways.
+
+### 5.2 Target: `solve_demand`
+
+New module **`teccl/solve.py`** (core, not under `hierarchy/`, so an installed teccl has it):
+
+```python
+def solve_demand(topology: Topology, demand: IdentityDemand, ctx: SolveContext,
+                 depth: int = 0) -> SolveResult:
+    policy = ctx.chunk_policy(depth, ctx.formulation(depth, demand))
+    q = quantize(demand, policy, ctx.formulation(depth, demand))   # §5.3: unit, classes -> units, padding
+    topology.set_chunk_bytes(q.unit_bytes)                         # capacities + epoch durations, §5.4
+    scale = q.scale                                                # ChunkScale of this call
+    if topology.cells and ctx.hierarchical:
+        return _solve_hierarchical(topology, q, ctx, depth)        # abstract -> solve_demand(coarse) -> lower -> cells
+    formulation = build_formulation(topology, q, ctx, depth)       # LP or MILP from q.tensor(formulation)
+    formulation.solve(...)                                         # today's TECCLSolver.solve body
+    return SolveResult(formulation=formulation, quantized=q, scale=scale, topology=topology)
+```
+
+**The user's solve** is `solve_demand(fine_topology, root_demand, ctx)`, where `root_demand` comes
+from the input (§4) or from a fixed collective's generator (§5.6).
+
+**A coarse level** is `solve_demand(coarse_topology, coarse_demand, ctx, depth)`. `_solve_recursive`
+calls it in place of `solve_flat`, with
+`coarse_demand = demand.collapse(mapping) = classify_identities(...)` over the coarse nodes, keeping
+labels and holders (today's `LevelDemand.relabel` / `holders`).
+
+**What each piece becomes:**
+
+| Today | Becomes |
+|---|---|
+| `gurobi_level_solver` | gone. Its jobs (scalar formulation per level, `level_depth`, output path only at the root) move into `SolveContext` |
+| `demand_override`, `num_chunks = 1` | gone |
+| `PreservingDemand` assert | gone |
+| `set_level_chunk`, `rescale_level`, `level_chunk_units`, `rescale_demand` | replaced by `quantize` + `set_chunk_bytes` |
+| `coarsify_demand_preserving` | keeps its grouping and is fed the bundle size by `quantize`; the MILP tensor is `q.tensor(MILP)` |
+| crossbar memo, ring, degenerate rows | stay in `solve_level` / `_solve_base` as the base-case table. They receive `IntraCellDemand`s (bands and deadlines), not a tensor, so they are not this call. Only the levels that reach a formulation go through `solve_demand` |
+| `TECCLSolver` | stays as the CLI-facing shell: reads input, enters the reduction dual once (it is a property of the whole solve; levels inherit `reduction_dual` as today), calls `solve_demand`, writes outputs. `solve_on_topology` becomes a thin wrapper over `solve_demand`, kept for drivers |
+
+**`IdentityDemand`** extends today's `Demand` (tensor, combining, root):
+* `unit_bytes`: the size of one identity;
+* `layout`: present at the root of a v-collective (§6);
+* `relabel` and `holders`: present below the root (from `LevelDemand`).
+
+The tensor is always **per identity**. The LP's weighted single slot (`volumes=True`) becomes an
+internal representation that `q.tensor(LP)` produces after quantization, never an input. So
+`has_multicast` and `has_reduction` get a real answer at LP levels too.
+
+### 5.3 `quantize`: one unit chooser for all three cases
+
+```python
+@dataclass(frozen=True)
+class ChunkPolicy:
+    unit: Union[str, int, dict]   # "fine" | "holder" | "cell" | int b | {"gcd_multiple": k, "key": "holder"|"cell"} | {"bytes": x}
+    rounding: str = "exact"       # "exact" | "ceil"
+
+def quantize(demand: IdentityDemand, policy: ChunkPolicy, formulation) -> Quantized
+```
+
+**Classes** come from `classify_identities`, keyed by what the formulation can tell apart:
+* **MILP:** `(holder, destination set)`, or `(cell, destination set)` under the `"cell"` key. It
+  can copy, so a destination set is one column.
+* **LP:** `(holder, single destination)`, aggregated to `(cell, destination cell)`. It cannot copy,
+  so each destination is its own commodity. This is what `coarsify_demand` already folds.
+* **Root (bytes):** `(source GPU, destination set)`. At the root a holder is a GPU, so `"holder"`
+  and `"cell"` coincide.
+
+Class sizes are in **base quanta**: bytes at the root, the child's identities at a level.
+
+**Unit** b, in base quanta:
+
+| policy | b | exact rounding requires |
+|---|---|---|
+| `"fine"` | 1 (levels only; at the root a byte is not a useful chunk, so it is refused) | always holds |
+| `"holder"` | gcd of `(holder, dests)` class sizes | always holds |
+| `"cell"` | gcd of `(cell, dests)` class sizes | always holds |
+| `{"gcd_multiple": k, "key": K}` | k x gcd(K classes) | b divides every K class (key `"holder"`, else falls back to cell classes, as today's int policy does) |
+| int b | b | same as above (today's `milp_chunking` int, unchanged) |
+| `{"bytes": x}` (root) | x bytes | x divides every class |
+
+**Rounding:**
+* **`exact`:** b must divide every class, as listed. Otherwise an error names the classes.
+* **`ceil`:** any b. A class of n base quanta gets `ceil(n / b)` units, and the last unit is
+  partially filled: **fill** = `n - (units - 1) * b`. The padding is recorded per class. This is
+  what makes any gcd-multiple usable on uneven classes (decision O3).
+
+**Defaults reproduce today exactly:**
+* the root uses `{"bytes": chunk_size}` with `exact` for fixed collectives, and `ceil` for v-input;
+* MILP levels use `milp_chunking` (default `"holder"`) with `exact`;
+* LP levels use `"cell"` with `exact`, which is `level_chunk_units`' gcd.
+
+**`Quantized`** holds:
+* `unit_bytes`;
+* per class: its identities in order, its units, and each unit's fill;
+* the padding;
+* `scale`: today's `ChunkScale` with `num_chunks` replaced by total requested and padded bytes
+  (§8, B4);
+* `tensor(formulation)`:
+  * **MILP:** today's count tensor, built from the classes; columns per `(cell, dests)` group, as
+    `coarsify_demand_preserving` does now.
+  * **LP:** the weighted slot at a level (volume in units; a padded unit counts as 1). At the root,
+    the per-identity tensor.
+
+Exact and uniform cases then reduce to today's tensors, bit for bit (test T1).
+
+**Input** (per level, as the other per-level lists):
+* `InstanceParams.level_chunking`: a scalar or list of `ChunkPolicy` JSON. Unset means the defaults
+  above.
+* `milp_chunking` stays as an alias for MILP levels.
+* The root's policy is `demand.chunk` (§4.4).
+
+### 5.4 `Topology.set_chunk_bytes`
+
+`CoarseTopology.rescale_to_chunk(g)` moves to the base `Topology` as
+`set_chunk_bytes(x) = rescale capacities by chunk_size / x`, then recompute both epoch durations.
+`rescale_to_chunk(g)` stays, as `set_chunk_bytes(chunk_size * g)`.
+
+The root can then take a gcd unit on an already-built topology, without a rebuild. Capacities are
+stored in chunks/s at `chunk_size`, so the factor may be non-integer at the root; `ChunkScale`
+records the exact byte size.
+
+### 5.5 Padding through the lowering
+
+**LP levels.** Step A, `reconstruct._solve_assignment`, already places each identity **exactly
+once** (`A_eq`) into slots bounded **above** by capacity (`A_ub`). A padded unit is slack, and no
+change is needed there. Step B and the stitch drop pieces with no identity. Test T9 checks that this
+holds on a padded level.
+
+**MILP levels.** `milp_routing._solve_cell_placement` fixes every column's size at b:
+`sum_d y[d,c] = b`, `sum_g n[K,g] = b`, `sum_g f[K,T,g] = b`. Replace b with `fill[c]` from
+`Quantized`.
+* The integral assignment stays a transportation problem, with supply equal to the real identities.
+* `coarsify_demand_preserving`'s `len(g.identities) // b` becomes `ceil` under `ceil`, and the
+  divisibility error is raised only under `exact`.
+
+**Coarse solve and lowering.** The coarse MILP and LP still reserve b per unit. That is
+conservative: the schedule is feasible, just possibly late by the padding. The padding is reported
+per level, so a costly padding choice is visible.
+
+### 5.6 Fixed-size collectives through the same call
+
+`build_demand_spec(ALLTOALL | ALLGATHER | ...)` becomes a generator of `IdentityDemand`.
+* **ALLTOALL** is `ALLTOALLV` with a uniform matrix, `num_chunks` chunks per pair.
+  `_scale_alltoall_num_chunks` and the hierarchical pre-scaling at scheduler.py:409 are deleted:
+  `num_chunks` means chunks per pair everywhere, and the layout builds the axis.
+* **ALLGATHER** is `ALLGATHERV` with uniform counts.
+* **GATHER, BROADCAST, REDUCE** stay closed-form generators, but return `IdentityDemand`.
+
+This is rev 1's optional P6, now required. One call path means one demand type, and the layout's
+uniform addresses equal today's (§6.2), which is what makes the switch provable (T5, T6).
+
+## 6. `DemandLayout`: shared by solver and ncclize
+
+New module **`teccl/solvers/demand_layout.py`**, depending on numpy only, because ncclize imports it.
+
+```python
+@dataclass(frozen=True)
+class DemandLayout:
+    kind: str                       # "alltoallv" | "allgatherv" | "reduce_scatterv"
+    ranks: Tuple[int, ...]          # rank -> topology node id (§3.3)
+    chunk_bytes: int
+    counts: Tuple                   # chunks: P x P (A2AV) or length P (AGV/RSV)
+    fill_bytes: Tuple               # bytes actually requested per block (<= counts * chunk_bytes)
+
+    def send_chunks(self, r), recv_chunks(self, r)
+    def sdispl(self, s, t), rdispl(self, t, s)
+    def width(self)                           # W = max_r send_chunks(r)
+    def destinations(self, s, ci)             # ranks; () for padding or diagonal slots
+    def address(self, s, ci)                  # §6.2
+    def tensor(self, num_nodes)               # demand[node][node][W], int32
+    def to_json(self), from_json(d)           # schedule section "12-Demand"
+```
+
+### 6.1 Identities are send-buffer offsets
+
+The solver's chunk index for source s is the chunk's offset in s's send buffer, diagonal block
+included.
+* **A2AV:** `ci` in `[sdispl(s,t), sdispl(s,t) + C[s][t])` is wanted by t (when t != s).
+* **AGV:** `ci < c[s]` is wanted by every other rank.
+* **RSV:** the AGV tensor with `combining=True`, through `reduction.py`.
+
+Labels are therefore source-local. `flat_schedule._chunk_label`'s `dst_major` is false for every
+v-name, and sub-chunk refinement keeps writing `ci * Q + j`. `chunk_symmetry_breaking`'s
+"identical demand columns" are exactly the chunks of one (s, t) block.
+
+### 6.2 Addresses: concatenated receive buffers
+
+For A2AV, with `A_t = sum over t' < t of recv_chunks(t')`:
+
+```
+address(s, ci) = A_t + rdispl(t, s) + (ci - sdispl(s, t))      (t = the block ci falls in)
+```
+
+For AGV and RSV: `address(s, ci) = sum over s' < s of c[s'] + ci`.
+
+**Why this ordering.** ncclize assigns buffer slots by sorting addresses
+(taccl_ncclize.py:866-881). With this addressing:
+* each sender's sorted addresses come out in `sdispls` order;
+* each receiver's come out in `rdispls` order;
+* `chunk_up(F)`, which maps `a -> a*F + i`, preserves both.
+
+**Regression anchors.** A uniform matrix gives `(t*P + s)*S + j`, exactly
+`alltoall(P).chunk_up(S)`. Uniform AGV gives `s*S + j`, exactly `allgather(P).chunk_up(S)`.
+`__post_init__` asserts the two sort-order properties.
+
+### 6.3 Solve-side plumbing
+
+* `resolve_layout(instance, topology)` is pure and recomputed per call (P² work).
+* Both formulations write `"12-Demand": layout.to_json() | {"refinement": 1, "report": ...}`.
+  `flat_schedule.serialize` writes `"refinement": Q`, which ncclize needs.
+* **MILP dead slots** (padding past `send_chunks`, and the diagonal): give their flows `ub=0` in
+  `initialize_variables`. Iterate only live slots if build time shows it matters.
+
+## 7. Lowering to XML for simulation
+
+Decision O1: the output stays MSCCL-style XML, consumed by the simulator.
+
+### 7.1 Parsing
+
+* **`detect_collective`** returns the v-names; a v-schedule must carry `12-Demand`.
+* **The three decoders** gain a **layout** addressing mode:
+
+```python
+Q, F = demand["refinement"], demand["refinement"] * M          # M from _compute_subdivision
+def chunk_id(origin_raw, label, piece=0):
+    ci, j = divmod(label, Q)
+    return layout.address(rank_of[origin_raw], ci) * F + j * M + piece
+```
+
+* Participants come from `layout.ranks`.
+* The destination cross-check becomes `rank_of[dst_raw] in layout.destinations(...)`.
+
+### 7.2 The collective
+
+`taccl_collectives.from_layout(num_nodes, layout, rank_map)` calls `build_collective` with explicit
+conditions per base chunk:
+* precondition = the source rank;
+* postcondition = the destination ranks, plus the source for its diagonal or in-place block;
+* the number of base chunks is `sum(counts)`;
+* then `.chunk_up(F)`.
+
+`check_implements` validates the schedule against this before anything is written. Partial
+participation needs nothing extra.
+
+### 7.3 XML
+
+* **`coll`** (B6): match the v-names first. Emit `coll="alltoallv"` with `inplace="0"`; AGV and
+  RSV keep their base collective's convention.
+* **Buffers:** `i_chunks`, `o_chunks` and copies per `<gpu>` now differ per rank. The format already
+  allows this. `nchunksperloop = max(max(i, o))`.
+* **`chunkbytes`** on `<algo>`: the bytes of one XML chunk, `unit_bytes / F`. **Simulator
+  requirement:** take bytes per chunk from `chunkbytes` when present, instead of buffer size /
+  `nchunksperloop`. Without the attribute it behaves as today, so fixed-size XMLs are unaffected.
+* **Sidecar** `<xml>.layout.json`: ranks, per-rank `sendcounts / sdispls / recvcounts / rdispls` in
+  chunks and bytes, plus padding. Used for replay and for inspection.
+* **Padding is simulated as sent**, because ops move whole chunks. That is the honest cost; it is
+  reported (§8).
+* **Ops are unchanged:** pacing gates, rates, port split, multicast `10-Sends` and the switch JSON.
+
+### 7.4 Verification
+
+`verify_ncclize`'s executor gets a layout postcondition that does not trust ncclize's own
+collective. For A2AV, output slot `(rdispl(t,s) + k) * F + i` at rank t must hold exactly
+`{(s, 'i', (sdispl(s,t) + k) * F + i): 1}`. AGV gets the analogous check.
+
+## 8. Reporting
+
+**Bandwidth** for v-collectives uses nccl-tests' definition, so the two are comparable:
+
+```
+algbw = max_r max(send_bytes_r, recv_bytes_r) / T      (requested bytes, diagonal included)
+busbw = algbw * (P - 1) / P
+```
+
+This replaces the per-GPU-payload formula (B4) in lp_formulation.py:1303, milp_formulation.py:1952
+and flat_schedule.py:353.
+
+**`ChunkScale`** carries `requested_bytes` and `padded_bytes` totals instead of `num_chunks` per
+fine GPU. `assert_conserves` checks: requested bytes are equal at every level, and padded bytes are
+at least requested.
+
+**`12-Demand.report`:**
+* padding bytes and fraction, per root and per level;
+* `max_send_bytes` and `max_recv_bytes`, with the ranks that attain them;
+* the identity count;
+* the symmetry group order found;
+* `lower_bound_s`: the per-GPU fluid bound
+  `max_g max(out_bytes_g / out_cap_g, in_bytes_g / in_cap_g)`, diagonal excluded.
+  `milp_pipeline_check.lower_bound` gives the tighter cut bound.
+
+**Feasible search** (B5): replace `num_chunks * len(capacity) / 2` with
+`max_r max(send_chunks_r, recv_chunks_r)` when a layout is present.
+
+## 9. Reductions
+
+`REDUCE_SCATTERV` enters the dual once, in `TECCLSolver`, exactly as REDUCE_SCATTER does: the AGV
+tensor with `combining=True`, `DUAL_NAME["reduce_scatterv"] = "allgatherv"`. The levels inherit
+`reduction_dual`.
+
+ncclize needs a reduce-scatter builder from the layout, mirroring `reduce_scatter(N)` with
+per-owner shard sizes. Check it against `reduction_ncclize_test.py` first.
+
+## 10. Symmetry under skew
+
+Nothing is built here; this is measured.
+* **An arbitrary matrix has no symmetry,** so the pod256 speedups (makespan 704 s -> 1.8 s, LP
+  99 s -> 36 s) do not carry over.
+* **`nccl_spread` is circulant.** The whole-host rotation (shift by GPUs per host) survives on rail
+  and pod; single-GPU shifts are not automorphisms.
+* **`rccl_rotated`** keeps only shifts with `2k ≡ 0 (mod P)`.
+* **`moe_expected` with contiguous placement and the `spread` hot order** has no symmetry in
+  general. With uniform popularity it is the uniform matrix.
+* **Reporting:** the group order is part of the report (§8).
+
+## 11. Test-case suite (decision O4: predicted matrices first)
+
+`teccl/examples/a2av_suite/gen_inputs.py` writes one input JSON per (topology, pattern) pair.
+
+**Topologies:**
+* `mini_2gpu_*` and `star` (flat smoke);
+* HeteroTaperedCluster (4/4/6 GPUs, hierarchical);
+* SyCCL A100 32-GPU;
+* rail and pod subsets at 64 GPUs. 256 GPUs runs on the remote, not the laptop.
+
+| # | pattern | source | what it stresses |
+|---|---|---|---|
+| 1 | uniform | `matrix` (all S) | must equal ALLTOALL (T4); the baseline |
+| 2 | spread 0.5 and 1.0 | `nccl_spread` | distance skew; keeps the host-rotation symmetry |
+| 3 | rotated | `rccl_rotated` | rank-pair skew, little symmetry |
+| 4 | hot receiver (incast) | `matrix`: one column x8 | one GPU's ingress is the bound; does the solver use every path into it |
+| 5 | hot sender | `matrix`: one row x8 | egress-bound |
+| 6 | locality skew | block matrix: intra-host x4 / inter-host x4 | NVSwitch-bound vs network-bound |
+| 7 | sparse permutation | each rank to one peer | point-to-point, maximal path choice |
+| 8 | MoE expected, uniform popularity | `moe_expected` (alpha 0) | sanity: equals #1 scaled |
+| 9 | MoE expected, alpha 0.8 / 1.2, hot experts spread | `moe_expected` | realistic skew |
+| 10 | MoE expected, alpha 1.2, hot experts packed | `moe_expected` | one hot rank: the worst case EPLB exists to fix |
+
+**Per run, report:**
+* makespan vs `lower_bound_s`;
+* algbw / busbw;
+* padding;
+* solve time and model size;
+* the symmetry group order;
+* for hierarchical runs, the chosen unit per level.
+
+**Policy sweep.** For patterns 2, 9 and 10, sweep the level chunk policy:
+* `"holder"` / exact;
+* `{"gcd_multiple": 2}` and `{"gcd_multiple": 4}` / ceil;
+* `"fine"`.
+
+This shows the bundling trade-off (model size vs padding vs makespan).
+
+## 12. Decisions and open questions
+
+Decided 2026-12-23:
+* **O1.** XML for simulation. `chunkbytes` + per-rank buffers + sidecar (§7.3). The simulator must
+  read `chunkbytes`.
+* **O3.** Bundling keeps every gcd-multiple: an int b or `{"gcd_multiple": k}`, `exact` (b divides
+  the classes, as today) or `ceil` (padded last unit). The same `ChunkPolicy` serves the root's
+  bytes -> chunks (§5.3).
+* **O4.** Predicted matrices first (`moe_expected`, §4.3) and the suite of §11. Per-iteration
+  re-solving is out of scope for now.
+* **Structure.** A coarse level is a recursive `solve_demand` call with an `IdentityDemand`, through
+  the same quantizer and formulation path as the user's solve (§5).
+
+Open:
+* **O5. Dense tensor size.** `n x n x W` int32 is about 370 MB at n = 300, W = 1024. Sparse
+  identities are the long-term fix, shared with lp_dense_flow_cube_oom.
+* **O6. Rank order.** A custom rank -> GPU permutation for placement studies.
+* **O7. Benchmark parity.** How rccl-tests derives `count` from `-b`; how nccl-tests rounds under
+  `MATRIX_SCALE`.
+* **O8. LP root as identity resolution.** The flat LP's per-chunk split (`account_for_consume`) and
+  the hierarchy's step A do the same job (aggregate flow -> identities). Merging them would make the
+  flat LP root accept the weighted slot too. Not needed for this design; worth doing once P1 has
+  landed.
+* **O9. Padding-aware coarse capacity.** Under `ceil`, a coarse level reserves a full unit for a
+  partial one. Charging the true fill would need weighted MILP chunks. Only pursue it if the §11
+  sweep shows padding costs makespan.
+
+## 13. Phases
+
+| Phase | Content | Done when |
+|---|---|---|
+| **P0** | §3 active/passive input | tests 3.5; 256-GPU subset inputs regenerated with active lists solve identically |
+| **P1** (refactor, no behaviour change) | `solve_demand`, `IdentityDemand`, `ChunkPolicy` + `quantize` (exact only), `Topology.set_chunk_bytes`, `_solve_recursive` calls `solve_demand`; delete `gurobi_level_solver`, `demand_override`, `num_chunks = 1`, `set_level_chunk` / `rescale_level` / `level_chunk_units` | T1, T2: every example schedule (flat and hierarchical, LP and MILP, rail / hetero / pod / NestedCluster) produces an identical schedule JSON, or identical objective + XML where Gurobi order differs |
+| **P2** | `DemandLayout`; ALLTOALL / ALLGATHER as uniform layouts (§5.6); delete `_scale_alltoall_num_chunks` and the dst-major branches | T4-T6: every ALLTOALL / ALLGATHER example's XML is byte-identical to before (they keep their own `coll`) |
+| **P3** | v-input: enum, `DemandInput`, generators incl. `moe_expected`, root `ceil`, `12-Demand`, reporting, replay file, MILP dead-slot `ub=0` | T3, T7; flat LP and MILP solve suite patterns 1-10 on mini / star |
+| **P4** | ncclize layout mode, `from_layout`, `coll` fix, `chunkbytes` + sidecar, verify postcondition | T8; the simulator reads `chunkbytes` |
+| **P5** | Levels: `ceil` + gcd-multiple (MILP per-column fill, LP slack check), `level_chunking` input | T9, T10; §11 policy sweep on HeteroTaperedCluster |
+| **P6** | ALLGATHERV, REDUCE_SCATTERV | T11 |
+| **P7** | `source: "identities"` (MoE dedup dispatch = sparse multicast, combine = sparse reduction), explicit buffer index maps in `taccl_ncclize` | a dedup-dispatch example lowers and verifies |
+
+P1 comes before any feature so that the v-collectives land on one path, and so that a behaviour
+change in the refactor cannot hide behind a feature change.
+
+## 14. Tests
+
+* **T1. Quantizer equivalence.** For every exact policy, on rail, hetero and pod:
+  * `quantize` gives today's `g` (LP levels: `level_chunk_units`; MILP levels:
+    `coarsify_demand_preserving.b`);
+  * the tensors are identical;
+  * the rescaled capacities are identical.
+* **T2. Refactor regression.** All example inputs before and after P1; see the P1 row.
+* **T3. Generators.** `nccl_spread` (0, 0.5, 1), `rccl_rotated` and `moe_expected` (alpha 0
+  equals uniform; a hand-computed 4-rank, 8-expert case) against hand-computed matrices.
+* **T4. Uniform A2AV == ALLTOALL** at the solver: the same aggregated demand and the same LP
+  objective.
+* **T5. Lowering equivalence.** An existing ALLTOALL schedule, relabelled into layout form, gives
+  byte-identical XML. The same for ALLGATHER.
+* **T6. Address anchors** (§6.2).
+* **T7. Root `ceil`.** Padding equals the hand count; no non-zero entry becomes 0;
+  `max_identities` is honoured; `exact` names the offender.
+* **T8. End to end, flat.** Suite patterns on mini / star / small DSL, LP and MILP:
+  `check_implements`, the `verify_ncclize` FIFO and deadlock checks, the layout postcondition.
+* **T9. Padded LP level.** A hetero A2AV with `{"gcd_multiple": 2}` / ceil: step A places every
+  identity, empty pieces are dropped, and the stitch checks pass.
+* **T10. Padded MILP level.** The same through `milp_routing`: the per-column fill is honoured, the
+  placement MIP is feasible, and T8's checks pass.
+* **T11. AGV / RSV.** Uneven shards on a 2-host topology; RSV is checked by the reduction verifier.
+
+## 15. Files
+
+New:
+* `teccl/solve.py`: `solve_demand`, `SolveContext`, `SolveResult`
+* `teccl/solvers/quantize.py`: `ChunkPolicy`, `quantize`, `Quantized`
+* `teccl/solvers/demand_input.py`
+* `teccl/solvers/demand_layout.py`
+* `teccl/examples/a2av_suite/gen_inputs.py`
+* Tests: `teccl/topologies/participation_test.py`, `teccl/solvers/quantize_test.py`,
+  `teccl/solvers/demand_layout_test.py`, `teccl/ncclize/vcollective_test.py`
+
+Changed:
+* `input_data.py`: enum, `active_node_indices`, `InstanceParams.demand`, `level_chunking`
+* `cli/solve.py`
+* `topologies/topology.py`: §3.2, `set_chunk_bytes`
+* `topologies/dsl_topology.py`
+* `solvers/demand.py`: `IdentityDemand`, generators return it
+* `solvers/base_formulation.py`: takes the demand as an argument instead of calling
+  `resolve_demand`
+* `scheduler.py`: `TECCLSolver` delegates to `solve_demand`; delete a2a scaling;
+  `solve_on_topology` becomes a wrapper
+* `hierarchy/solve.py`: `_solve_recursive` -> `solve_demand`; delete `gurobi_level_solver`
+* `hierarchy/abstract.py`: delete `set_level_chunk` / `rescale_level` / `level_chunk_units` /
+  `rescale_demand`; `CoarseTopology.rescale_to_chunk` moves to the base class
+* `hierarchy/milp_routing.py`: unit from `quantize`, per-column fill
+* `hierarchy/scale.py`: bytes totals
+* `hierarchy/flat_schedule.py`: `12-Demand` with Q, bandwidth
+* `solvers/lp_formulation.py`, `solvers/milp_formulation.py`: `12-Demand`, bandwidth, dead slots
+* `ncclize/teccl_ncclize.py`, `ncclize/taccl_collectives.py`, `ncclize/taccl_ncclize.py`,
+  `ncclize/verify_ncclize.py`: §7
+* `reduction.py`: `DUAL_NAME`
+* `examples/moe_subsets/gen_moe_subset_inputs.py`
+
+## References
+
+* NVIDIA nccl-tests `src/alltoallv.cu` (spread pattern, matrix-file mode, max-rank bandwidth).
+  https://github.com/NVIDIA/nccl-tests
+* ROCm rccl-tests `src/alltoallv.cu` (rotated pattern, `ncclAllToAllv`).
+  https://github.com/ROCm/rccl-tests
+* MPI `MPI_Alltoallv` (`sendcounts / sdispls / recvcounts / rdispls`).
+
+## 16. As built: P0 and P1 (2026-12-23)
+
+**P0, participation input** (`TopologyParams.active_node_indices`):
+* Resolved in `Topology._resolve_participation`, called where `passive_indices` used to be set.
+  `active_indices` is now always set.
+* `expand_index_list` handles `"lo-hi"` ranges; `validated_gpu_list` rejects switches, out-of-range
+  ids and repeats. Both live in topologies/topology.py.
+* **Stricter than before:** `passive_node_indices` is now validated the same way. A passive list
+  naming an out-of-range id or a repeat used to be accepted silently.
+* `DslTopology` refuses an active GPU that the file declares `passive=1`.
+* `"0-Participants"` is written by the LP, the MILP and the stitch; reductions inherit it from
+  their dual.
+* Test: `teccl/topologies/participation_test.py`.
+
+**P1, one solve entry + one quantizer.** It differs from §5 in three deliberate ways, each smaller
+than planned:
+* **No new `teccl/solve.py`.** The shared formulation entry is the existing
+  `scheduler.solve_on_topology(user_input, topology, demand, epoch_search_chunks)`.
+  * The user's solve (`TECCLSolver.__init__`) and every level (`hierarchy.solve.gurobi_level_solver`)
+    hand it an explicit `Demand`.
+  * `TECCLSolver` keeps the demand (`self.demand`), and `get_solver` gives it to every formulation
+    it builds, including those of the feasible and iterative epoch searches.
+  * `BaseFormulation(user_input, topology, demand=None)` falls back to `resolve_demand` only when
+    constructed on its own.
+  * `topology.demand_override` is gone. So are `_scale_alltoall_num_chunks`, the hierarchical
+    a2a pre-scaling, and the `num_chunks = 1` override.
+  * AllToAll's per-pair scaling lives in one place: `demand.chunk_axis`, via `requested_demand`.
+* **`quantize` lives in `teccl/solvers/quantize.py`.** It covers `ChunkPolicy` ("fine" | "holder" |
+  "cell" | int; exact rounding only), `CollapsedDemand`, `Quantized` and `apply_unit`.
+  * The user's solve calls it with `ChunkPolicy("fine")`, which is a no-op until P3.
+  * `_solve_recursive` calls it with `level_chunk_policy(ctx, depth, milp)`, before
+    `solve_flat`. That order is needed because a closed-form (crossbar) level needs the unit and
+    no formulation.
+  * `abstract.rescale_level` now delegates to `apply_unit`. `set_level_chunk`,
+    `level_chunk_units`, `rescale_demand` and `coarsify_demand_preserving` stay as the building
+    blocks `quantize` composes; tests and drivers still call them directly.
+* **The level's feasible-time search keeps its old size.** It was 1 chunk per (source,
+  destination), set before by mutating `num_chunks`. It is now passed explicitly as
+  `epoch_search_chunks=1`. Deriving it from the demand (B5) would change a MILP level's search
+  start, so that waits for P3.
+* **`Topology.set_chunk_bytes` and moving `rescale_to_chunk` to the base class are deferred to
+  P3**, the first phase where a fine topology changes unit.
+* **Side effect:** the hierarchical root demand now uses `instance.root` (it used to default to
+  0). Only a rooted collective solved hierarchically with root != 0 changes.
+* Test: `teccl/solvers/quantize_test.py`, which checks quantize against set_level_chunk,
+  coarsify_demand_preserving and rescale_level on 4 topologies x 2 collectives.

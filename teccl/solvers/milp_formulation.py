@@ -38,8 +38,8 @@ class MILPFormulation(BaseFormulation):
     # LEXICOGRAPHIC is solved one tier at a time (teccl/solvers/lexicographic.py).
     SEQUENTIAL_LEXICOGRAPHIC = True
 
-    def __init__(self, user_input: UserInputParams, topology: Topology) -> None:
-        super().__init__(user_input, topology)
+    def __init__(self, user_input: UserInputParams, topology: Topology, demand=None) -> None:
+        super().__init__(user_input, topology, demand)
         # The chunk-level integer program is demand-tensor driven and never branches on the
         # collective: it just satisfies self.demand, which teccl.solvers.demand builds per
         # collective. The solver/log/model labels follow the collective actually being solved,
@@ -1938,6 +1938,7 @@ class MILPFormulation(BaseFormulation):
         # because the two are independent axes downstream (teccl_ncclize.is_lp_format) and the
         # structural nested-vs-flat sniff is only a fallback for schedules predating the field.
         flows_str_info["0-Collective"] = self.collective_name
+        self.write_participants(flows_str_info)
         flows_str_info["0-Formulation"] = "MILP"
         if self.demand_spec.root is not None:
             flows_str_info["0-Root"] = self.demand_spec.root

@@ -118,14 +118,14 @@ def test_trace():
     from milp_trace_test import FANOUT_BUF, FANOUT_FLOWS, FANOUT_MET, _hetero_coarse, _replay
 
     # The fan-out fixture: B -> T0 (3) once, then T0 -> C and T0 -> T1 (4) -> A in the same epoch.
-    coarse = _hetero_coarse()
+    coarse, demand = _hetero_coarse()
     coarse.programmable_switch_indices = [3, 4]
-    both = _replay(coarse, True, FANOUT_FLOWS, FANOUT_MET, FANOUT_BUF)
+    both = _replay((coarse, demand), True, FANOUT_FLOWS, FANOUT_MET, FANOUT_BUF)
     assert both.untraced_demands == [] and len(both.per_demand_paths) == 2, both.untraced_demands
 
-    coarse = _hetero_coarse()
+    coarse, demand = _hetero_coarse()
     coarse.programmable_switch_indices = [4]          # T0 self-routing: it cannot replicate
-    one = _replay(coarse, True, FANOUT_FLOWS, FANOUT_MET, FANOUT_BUF)
+    one = _replay((coarse, demand), True, FANOUT_FLOWS, FANOUT_MET, FANOUT_BUF)
     assert len(one.per_demand_paths) == 1 and len(one.untraced_demands) == 1, (
         f"a non-programmable T0 forwards ONE copy per copy received: {one.per_demand_paths}, "
         f"untraced {one.untraced_demands}")

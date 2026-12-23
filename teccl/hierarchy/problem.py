@@ -23,8 +23,8 @@ the sole owner of the correspondence. `LevelDemand.local_to_global` carries it o
 (`reconstruct.build_child_problems`) already emits, and it is strictly richer: it carries the global
 identity, the hard/soft kind, and the deadline that decides the band. The dense `demand[s][t][c]`
 tensor is a LAZY ADAPTER (`LevelDemand.from_demands`), built only on the two branches that actually
-need one -- a child solved by a real formulation (which wants `topology.demand_override`) and a
-child that recurses further (`coarsify_demand` takes a tensor).
+need one -- a child that is quantized for a real formulation (quantize reads the identities through
+it) and a child that recurses further (`coarsify_demand` takes a tensor).
 """
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Sequence, Tuple
