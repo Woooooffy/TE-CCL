@@ -37,8 +37,8 @@ in a pass environment the log does not show, and its last pass hung in concurren
        - a stop the moment an incumbent reaches the tier's FLOOR (BestObjStop), its value with
          every variable at the bound its coefficient prefers (bound_floor): a true lower bound,
          so a schedule there is optimal. For a COST tier (no negative coefficient: switch_chain)
-         it is 0; for makespan it is -(num_epochs - ingress_earliest_epoch), because the
-         indicators the ingress count rules out are fixed at 0 (makespan_tier);
+         it is 0; for makespan it is -(num_epochs - makespan_lower_bound), because the
+         indicators the link counts rule out are fixed at 0 (makespan_tier);
        - a PURE-FEASIBILITY makespan solve (feasibility_tier: the earliest finish epoch is the
          horizon's last, so every schedule is at the floor and the first one found is optimal)
          gives the NoRel search NOREL_SHARE_OF_LIMIT of its limit and turns cuts off. Its bound
@@ -46,7 +46,7 @@ in a pass environment the log does not show, and its last pass hung in concurren
          15 of 16) the root cut loop took 5.6 h (barrier root) and 4.4 h (dual simplex root) of a
          6 h run with no incumbent, while the 600 s NoRel search was still cutting its phase-1
          infeasibility (781 -> 230) when its budget ran out;
-       - a makespan solve with ROOM ABOVE ITS FLOOR (the horizon runs past the ingress count's
+       - a makespan solve with ROOM ABOVE ITS FLOOR (the horizon runs past the link counts'
          earliest finish, so schedules of several lengths exist) searches in two steps
          (_first_schedule_then_branch): first the NoRel search, with NOREL_SHARE_OF_LIMIT of the
          limit, until its first schedule; then, from that schedule, the root LP, cuts and
@@ -185,7 +185,9 @@ def solve_lexicographic(f) -> int:
     floor = bound_floor(model, expr)
     two_step = earliest is not None and not feasibility and not probe
     head = (f"lexicographic: tier 1 ({name})"
-            + (f", earliest finish epoch {earliest} by ingress count" if earliest else "")
+            + (f", earliest finish epoch {earliest} by link counts "
+               f"(ingress {f.makespan_bound_counts[0]}, egress {f.makespan_bound_counts[1]})"
+               if earliest else "")
             + (" = the horizon's last, so a pure feasibility search" if feasibility else ""))
 
     def tier_params(budget: float, m: Optional[gp.Model] = None,
@@ -495,7 +497,7 @@ def epoch_probe(model: gp.Model) -> bool:
 
 
 def feasibility_tier(f) -> bool:
-    """Whether f's makespan tier is pure feasibility: the ingress count puts the earliest finish at
+    """Whether f's makespan tier is pure feasibility: the link counts put the earliest finish at
     the horizon's last epoch, so the tier's only indicator left is the last one, which dest_final
     lets every schedule set to 1. Every schedule is then at the floor, -1."""
     earliest = getattr(f, "makespan_earliest", None)

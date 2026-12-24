@@ -246,7 +246,7 @@ class BaseFormulation(ABC):
             the LP has no tier 0.
 
             earliest: the first epoch by whose end every demand can possibly be met (the MILP's
-            ingress_earliest_epoch). The indicators of the epochs before it are fixed at 0 (upper
+            makespan_lower_bound). The indicators of the epochs before it are fixed at 0 (upper
             bound 0, no rows), which only states what every schedule already satisfies; the tier's
             lower bound from variable bounds is then -(num_epochs - earliest)
             (lexicographic.bound_floor).

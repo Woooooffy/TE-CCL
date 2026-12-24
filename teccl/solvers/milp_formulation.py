@@ -1301,11 +1301,16 @@ class MILPFormulation(BaseFormulation):
         logging.debug(f'Finished adding objective in {time.time() - start}')
         return objective
 
-    def ingress_landing_bound(self, j: int, d: int, k: int) -> float:
+    def link_arrival_bound(self, j: int, d: int, k: int) -> float:
         """
-            At most how many chunks link (j, d) can land in non-switch d's buffer by the END of
-            epoch k (so that total_demand_sat[.][d][.][k] can read them), read off the model's own
-            capacity rows; math.inf when this method cannot bound it.
+            At most how many chunks can cross link (j, d) and have ARRIVED by the END of epoch k,
+            read off the model's own capacity rows; math.inf when this method cannot bound it.
+
+            It bounds both ends of a link (makespan_lower_bound): the chunks a destination d can
+            have received over (j, d) by the end of k, and the chunks a source j can have pushed
+            over (j, d) early enough to be delivered anywhere by the end of k -- a traversal that
+            leaves over (j, d) reaches its destination no earlier than it reaches d, and its pace
+            class is at least (j, d)'s own beta, so the window below is necessary for both.
 
             A send started in epoch t lands by the end of t + alpha + beta (the buffer recurrence
             reads an unpaced send at t + alpha + 1 + beta; a paced one by _paced_landing), so the
@@ -1352,51 +1357,76 @@ class MILPFormulation(BaseFormulation):
                                 self.user_input.gurobi.feasibility_tol)
         return math.ceil((last_start + 1) / (beta + 1)) * per_window
 
-    def ingress_earliest_epoch(self) -> int:
+    def makespan_lower_bound(self) -> int:
         """
-            The first epoch k by the end of which every demand COULD be met, by counting each
-            destination's ingress: d needs every chunk it demands to land in its buffer, each
-            landing comes over one of d's in-links, and ingress_landing_bound caps what an in-link
-            can land by the end of k. If even all of d's in-links together land fewer chunks than
-            d demands, no schedule meets d's demand by k, so all_met[k] is 0 in every schedule.
+            The first epoch k by the end of which every demand COULD be met, by counting chunks
+            through each GPU's links (link_arrival_bound caps what one link can carry by the end
+            of k). Two counts, and the bound is the later of them:
+
+              ingress  a destination d must receive every chunk it demands, each over one of its
+                       in-links;
+              egress   a source s must send every chunk it owns, each at least once (a switch may
+                       copy it later; it leaves s once), over one of its out-links, in time to be
+                       delivered.
+
+            If even all of a node's links together carry fewer chunks than it needs by k, no
+            schedule meets every demand by k, so all_met[k] is 0 in every schedule.
 
             Exact, not a heuristic: makespan_tier fixes all_met[k] = 0 only for k before this epoch,
             which removes no schedule. What it removes is the LP relaxation's partial credit: with
             continuous met indicators the relaxation lands a fraction of every chunk each epoch and
             scores those epochs as partly done. On pod_tapered_256gpu b2 (SLOWEST_LINK, 16 epochs)
-            a host takes in 8 bundles per epoch against the 124 it needs, so this returns 15 and the
-            makespan tier is the constant -1 -- a pure feasibility problem, where the root LP gave
-            -8.742 (= 1 + 8 * 120 / 124) against that -1.
+            a host takes in 8 bundles per epoch against the 124 it needs, so the ingress count is 15
+            and the makespan tier is the constant -1 -- a pure feasibility problem, where the root
+            LP gave -8.742 (= 1 + 8 * 120 / 124) against that -1. The egress count is what a hot
+            SENDER needs: on a 3-GPU star where GPU 0 sends 16 chunks to each peer over one link,
+            each peer receives only 18 (ingress count 17), GPU 0 must send 32 (egress count 31).
 
-            Duplicate deliveries only use more capacity, so they do not weaken the count. A
-            destination with an in-link that cannot be bounded is skipped, and the result is capped
-            at the last epoch: a demand that cannot be met even there is infeasible anyway
-            (dest_final), and the tier keeps its last indicator.
+            Duplicate deliveries only use more capacity, so they do not weaken either count. A link
+            that cannot be bounded counts as unbounded. The result is capped at the last epoch.
+
+            When some node's links cannot carry what it needs even by the end of the last epoch,
+            no schedule meets every demand inside the horizon (dest_final), and
+            horizon_too_short is set: encode_problem then states that as an infeasible row, so a
+            horizon the count already rules out -- most feasible-time probes below the answer --
+            is refused in presolve instead of by branch and bound. Sets makespan_bound_counts =
+            (ingress, egress) and horizon_too_short.
         """
-        earliest = 0
+        last = self.num_epochs - 1
+
+        def first_epoch(need: int, links: List[Tuple[int, int]]) -> Optional[int]:
+            """The first k whose links carry `need` by its end; None if not even the last."""
+            for k in range(self.num_epochs):
+                if sum(self.link_arrival_bound(i, j, k) for i, j in links) >= need:
+                    return k
+            return None
+
+        cap = self.topology.capacity
+        counts = {"ingress": [], "egress": []}
         for d in self.nodes:
             if d in self.topology.switch_indices:
                 continue
-            need = sum(1 for s, c in self.identities
-                       if s != d and self.demand[s][d][c])
-            if need == 0:
-                continue
-            in_nbrs = [j for j in self.nodes if self.topology.capacity[j][d] > 0]
-            k = 0
-            while k < self.num_epochs - 1:
-                landed = sum(self.ingress_landing_bound(j, d, k) for j in in_nbrs)
-                if landed >= need:
-                    break
-                k += 1
-            earliest = max(earliest, k)
-        return earliest
+            need = sum(1 for s, c in self.identities if s != d and self.demand[s][d][c])
+            if need:
+                counts["ingress"].append(first_epoch(
+                    need, [(j, d) for j in self.nodes if cap[j][d] > 0]))
+        for s in self.sources:
+            need = len(self.live_chunks[s])
+            if need:
+                counts["egress"].append(first_epoch(
+                    need, [(s, j) for j in self.nodes if cap[s][j] > 0]))
+        self.horizon_too_short = any(k is None for ks in counts.values() for k in ks)
+        ingress, egress = (max((last if k is None else k for k in counts[side]), default=0)
+                           for side in ("ingress", "egress"))
+        self.makespan_bound_counts = (ingress, egress)
+        return max(ingress, egress)
 
     def hierarchical_objective_tiers(self) -> List[Tuple[str, gp.LinExpr, float]]:
         """
         The tiers of ObjectiveType.LEXICOGRAPHIC (highest priority first):
 
           tier 0, makespan:     the epoch by which every demand is met (makespan_tier), with the
-                                epochs before ingress_earliest_epoch fixed as not done.
+                                epochs before makespan_lower_bound fixed as not done.
           tier 1, host_relay:   unless InstanceParams.reduce_relay is off: flow leaving a host for
                                 a chunk that did not originate there, one unit per forwarding send
                                 (a send a switch copies is still one).
@@ -1441,7 +1471,8 @@ class MILPFormulation(BaseFormulation):
         instance = self.user_input.instance
         demanded = [(s, d, c) for s in self.sources for d in self.nodes for c in self.live_chunks[s]
                     if self.demand[s][d][c]]
-        self.makespan_earliest = self.ingress_earliest_epoch()
+        if not hasattr(self, "makespan_earliest"):
+            self.makespan_earliest = self.makespan_lower_bound()
         makespan = self.makespan_tier(
             lambda k: (self.total_demand_sat[s][d][c][k] for s, d, c in demanded),
             earliest=self.makespan_earliest)
@@ -1469,6 +1500,14 @@ class MILPFormulation(BaseFormulation):
         setup_start = time.time()
         self.model = gp.Model(self.solver_name, env=get_gurobi_env())
         self.initialize_variables()
+        # The link counts (makespan_lower_bound): the makespan tier's floor, and a proof that the
+        # horizon is too short when even its last epoch cannot carry some node's chunks.
+        self.makespan_earliest = self.makespan_lower_bound()
+        if getattr(self, "horizon_too_short", False):
+            logging.info(f"{self.num_epochs} epochs of {self.epoch_duration} s cannot carry every "
+                         f"chunk through its node's links (link counts {self.makespan_bound_counts}); "
+                         f"the model is infeasible")
+            self.model.addConstr(gp.LinExpr(0.0) >= 1, name="horizon_too_short_by_link_counts")
         self.destination_constraints()
         self.node_constraints()
         self.forward_dwell_constraints()

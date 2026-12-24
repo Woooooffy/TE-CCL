@@ -1023,7 +1023,29 @@ active GPUs) and mini8, patterns 1-10 (13 variants), LP everywhere and MILP on s
 half the base block. 54 of 61 solve within 300 s; every run without padding finishes exactly at its
 cut bound, the rest are above it by the padding (up to 37.5 %) and the epoch grid; where the MILP
 finishes it equals the LP. The 7 MILP time-outs are the larger chunk counts (27-84 chunks) and
-star's hot sender: the MILP's feasible-time probes have an ingress floor
-(`ingress_earliest_epoch`) but no egress one, so a hot SENDER's short horizons are proven
-infeasible by search while the mirrored hot receiver's are refused at once. Fixed collectives never
+star's hot sender. The hot sender's was the MILP's makespan floor counting only receivers: the
+final solve found the optimal schedule (epoch 31) in 2 s and spent the rest proving it against the
+ingress count's 17, while the mirrored hot receiver's ingress count was the true 31 and it stopped at
+once. (Not, as first written, the feasible-time probes: they took under 5 s.) Fixed collectives never
 had a lopsided sender to show it.
+
+**Makespan floor, ingress and egress (2026-12-24).** `ingress_earliest_epoch` /
+`ingress_landing_bound` are now `MILPFormulation.makespan_lower_bound` / `link_arrival_bound`: the
+same per-link bound read from both ends, and the floor is the later of the ingress count (what a
+destination must receive) and the egress count (every chunk a source owns leaves it at least once).
+Exact; the floor feeds makespan_tier, the tier's stop value and feasibility_tier, as before. The
+counts are now taken in `encode_problem` for every objective, and when some node's links cannot
+carry what it needs even by the last epoch (`horizon_too_short`), the model gets the row `0 >= 1`
+and presolve refuses it -- the feasible-time search's too-short probes no longer go to branch and
+bound (the hot sender's probe at 0.0195 s took 4 s before, and stalled behind the higher floor).
+Where neither change applies -- no egress count above the ingress count, no horizon the counts rule
+out; every fixed-collective test model and the 26 small MILP sample inputs scanned -- the model is
+unchanged. Test: `teccl/solvers/makespan_bound_test.py` (was ingress_bound_test): [6] the star hot
+sender, ingress 8, egress 15, finishes in epoch 15 at the floor; [7] 10 epochs of it are refused
+without branching. star_hot_send_milp: >300 s -> 9 s, makespan = LP = bound.
+
+**Still weak: per-node counts cannot see a shared port.** The six mini4 MILPs that time out are
+bounded by srv1's NIC, shared by two active GPUs behind a non-GPU node; per-GPU counts give 0 there
+(a GPU's 900 GB/s NVSwitch port), so the floor is trivial and the solve proves optimality by search.
+The fix is the report's cut bound in the model's own units: count over node SETS (cells / hosts, or
+every subset on a small graph) with link_arrival_bound on each boundary link. Not built.

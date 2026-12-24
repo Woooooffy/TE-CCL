@@ -1,7 +1,8 @@
 """
-The makespan tier's ingress bound (MILPFormulation.ingress_earliest_epoch): the epochs before the
-first one by whose end every destination's in-links could have landed all it demands are fixed as
-not done. The bound must be EXACT -- remove no schedule -- so on every lexicographic_test model:
+The makespan tier's lower bound (MILPFormulation.makespan_lower_bound): the epochs before the first
+one by whose end every destination's in-links could have landed all it demands (ingress) AND every
+source's out-links could have sent all it owns (egress) are fixed as not done. The bound must be
+EXACT -- remove no schedule -- so on every lexicographic_test model:
 
   [1] the earliest epoch is at most the epoch the solved schedule finishes in;
   [2] the makespan solve finishes in the same epoch with the bound as without it (bound forced 0);
@@ -11,11 +12,15 @@ not done. The bound must be EXACT -- remove no schedule -- so on every lexicogra
       and its solve gets NOREL_SHARE_OF_LIMIT of its limit as NoRel search and no cuts, while a
       later tier's solve gets cuts back.
   [5] an in-link with several pace classes and beta 0 is bounded too (rows summed, see
-      ingress_landing_bound): the FASTEST_LINK and reduce-scatter models get a nonzero bound.
+      link_arrival_bound): the FASTEST_LINK and reduce-scatter models get a nonzero bound.
+  [6] a hot SENDER (a 3-GPU star AllToAllV where GPU 0 sends 8x to each peer): the egress count is
+      the later one, the schedule finishes exactly there, and the makespan tier stops at its floor.
+  [7] a horizon the counts rule out (the same star, 10 epochs for GPU 0's 16 sends) is refused as
+      INFEASIBLE in presolve, the way the feasible-time search's short probes are.
 
 Models over the size-limited Gurobi license are SKIPPED (`source ~/gurobi.sh` first for all).
 Run from the repo root (in the teccl env):
-    python -m teccl.solvers.ingress_bound_test
+    python -m teccl.solvers.makespan_bound_test
 """
 import contextlib
 import io
@@ -26,12 +31,12 @@ from teccl.solvers.milp_formulation import MILPFormulation
 
 
 def _without_bound(build, **ui):
-    original = MILPFormulation.ingress_earliest_epoch
-    MILPFormulation.ingress_earliest_epoch = lambda self: 0
+    original = MILPFormulation.makespan_lower_bound
+    MILPFormulation.makespan_lower_bound = lambda self: 0
     try:
         return _solve(build, **ui)
     finally:
-        MILPFormulation.ingress_earliest_epoch = original
+        MILPFormulation.makespan_lower_bound = original
 
 
 def test_all():
@@ -47,7 +52,7 @@ def test_all():
         free = _without_bound(build, reduce_traffic=False, **ui)
         earliest = fixed.makespan_earliest
         finish = fixed.find_demand_satisfied_k()
-        assert earliest <= finish, f"{name}: ingress bound {earliest} past the finish {finish}"
+        assert earliest <= finish, f"{name}: makespan bound {earliest} past the finish {finish}"
         assert finish == free.find_demand_satisfied_k(), \
             f"{name}: the bound moved the finish epoch ({finish} vs " \
             f"{free.find_demand_satisfied_k()})"
@@ -62,7 +67,8 @@ def test_all():
         bound_used += earliest > 0
         if "pace classes" in name or "RS" in name:
             assert earliest > 0, f"{name}: its multi-class beta-0 in-links were not bounded"
-        print(f"  {name}: {fixed.num_epochs} epochs, ingress bound {earliest}, finishes in epoch "
+        print(f"  {name}: {fixed.num_epochs} epochs, makespan bound {earliest} (ingress, egress "
+              f"{fixed.makespan_bound_counts}), finishes in epoch "
               f"{finish} (same without the bound); makespan {_tiers(fixed)['makespan']:g}, "
               f"floor {floor}")
         ran += 1
@@ -104,8 +110,54 @@ def test_feasibility_tier():
           f"in epoch {f.find_demand_satisfied_k()}; tier-1 settings: {text}")
 
 
+def test_egress_bound():
+    import os
+    import tempfile
+
+    from teccl.input_data import (Collective, EpochType, Formulation, ObjectiveType,
+                                  TopologyParams, UserInputParams)
+    from teccl.scheduler import TECCLSolver
+
+    S = 62_500_000                                 # one chunk at the star's chunk_size
+    ui = UserInputParams()
+    ui.topology = TopologyParams(name="Star", chassis=1, chunk_size=0.0625)
+    ui.gurobi.log_file, ui.gurobi.log_to_console = "", 0
+    i = ui.instance
+    i.collective, i.formulation, i.switch_copy = Collective.ALLTOALLV, Formulation.MILP, False
+    i.demand = {"source": "matrix", "matrix": [[S, 8 * S, 8 * S], [S, S, S], [S, S, S]]}
+    i.epoch_type, i.epoch_duration, i.epoch_multiplier = EpochType.SLOWEST_LINK, -1, 1
+    i.num_epochs, i.objective_type, i.hierarchical = 24, ObjectiveType.LEXICOGRAPHIC, False
+    with tempfile.TemporaryDirectory() as d:
+        i.schedule_output_file = os.path.join(d, "s.json")
+        with contextlib.redirect_stdout(io.StringIO()):
+            solver = TECCLSolver(ui)
+            solver.solve()
+    f = solver.best_solver
+    ingress, egress = f.makespan_bound_counts
+    finish = f.find_demand_satisfied_k()
+    assert egress > ingress, f.makespan_bound_counts
+    assert f.makespan_earliest == egress == finish, (f.makespan_bound_counts, finish)
+    assert abs(_tiers(f)["makespan"] + (f.num_epochs - finish)) < 0.5, _tiers(f)
+    print(f"  star hot sender: ingress count {ingress}, egress count {egress}; finishes in epoch "
+          f"{finish}, at the floor")
+
+    from gurobipy import GRB
+    i.num_epochs = 10
+    with tempfile.TemporaryDirectory() as d:
+        i.schedule_output_file = os.path.join(d, "s.json")
+        with contextlib.redirect_stdout(io.StringIO()):
+            short = TECCLSolver(ui).solver
+            status = short.encode_problem()
+    assert short.horizon_too_short and status == GRB.INFEASIBLE, (short.horizon_too_short, status)
+    assert short.model.getConstrByName("horizon_too_short_by_link_counts") is not None
+    assert short.model.NodeCount == 0, short.model.NodeCount
+    print(f"  star hot sender, 10 epochs: too short by the link counts "
+          f"{short.makespan_bound_counts}, infeasible without branching")
+
+
 if __name__ == "__main__":
-    print("makespan ingress bound:")
+    print("makespan lower bound:")
     test_all()
     test_feasibility_tier()
-    print("ingress bound tests OK")
+    test_egress_bound()
+    print("makespan bound tests OK")
