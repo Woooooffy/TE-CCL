@@ -21,6 +21,10 @@ specific to it happens here, once, on the dual's finished schedule dict (`reduct
     check_reduce_schedule   (R1)-(R5) on those records, in forward time, on the ORIGINAL topology,
                             by an argument that does not use the dual at all
 
+The dual's schedule need not come from a solve of this run: `load_dual` takes a saved one
+(InstanceParams.dual_schedule_file), so one AllGather solve also gives the ReduceScatter wherever
+the AllGather asks nothing of a switch that a reduction could not do there (section 12.4).
+
 THE FLIPPED FRAME. Inside this module a reduction in progress is a list of ordinary `Send`s: the
 dual's records with time flipped (`flip`), so `epoch` is when the contributors start and every
 branch's `ready` is when the dual's sender holds the merged partial. Their links are still the
@@ -30,6 +34,9 @@ its ledger run on them unchanged; only the dependency rule differs (`reduction_j
 Gurobi-free: imports only sends, retime and the Demand type.
 """
 import copy
+import hashlib
+import json
+import logging
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from typing import Callable, Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Set, \
@@ -38,7 +45,7 @@ from typing import Callable, Dict, FrozenSet, Iterable, List, Mapping, Optional,
 import numpy as np
 
 from teccl.retime import RetimeReport, inexact_window, left_shift
-from teccl.sends import Branch, Identity, Link, Send, hops, links
+from teccl.sends import Branch, Identity, Link, Send, hops, links, switch_out
 
 # The dual collective's name, for "0-Dual". The dual is the same tensor (Demand.dual), so this is
 # a label for readers, not a dispatch table.
@@ -46,6 +53,10 @@ DUAL_NAME = {"reduce_scatter": "allgather", "reduce": "broadcast"}
 
 # Sections of the dual's schedule that describe deliveries, which a reduction does not have.
 DUAL_ONLY_SECTIONS = ("6-Demand_Met", "7-Flows", "8-Chunk paths", "10-Sends")
+
+# The schedule file's topology_fingerprint. Unnumbered, like Solver_Time: it is not part of the
+# schedule.
+TOPOLOGY_KEY = "Topology_Fingerprint"
 
 # Relative slack on a capacity row, as in teccl/retime.py.
 REL_TOL = 1e-6
@@ -77,6 +88,19 @@ def transposed(topology):
     out.capacity = cap.T.tolist()
     out.alpha = alpha.T.tolist()
     return out
+
+
+def topology_fingerprint(topology) -> str:
+    """A short hash of what a schedule's validity reads off the network: every link's bandwidth (in
+    bytes, so the solve's chunk size does not matter) and propagation delay, and which nodes are
+    switches or passive. Every schedule file carries its topology's (TOPOLOGY_KEY)."""
+    def links_of(matrix, scale):
+        return [(i, j, "%.9g" % (v * scale)) for i, row in enumerate(matrix)
+                for j, v in enumerate(row) if topology.capacity[i][j] > 0]
+    facts = [len(topology.capacity), links_of(topology.capacity, topology.chunk_size),
+             links_of(topology.alpha, 1.0), sorted(topology.switch_indices),
+             sorted(getattr(topology, "passive_indices", ()) or ())]
+    return hashlib.sha256(json.dumps(facts).encode()).hexdigest()[:16]
 
 
 def contributors_of(tensor: np.ndarray) -> Dict[Identity, FrozenSet[int]]:
@@ -460,6 +484,64 @@ class ReductionContext:
     @property
     def reducing(self) -> FrozenSet[int]:
         return frozenset(getattr(self.topology, "reducing_switch_indices", ()) or ())
+
+
+def merge_switches(sends: Iterable[Send]) -> List[int]:
+    """The switches at which some send is copied, i.e. where its mirror merges."""
+    return sorted({sw for s in sends for sw, outs in switch_out(s).items() if len(outs) > 1})
+
+
+def load_dual(path: str, ctx: ReductionContext, dual_topology) -> Tuple[Dict, int]:
+    """A saved schedule of the dual collective, ready for `reduction_info`: (its dict, its
+    sub-chunk refinement Q).
+
+    The gate is on the SCHEDULE, not on how it was solved: an AllGather solved with switch copy on
+    may never have used it. If the dual's makespan is optimal, so is the mirrored one: letting
+    switches copy only relaxes the model a separate reduction solve would use.
+
+    Raises ReductionError for what `reduction_info` cannot see or would report obscurely. It still
+    checks everything else itself, from the records: demand, exactly-once, capacity, fan-in, state.
+    """
+    def refuse(why: str) -> None:
+        raise ReductionError(f"dual_schedule_file {path} cannot be reused for {ctx.collective}: "
+                             f"{why}")
+
+    with open(path) as f:
+        info = json.load(f)
+    expected = DUAL_NAME[ctx.collective]
+    found = info.get("0-Collective")
+    if found != expected:
+        refuse(f"it holds {found!r}, and the dual is {expected!r}")
+    if ctx.root is not None and info.get("0-Root", ctx.root) != ctx.root:
+        refuse(f"its root is {info['0-Root']}, not {ctx.root}")
+    if not info.get("10-Sends"):
+        refuse('it has no "10-Sends" records (a flat LP schedule, or one written before them)')
+    if dual_topology is not ctx.topology:
+        refuse("the topology's links differ by direction, so a schedule solved on it loads the "
+               "wrong direction once mirrored; unset dual_schedule_file to solve the dual on the "
+               "transposed topology")
+    stamped = info.get(TOPOLOGY_KEY)
+    if stamped is None:
+        logging.warning("%s carries no %s: that it was solved on this topology is checked only "
+                        "through link capacities, not propagation delays", path, TOPOLOGY_KEY)
+    elif stamped != topology_fingerprint(ctx.topology):
+        refuse("it was solved on another topology (link bandwidths, delays or switches differ)")
+    ratio = ctx.topology.chunk_size / info["9-Chunk_Size"]
+    subdivision = round(ratio)
+    if subdivision < 1 or abs(ratio - subdivision) > REL_TOL * ratio:
+        refuse(f"its chunk size {info['9-Chunk_Size']:g} does not divide this input's "
+               f"{ctx.topology.chunk_size:g}")
+    merges = merge_switches(sends_of(info))
+    missing = [sw for sw in merges if sw not in ctx.reducing]
+    if missing:
+        refuse(f"it copies at switches {missing}, which would have to reduce. Declare them in "
+               f"reducing_switch_indices if they can, reuse a schedule solved with switch_copy "
+               f"false, or unset dual_schedule_file to solve the reduction")
+    if merges and getattr(ctx.topology, "reduce_throughput", None) is not None:
+        refuse("it merges at switches and reduce_throughput is set, which only a solve enforces")
+    # Not the reduction's: the dual's own left shift, if it had one.
+    info.pop("Left_Shift", None)
+    return info, subdivision
 
 
 def reduction_info(dual_info: Mapping, ctx: ReductionContext, dual_topology,

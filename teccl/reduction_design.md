@@ -1264,6 +1264,45 @@ makespan rises 3 -> 4 (see §12.3 (1) for why it should not rise above the GPU-o
    0f68d0a): landings placed in three phases over all columns -- transits forwarded in their
    arrival epoch, then later-forwarded transits, then ordinary landings.
 
+### 12.4 Reusing a saved dual instead of solving (2026-12-20)
+
+`InstanceParams.dual_schedule_file` names a finished schedule of the dual collective (ReduceScatter:
+an AllGather; Reduce(r): a Broadcast(r)). Nothing is solved: `reduction.load_dual` checks the file,
+`reduction_info` mirrors, shifts and checks it as after a solve, and `TECCLSolver.reuse_dual` writes
+it. Flat and hierarchical files take the same path, since both hold `"10-Sends"` on the fine
+topology.
+
+**The gate is on the schedule, not on the settings it was solved with.** An AllGather may copy at a
+switch, and the mirror of that copy is a merge. So the file is accepted iff every switch where one of
+its sends branches is in `reducing_switch_indices`. A copy-on AllGather that never copied (SyCCL-16)
+passes; comparing `switch_copy` with the reducing set would have refused it.
+
+**Optimality.** With the same chunks, epochs and horizon, the AllGather model is a relaxation of the
+reduction's dual on a symmetric topology: it may copy at more switches and has no reduction
+resources. So if the AllGather's makespan is optimal and its mirror is accepted, the reduction's
+makespan is optimal. For a hierarchical schedule this holds at the coarse level only. The traffic
+tiers below makespan may differ from a separate solve's.
+
+Refused with a `ReductionError`, never solved instead:
+
+| What | Why |
+|---|---|
+| another collective or root; no `"10-Sends"` (flat LP, older files) | nothing to mirror |
+| a topology that differs by direction (§4.7) | the mirror loads (j, i) where the dual budgeted (i, j) |
+| a copy at a switch that does not reduce | the message names the switches |
+| switch merges with `reduce_throughput` set | only the MILP has that row (§5.4); the checker does not |
+| a `Topology_Fingerprint` that is not this topology's | the checker sees capacity, not propagation delay |
+| a chunk size that is no refinement of the input's | the labels c * Q + j would not line up |
+
+Every schedule file now carries `Topology_Fingerprint` (bandwidths, delays, switches, passive nodes;
+not the chunk size). A file written before it is accepted with a warning. The output records
+`Dual_Schedule_File` and `Dual_Solver_Time` beside its own `Solver_Time`, so timing tables can report
+the mirroring and the reused solve separately.
+
+Without in-network reduction, one copy-free AllGather solve therefore gives both collectives.
+Tests: `teccl/dual_reuse_test.py`. Sample:
+`pod_tapered_256gpu_hierarchical_reduce_scatter_milp_b4_from_allgather.json`.
+
 ## 13. References
 
 - SCCL (PPoPP'21): https://arxiv.org/abs/2008.08708. Reduce and ReduceScatter by inverting

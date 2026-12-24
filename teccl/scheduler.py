@@ -16,7 +16,8 @@ from teccl.solvers.base_formulation import BaseFormulation
 from teccl.solvers.demand import (Demand, has_multicast, has_reduction, requested_demand,
                                   solved_frame)
 from teccl.solvers.quantize import ChunkPolicy, quantize
-from teccl.reduction import ReductionContext, contributors_of, reduction_info, transposed
+from teccl.reduction import (DUAL_NAME, TOPOLOGY_KEY, ReductionContext, contributors_of,
+                             load_dual, reduction_info, topology_fingerprint, transposed)
 from teccl.topologies.dgx1 import DGX1
 from teccl.topologies.dgx2 import DGX2
 from teccl.topologies.ndv2 import NDv2
@@ -90,12 +91,18 @@ class TECCLSolver(object):
         # the user's own identities the unit is the identity, so this is exact.
         demand = quantize(solved_frame(user_input.instance, requested), ChunkPolicy("fine")).demand
         self._set_demand(demand)
-        if user_input.instance.hierarchical and demand.request is not None:
-            raise NotImplementedError(
-                f"{user_input.instance.collective.name} is solved flat for now: a hierarchy level "
-                f"needs ceil rounding of its coarse units, which is phase P5 "
-                f"(teccl/demand_input_design.md §5.5). Unset hierarchical.")
-        if user_input.instance.hierarchical:
+        if user_input.instance.dual_schedule_file:
+            if self.reduction is None:
+                raise ValueError(
+                    f"dual_schedule_file is set, but {user_input.instance.collective.name} is not "
+                    f"a reduction; only {', '.join(sorted(DUAL_NAME))} are mirrored from a dual")
+            self.solver = None      # nothing to solve: see reuse_dual
+        elif user_input.instance.hierarchical:
+            if demand.request is not None:
+                raise NotImplementedError(
+                    f"{user_input.instance.collective.name} is solved flat for now: a hierarchy "
+                    f"level needs ceil rounding of its coarse units, which is phase P5 "
+                    f"(teccl/demand_input_design.md §5.5). Unset hierarchical.")
             # No flat solver: each level builds its own (see solve_hierarchy). Building one here
             # would not just waste a model on the full fine topology -- get_solver's LP AllGather
             # check would reject a switch_copy=True run outright, even though it is the COARSE
@@ -143,6 +150,36 @@ class TECCLSolver(object):
         if getattr(self, "reduction", None) is None:
             return info
         return reduction_info(info, self.reduction, self.topology_obj, subdivision)
+
+    def _write_schedule(self, info: Dict, output_file: str) -> None:
+        """Write a finished schedule dict, stamped with the topology the user asked about (not the
+        transposed one a reduction's dual was solved on)."""
+        reduction = getattr(self, "reduction", None)
+        info[TOPOLOGY_KEY] = topology_fingerprint(
+            self.topology_obj if reduction is None else reduction.topology)
+        pathlib.Path(output_file).parent.mkdir(parents=True, exist_ok=True)
+        with open(output_file, 'w+') as f:
+            f.write(schedule_json(info))
+        print(f'Schedule written to {output_file}')
+
+    def reuse_dual(self, start: float) -> Dict:
+        """The requested reduction from a saved schedule of its dual
+        (InstanceParams.dual_schedule_file), without solving."""
+        instance = self.user_input.instance
+        source = pathlib.Path(instance.dual_schedule_file)
+        output_file = instance.schedule_output_file or \
+            f"Schedules/{source.stem}_{self.reduction.collective}.json"
+        if pathlib.Path(output_file).resolve() == source.resolve():
+            raise ValueError(f"schedule_output_file is dual_schedule_file itself ({source}); "
+                             f"writing the reduction would overwrite its dual")
+        dual, subdivision = load_dual(str(source), self.reduction, self.topology_obj)
+        info = self._reduction_output(dual, subdivision)
+        # Two times, so a reader can report either: what this run took, and the solve it reused.
+        info["Dual_Schedule_File"] = str(source)
+        info["Dual_Solver_Time"] = dual.get("Solver_Time")
+        info["Solver_Time"] = time() - start
+        self._write_schedule(info, output_file)
+        return info
 
     def _require_hierarchy(self) -> None:
         if not self.topology_obj.cells:
@@ -447,10 +484,7 @@ class TECCLSolver(object):
 
         output_file = instance.schedule_output_file or f"Schedules/{prefix}_flat.json"
         info["Solver_Time"] = time() - start
-        pathlib.Path(output_file).parent.mkdir(parents=True, exist_ok=True)
-        with open(output_file, 'w+') as f:
-            f.write(schedule_json(info))
-        print(f'Schedule written to {output_file}')
+        self._write_schedule(info, output_file)
         return info
 
     def solve(self):
@@ -466,6 +500,10 @@ class TECCLSolver(object):
         if user_input.instance.debug:
             logging.basicConfig(format='%(asctime)s %(message)s',
                                 datefmt='%m/%d/%Y %I:%M:%S %p', level=logging.DEBUG, filename=user_input.instance.debug_output_file)
+
+        if user_input.instance.dual_schedule_file:
+            self.reuse_dual(start)
+            return
 
         if user_input.instance.hierarchical:
             # The level-by-level path owns its own epoch sizing (each level derives its own from
@@ -508,10 +546,8 @@ class TECCLSolver(object):
             entry["schedule"] = (entry["schedule"][0], self._reduction_output(entry["schedule"][1]))
             epoch_result_schedule_solver[best_epochs]["schedule"][1]["Solver_Time"] = time(
             ) - start
-            pathlib.Path(output_file).parent.mkdir(parents=True, exist_ok=True)
-            with open(output_file, 'w+') as f:
-                f.write(schedule_json(epoch_result_schedule_solver[best_epochs]["schedule"][1]))
-            print(f'Schedule written to {output_file}')
+            self._write_schedule(
+                epoch_result_schedule_solver[best_epochs]["schedule"][1], output_file)
             if getattr(self.demand, "request", None) is not None:
                 # The realized request, to replay the same traffic (a matrix in nccl-tests'
                 # format, or a counts file).
