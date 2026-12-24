@@ -1,0 +1,383 @@
+"""Variable-size collective input: the `InstanceParams.demand` block, its generators, and what a
+v-schedule reports about itself (teccl/demand_input_design.md §4, §8).
+
+    "InstanceParams": {
+      "collective": 7,
+      "demand": {"source": "nccl_spread", "size_bytes": 268435456, "spread": 1.0,
+                 "chunk": {"unit": {"bytes": 1048576}, "rounding": "ceil"}}
+    }
+
+`DemandInput.from_json` parses and validates the block (unknown keys are errors); `matrix_bytes`
+realizes it as a P x P byte matrix, row = sending rank, over the topology's participants in
+ascending order (rank r = the r-th active GPU). `v_demand` quantizes that matrix into chunks with
+the same `quantize` every solve uses (teccl/solvers/quantize.py) and puts the topology into the
+chunk size it chose.
+
+Sources (`demand.source`):
+
+    matrix_file   nccl-tests' NCCL_TESTS_ALLTOALLV_MATRIX_FILE format: whitespace-separated, row i
+                  = sender i, entry [i][j] = bytes i -> j, exactly P x P
+    matrix        the same, inline (a list of P lists)
+    nccl_spread   nccl-tests' generated pattern (src/alltoallv.cu), bit for bit
+    rccl_rotated  rccl-tests' alltoallv pattern (src/alltoallv.cu)
+    moe_expected  the expected MoE dispatch traffic for a known or predicted expert popularity
+
+Common fields: `unit` ("bytes", or "chunks" of the topology's chunk_size, matrix sources only),
+`scale` (multiplies every entry, as NCCL_TESTS_ALLTOALLV_MATRIX_SCALE; rounded half up), `chunk`
+(the root ChunkPolicy; default {"unit": {"bytes": chunk_size}, "rounding": "ceil"}) and
+`max_identities` (a guard on the network chunk count, default 65536).
+
+The diagonal is kept: it is the rank's local copy, counted in nccl-tests' bandwidth (and ours), never
+a network demand.
+"""
+import math
+from dataclasses import dataclass
+from typing import Dict, Optional, Sequence
+
+import numpy as np
+
+from teccl.solvers.demand_layout import ALLTOALL
+
+SOURCE_FIELDS = {
+    "matrix_file": ({"matrix_file"}, set()),
+    "matrix": ({"matrix"}, set()),
+    "nccl_spread": ({"size_bytes"}, {"elt_size", "spread"}),
+    "rccl_rotated": ({"count"}, {"elt_size"}),
+    "moe_expected": ({"tokens_per_rank", "bytes_per_token", "top_k", "num_experts"},
+                     {"placement", "popularity", "hot_order"}),
+}
+COMMON_FIELDS = {"source", "unit", "scale", "chunk", "max_identities"}
+MATRIX_SOURCES = ("matrix_file", "matrix")
+
+
+@dataclass
+class DemandInput:
+    source: str
+    params: Dict
+    unit: str = "bytes"
+    scale: float = 1.0
+    chunk: Optional[object] = None          # quantize.ChunkPolicy; None = the default
+    max_identities: int = 65536
+
+    @classmethod
+    def from_json(cls, d: Dict) -> "DemandInput":
+        from teccl.solvers.quantize import ChunkPolicy
+
+        if not isinstance(d, dict) or "source" not in d:
+            raise ValueError(f"InstanceParams.demand must be an object with a 'source', got {d!r}")
+        source = d["source"]
+        if source not in SOURCE_FIELDS:
+            raise ValueError(f"unknown demand source {source!r}; expected one of "
+                             f"{sorted(SOURCE_FIELDS)}")
+        required, optional = SOURCE_FIELDS[source]
+        missing = required - set(d)
+        if missing:
+            raise ValueError(f"demand source {source!r} needs {sorted(missing)}")
+        unknown = set(d) - required - optional - COMMON_FIELDS
+        if unknown:
+            raise ValueError(f"unknown field(s) {sorted(unknown)} for demand source {source!r}; "
+                             f"it takes {sorted(required | optional)} and the common "
+                             f"{sorted(COMMON_FIELDS - {'source'})}")
+        unit = d.get("unit", "bytes")
+        if unit not in ("bytes", "chunks"):
+            raise ValueError(f"demand unit must be 'bytes' or 'chunks', got {unit!r}")
+        if unit == "chunks" and source not in MATRIX_SOURCES:
+            raise ValueError(f"demand unit 'chunks' is for a matrix; {source!r} generates bytes")
+        scale = d.get("scale", 1.0)
+        if not (isinstance(scale, (int, float)) and scale > 0):
+            raise ValueError(f"demand scale must be a positive number, got {scale!r}")
+        max_identities = d.get("max_identities", 65536)
+        if not (isinstance(max_identities, int) and max_identities > 0):
+            raise ValueError(f"max_identities must be a positive int, got {max_identities!r}")
+        chunk = ChunkPolicy.from_json(d["chunk"]) if "chunk" in d else None
+        params = {k: d[k] for k in required | optional if k in d}
+        return cls(source, params, unit, float(scale), chunk, max_identities)
+
+    def matrix_bytes(self, P: int, chunk_bytes: int) -> np.ndarray:
+        """The realized P x P request in bytes (int64), `scale` applied."""
+        p = self.params
+        if self.source == "matrix_file":
+            M = read_matrix_file(p["matrix_file"], P)
+        elif self.source == "matrix":
+            M = _square(p["matrix"], P, "demand.matrix")
+        elif self.source == "nccl_spread":
+            M = nccl_spread(P, p["size_bytes"], p.get("elt_size", 4), p.get("spread", 1.0))
+        elif self.source == "rccl_rotated":
+            M = rccl_rotated(P, p["count"], p.get("elt_size", 4))
+        else:
+            M = moe_expected(P, **p)
+        M = np.asarray(M, dtype=np.float64)
+        if self.unit == "chunks":
+            M = M * chunk_bytes
+        if self.scale != 1.0:
+            M = M * self.scale
+        return np.floor(M + 0.5).astype(np.int64)
+
+
+# --- generators ----------------------------------------------------------------------------------
+
+def _square(rows, P: int, what: str) -> np.ndarray:
+    M = np.asarray(rows, dtype=np.float64)
+    if M.shape != (P, P):
+        raise ValueError(f"{what} must be {P} x {P} (one row and column per participating GPU), "
+                         f"got shape {M.shape}")
+    if (M < 0).any() or not np.isfinite(M).all():
+        raise ValueError(f"{what} entries must be finite and non-negative")
+    return M
+
+
+def read_matrix_file(path: str, P: int) -> np.ndarray:
+    """nccl-tests' NCCL_TESTS_ALLTOALLV_MATRIX_FILE: whitespace-separated, row i = sender i."""
+    with open(path) as f:
+        rows = [line.split() for line in f if line.strip()]
+    try:
+        values = [[int(x) for x in row] for row in rows]
+    except ValueError as e:
+        raise ValueError(f"{path}: entries must be integer byte counts ({e})") from None
+    if any(len(r) != len(values) for r in values):
+        raise ValueError(f"{path}: rows have different lengths; the matrix must be square")
+    return _square(values, P, path)
+
+
+def nccl_spread(P: int, size_bytes: int, elt_size: int = 4, spread: float = 1.0) -> np.ndarray:
+    """nccl-tests src/alltoallv.cu's generated pattern: a uniform share plus `spread` of the row
+    total weighted by the ring distance d = (j - i) mod P, each entry rounded down to 16 bytes.
+    Computed in double precision and truncated, as the C code does."""
+    if P < 2:
+        raise ValueError("nccl_spread needs at least 2 ranks")
+    if elt_size not in (1, 2, 4, 8, 16):
+        raise ValueError(f"nccl_spread elt_size must divide 16, got {elt_size}")
+    if not 0.0 <= spread <= 1.0:
+        raise ValueError(f"nccl_spread spread must be in [0, 1], got {spread}")
+    count = size_bytes // elt_size
+    paramcount = (count // P) & ~(16 // elt_size - 1)
+    total = paramcount * P * elt_size
+    out = np.zeros((P, P), dtype=np.int64)
+    for i in range(P):
+        for j in range(P):
+            d = (j - i) % P
+            out[i][j] = int((1.0 - spread) * total / P + spread * d * total / (P * (P - 1) / 2)) & ~15
+    return out
+
+
+def rccl_rotated(P: int, count: int, elt_size: int = 4) -> np.ndarray:
+    """rccl-tests src/alltoallv.cu: rank r sends ((i + r) % P) * chunk elements to rank i, and the
+    remainder of its count * P elements to the rank at rotation 0."""
+    if P < 2:
+        raise ValueError("rccl_rotated needs at least 2 ranks")
+    chunk = count * 2 // P
+    rest = count * P - chunk * (P - 1) * P // 2
+    out = np.zeros((P, P), dtype=np.int64)
+    for r in range(P):
+        for i in range(P):
+            rot = (i + r) % P
+            out[r][i] = (rot * chunk + (rest if rot == 0 else 0)) * elt_size
+    return out
+
+
+def moe_popularity(num_experts: int, popularity) -> np.ndarray:
+    """Per-expert routing probability, by POPULARITY RANK (index 0 = hottest) for {"zipf": a},
+    p ∝ (r + 1)^-a, or by expert id for an explicit list."""
+    if isinstance(popularity, dict):
+        if set(popularity) != {"zipf"}:
+            raise ValueError(f"popularity must be a list or {{'zipf': alpha}}, got {popularity!r}")
+        a = float(popularity["zipf"])
+        if a < 0:
+            raise ValueError(f"zipf alpha must be >= 0, got {a}")
+        w = np.array([(r + 1.0) ** -a for r in range(num_experts)])
+    else:
+        w = np.asarray(popularity, dtype=np.float64)
+        if w.shape != (num_experts,) or (w < 0).any() or w.sum() <= 0:
+            raise ValueError(f"popularity must be {num_experts} non-negative weights, not all 0")
+    return w / w.sum()
+
+
+def moe_expected(P: int, tokens_per_rank, bytes_per_token: int, top_k: int, num_experts: int,
+                 placement: Optional[Sequence[int]] = None, popularity=None,
+                 hot_order: Optional[str] = None) -> np.ndarray:
+    """The EXPECTED dispatch bytes for top-k routing: B[s][t] = tokens_s * top_k * p_rank[t] *
+    bytes_per_token, with p_rank[t] the routing probability of the experts placed on rank t. An
+    expectation, not a sample: the typical predicted matrix a schedule would be built for. Per-node
+    dedup (a token sent once per node) makes it a multicast and is not modelled here (phase P7).
+
+    `placement[e]` is expert e's rank slot (default: E/P contiguous experts per rank). For a zipf
+    popularity, `hot_order` places the popularity ranks: "spread" (default) deals them round-robin
+    over the ranks, so the hottest experts sit on different ranks; "packed" fills each rank's
+    experts in order, so rank 0 holds the hottest. An explicit popularity list is by expert id and
+    takes no hot_order."""
+    if top_k < 1 or top_k > num_experts:
+        raise ValueError(f"top_k must be in [1, num_experts={num_experts}], got {top_k}")
+    tokens = (np.full(P, tokens_per_rank, dtype=np.float64) if np.isscalar(tokens_per_rank)
+              else np.asarray(tokens_per_rank, dtype=np.float64))
+    if tokens.shape != (P,) or (tokens < 0).any():
+        raise ValueError(f"tokens_per_rank must be a non-negative int or {P} of them")
+    if placement is None:
+        if num_experts % P:
+            raise ValueError(f"the default placement needs num_experts ({num_experts}) to be a "
+                             f"multiple of the {P} ranks; give an explicit placement")
+        placement = [e // (num_experts // P) for e in range(num_experts)]
+    placement = list(placement)
+    if len(placement) != num_experts or any(not 0 <= r < P for r in placement):
+        raise ValueError(f"placement must give each of the {num_experts} experts a rank in "
+                         f"0..{P - 1}")
+    if popularity is None:
+        popularity = {"zipf": 0.0}
+    p_rank_order = moe_popularity(num_experts, popularity)
+    if isinstance(popularity, dict):
+        hot_order = hot_order or "spread"
+        if hot_order not in ("spread", "packed"):
+            raise ValueError(f"hot_order must be 'spread' or 'packed', got {hot_order!r}")
+        per_rank = [[e for e in range(num_experts) if placement[e] == r] for r in range(P)]
+        if hot_order == "packed":
+            order = [e for experts in per_rank for e in experts]
+        else:
+            order = [experts[i] for i in range(max(map(len, per_rank)))
+                     for experts in per_rank if i < len(experts)]
+        p = np.zeros(num_experts)
+        p[order] = p_rank_order
+    else:
+        if hot_order is not None:
+            raise ValueError("hot_order applies to a zipf popularity, not an explicit list")
+        p = p_rank_order
+    p_rank = np.zeros(P)
+    for e, r in enumerate(placement):
+        p_rank[r] += p[e]
+    return tokens[:, None] * top_k * p_rank[None, :] * bytes_per_token
+
+
+# --- solve-side ----------------------------------------------------------------------------------
+
+def v_demand(instance, topology):
+    """The variable-size collective `instance` asks for, as a Demand over `topology`'s participants,
+    with `topology` put into the chunk size the root policy chose (idempotent)."""
+    from teccl.solvers.demand import participants
+    from teccl.solvers.quantize import ByteRequest, ChunkPolicy, quantize
+
+    if instance.demand is None:
+        raise ValueError(f"{instance.collective.name} needs InstanceParams.demand: the bytes per "
+                         f"(source, destination), see teccl/solvers/demand_input.py")
+    if instance.num_chunks != 1:
+        raise ValueError(f"{instance.collective.name} takes its size from InstanceParams.demand; "
+                         f"leave num_chunks at 1 (got {instance.num_chunks})")
+    inp = DemandInput.from_json(instance.demand)
+    ranks = participants(topology)
+    # The matrix's "chunks" unit and the default chunk are the topology's chunk_size AS BUILT, not
+    # after a previous call put it into the chosen unit.
+    built = getattr(topology, "built_chunk_size", topology.chunk_size)
+    chunk_bytes = int(round(built * 1e9))
+    B = inp.matrix_bytes(len(ranks), chunk_bytes)
+    policy = inp.chunk or ChunkPolicy({"bytes": chunk_bytes}, "ceil")
+    q = quantize(ByteRequest(ALLTOALL, tuple(ranks), B, len(topology.capacity),
+                             inp.max_identities), policy)
+    if not hasattr(topology, "built_chunk_size"):
+        topology.built_chunk_size = topology.chunk_size
+    topology.set_chunk_bytes(q.unit)
+    return q.demand
+
+
+def max_rank_chunks(layout) -> int:
+    """The most chunks any rank sends or receives over the network: the busiest port's load, which
+    sizes the initial feasible-time estimate of a v-collective (scheduler)."""
+    return max(max(layout.send_chunks(r, network_only=True), layout.recv_chunks(r, network_only=True))
+               for r in layout.ranks)
+
+
+EXHAUSTIVE_CUT_NODES = 20
+
+
+def cut_bound(requested, ranks: Sequence[int], topology) -> Dict:
+    """Seconds no schedule can beat: for a set S of nodes, every byte from a rank in S to a rank
+    outside it crosses the links leaving S, so T >= bytes(S -> not S) / capacity(S -> not S).
+
+    Every S when the graph has at most EXHAUSTIVE_CUT_NODES nodes; otherwise every single node
+    and every declared cell (a host), each with its complement. The per-GPU family alone is weak
+    on real hosts -- a GPU's NVSwitch port is far faster than the NIC its traffic must leave by,
+    and several GPUs may share that NIC -- which is what the cells catch."""
+    B = np.asarray(requested, dtype=np.float64).copy()
+    np.fill_diagonal(B, 0.0)
+    n = len(topology.capacity)
+    cap = np.asarray(topology.capacity, dtype=np.float64) * (topology.chunk_size * 1e9)
+    traffic = np.zeros((n, n))
+    idx = np.asarray(ranks)
+    traffic[np.ix_(idx, idx)] = B
+    if n <= EXHAUSTIVE_CUT_NODES:
+        masks = ((np.arange(1, 2 ** n - 1)[:, None] >> np.arange(n)[None, :]) & 1).astype(np.float64)
+        kind = "every node subset"
+    else:
+        sets = [[v] for v in range(n)] + [list(c.members) for c in getattr(topology, "cells", [])]
+        masks = np.zeros((2 * len(sets), n))
+        for r, members in enumerate(sets):
+            masks[2 * r, members] = 1.0
+            masks[2 * r + 1] = 1.0
+            masks[2 * r + 1, members] = 0.0
+        kind = "single nodes and cells, with their complements"
+    out = 1.0 - masks
+    volume = ((masks @ traffic) * out).sum(axis=1)
+    capacity = ((masks @ cap) * out).sum(axis=1)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        t = np.where(volume > 0, volume / capacity, 0.0)
+    best = int(np.argmax(t))
+    inside = [int(v) for v in np.flatnonzero(masks[best])]
+    return {"bound_s": float(t[best]), "cut": inside if len(inside) <= 32 else f"{len(inside)} nodes",
+            "cuts_searched": kind}
+
+
+def demand_report(units, topology, finish_time_s: float, orbit_size: Optional[int] = None) -> Dict:
+    """What a v-schedule reports (design §8): nccl-tests' bandwidth, the busiest ranks, the padding
+    the rounding cost, and how far the makespan is from a cut bound on the requested bytes."""
+    B = np.asarray(units.requested, dtype=np.int64)
+    ranks = list(units.layout.ranks)
+    P = len(ranks)
+    send, recv = B.sum(axis=1), B.sum(axis=0)
+    diag = np.diag(B)
+    network = int(B.sum() - diag.sum())
+    padding = units.padding_bytes(network_only=True)
+    busiest = np.maximum(send, recv)
+    lb = cut_bound(B, ranks, topology)
+    bound = lb["bound_s"]
+    algbw = float(busiest.max()) / finish_time_s / 1e9 if finish_time_s else 0.0
+
+    def attained(v):
+        return {"bytes": int(v.max()), "ranks": [ranks[i] for i in np.flatnonzero(v == v.max())]}
+
+    return {
+        "requested_bytes": int(B.sum()),
+        "network_bytes": network,
+        "unit_bytes": units.unit_bytes,
+        "rounding": units.rounding,
+        "network_chunks": sum(units.layout.send_chunks(r, network_only=True) for r in ranks),
+        "padding_bytes": padding,
+        "padding_fraction": padding / network if network else 0.0,
+        "max_send_bytes": attained(send),
+        "max_recv_bytes": attained(recv),
+        "makespan_s": finish_time_s,
+        "algbw_GBps": algbw,
+        "busbw_GBps": algbw * (P - 1) / P,
+        "lower_bound_s": bound,
+        "lower_bound_cut": lb["cut"],
+        "lower_bound_cuts_searched": lb["cuts_searched"],
+        "makespan_over_bound": finish_time_s / bound if bound else None,
+        "symmetry_group_order": orbit_size,
+    }
+
+
+def demand_section(units, report: Dict, collective: str = "alltoallv") -> Dict:
+    """The schedule's "12-Demand" section: what the chunk labels mean, and how good the schedule
+    is in the v-collective's own terms."""
+    return {
+        "collective": collective,
+        "layout": units.layout.to_json(),
+        "unit_bytes": units.unit_bytes,
+        "rounding": units.rounding,
+        "refinement": 1,
+        "requested_bytes": np.asarray(units.requested).tolist(),
+        "report": report,
+    }
+
+
+def write_replay_matrix(path: str, requested) -> None:
+    """The realized request in nccl-tests' NCCL_TESTS_ALLTOALLV_MATRIX_FILE format, so the same
+    traffic can be replayed there."""
+    with open(path, "w") as f:
+        for row in np.asarray(requested, dtype=np.int64):
+            f.write(" ".join(str(int(x)) for x in row) + "\n")

@@ -1306,6 +1306,7 @@ class LPFormulation(BaseFormulation):
         flow_str_info['7-Flows'] = [x[1] for x in flows_str]
         flow_str_info['8-Chunk paths'] = chunk_paths
         flow_str_info["9-Chunk_Size"] = self.topology.chunk_size
+        self.write_demand_section(flow_str_info)
         return required_flows, flow_str_info
 
     def find_demand_satisfied_k(self) -> int:

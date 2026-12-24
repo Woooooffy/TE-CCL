@@ -56,8 +56,9 @@ ROOTED = (GATHER, BROADCAST)
 
 # A collective's layout kind, by its schedule name ("0-Collective"). A reducing collective has its
 # multicast dual's demand tensor (teccl.solvers.demand.build_demand_spec), hence its layout.
-COLLECTIVE_KIND = {"alltoall": ALLTOALL, "allgather": ALLGATHER, "reduce_scatter": ALLGATHER,
-                   "gather": GATHER, "broadcast": BROADCAST, "reduce": BROADCAST}
+COLLECTIVE_KIND = {"alltoall": ALLTOALL, "alltoallv": ALLTOALL, "allgather": ALLGATHER,
+                   "reduce_scatter": ALLGATHER, "gather": GATHER, "broadcast": BROADCAST,
+                   "reduce": BROADCAST}
 
 
 def kind_of(collective_name: str) -> str:
@@ -247,6 +248,40 @@ class DemandLayout:
             raise ValueError(f"sub-chunk {j} is outside a refinement of {Q}")
         t, k = self.block(s, label)
         return self.refined(Q).label(s, t, k * Q + j)
+
+    def send_chunks(self, s: int, network_only: bool = False) -> int:
+        """Chunks s sends: its send buffer (diagonal included), or only what crosses the network."""
+        si = self.slot(s)
+        if self.kind == ALLTOALL:
+            row = self.counts[si]
+            return sum(row) - (row[si] if network_only else 0)
+        dests = len(self.destinations(s, 0)) if self.counts[si] else 0
+        return self.counts[si] * (dests if network_only else 1)
+
+    def recv_chunks(self, t: int, network_only: bool = False) -> int:
+        """Chunks t receives: its receive buffer (its own block included), or only from others."""
+        ti = self.slot(t)
+        if self.kind == ALLTOALL:
+            col = [row[ti] for row in self.counts]
+            return sum(col) - (col[ti] if network_only else 0)
+        return sum(self.counts[si] for si, s in enumerate(self.ranks)
+                   if self.counts[si] and (t in self.destinations(s, 0)
+                                           or (not network_only and s == t)))
+
+    def to_json(self) -> Dict:
+        out = {"kind": self.kind, "ranks": list(self.ranks),
+               "counts": [list(r) for r in self.counts] if self.kind == ALLTOALL
+               else list(self.counts)}
+        if self.root is not None:
+            out["root"] = self.root
+        return out
+
+    @classmethod
+    def from_json(cls, d: Dict) -> "DemandLayout":
+        unknown = set(d) - {"kind", "ranks", "counts", "root"}
+        if unknown:
+            raise ValueError(f"unknown layout field(s) {sorted(unknown)}")
+        return cls(d["kind"], tuple(d["ranks"]), d["counts"], d.get("root"))
 
     def tensor(self, num_nodes: int, width: Optional[int] = None) -> np.ndarray:
         """demand[s][t][label] = 1 for every destination of every label, int32, `width` labels

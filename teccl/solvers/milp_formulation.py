@@ -253,6 +253,11 @@ class MILPFormulation(BaseFormulation):
         """Upper bound of flow[s][i][j][c][k]: how many copies that send may carry (1 if none)."""
         return self._flow_ub.get((s, i, j, c, k), 1)
 
+    def _live_epochs(self):
+        """(s, c, k) over live identities and every epoch, in product(sources, chunks, epochs)
+        order (see live_chunks in initialize_variables)."""
+        return ((s, c, k) for s, c in self.identities for k in self.epochs)
+
     def flow_copies(self, s: int, i: int, j: int, c: int, k: int) -> int:
         """How many copies a solved send carries (1 for a model-less, replayed solution)."""
         flow = self.flow[s][i][j][c][k] if hasattr(self, "flow") else None
@@ -262,7 +267,7 @@ class MILPFormulation(BaseFormulation):
         """flow (and, when there is a choice, per-class pace) vars for paced link (i, j)."""
         alpha = self.get_alpha_num_back(i, j)
         classes = self.pace_classes(i, j)
-        for s, c, k in product(self.sources, self.chunks, self.epochs):
+        for s, c, k in self._live_epochs():
             if s == j:
                 continue
             # A class-b traversal through this link lands no earlier than the end of epoch
@@ -308,7 +313,7 @@ class MILPFormulation(BaseFormulation):
         for w in sorted(self.reducing_switches):
             links = ([(u, w) for u in self.nodes if cap[u][w] > 0] +
                      [(w, v) for v in self.nodes if cap[w][v] > 0])
-            for (u, v), s, c, k in product(links, self.sources, self.chunks, self.epochs):
+            for (u, v), (s, c), k in product(links, self.identities, self.epochs):
                 classes = self._pace(s, u, v, c, k)
                 if not classes:
                     continue
@@ -341,6 +346,16 @@ class MILPFormulation(BaseFormulation):
         # chunk as an intermediate i/j hop in flow[active_source][i][j] (the node
         # dimension stays all num_nodes).
         self.sources = [s for s in self.nodes if self.demand[s].any()]
+        # LIVE chunks, per source: the labels some node wants. A DEAD label -- AllToAll's diagonal
+        # block (s's chunks for itself), or the padding past a v-collective source's own total on a
+        # chunk axis as wide as the busiest source -- starts with buffer max-demand = 0 at its
+        # source (node_constraint_helper), so the chunk never exists and every flow of it is 0.
+        # Its variables and rows are therefore skipped like a zero-demand source's: the feasible
+        # set and optimum are unchanged. Every loop below walks (s, c) in the order the full
+        # product would, so the surviving columns and rows keep their order.
+        self.live_chunks = {s: [c for c in self.chunks if self.demand[s][:, c].any()]
+                            for s in self.sources}
+        self.identities = [(s, c) for s in self.sources for c in self.live_chunks[s]]
         # Sparse container: the dense num_nodes^3 x num_chunks x num_epochs list this
         # used to be is almost entirely zeros -- only real links carry a variable, and
         # even on real links many (s, c, k) entries are skipped below (s == j,
@@ -368,7 +383,7 @@ class MILPFormulation(BaseFormulation):
             extra_epochs = alpha_num_back + beta_num_back
             not_necessary_k = [self.num_epochs -
                                i - 1 for i in range(extra_epochs)]
-            for s, c, k in product(self.sources, self.chunks, self.epochs):
+            for s, c, k in self._live_epochs():
                 if s == j:
                     # Node j never need to receive its chunks from others
                     continue
@@ -392,7 +407,8 @@ class MILPFormulation(BaseFormulation):
         self.total_demand_sat = np.zeros(
             (self.num_nodes, self.num_nodes, self.num_chunks, self.num_epochs)).tolist()
 
-        for s, i, c, k in product(self.sources, self.nodes, self.chunks, self.epochs):
+        for s, i, c, k in ((s, i, c, k) for s in self.sources for i in self.nodes
+                           for c in self.live_chunks[s] for k in self.epochs):
             self.buffer[s][i][c][k] = self.model.addVar(
                 0, 1, vtype=GRB.INTEGER, name='buffer_%d_%d_%d_%d' % (s, i, c, k))
             if self.demand[s][i][c]:
@@ -758,7 +774,8 @@ class MILPFormulation(BaseFormulation):
         # conservation we write) stays all nodes, so any node can still relay/buffer
         # an active source's chunk. flow/buffer for a zero-demand source are provably
         # 0 and were not created, so their constraints would be vacuous.
-        for i, s, c, k in product(self.nodes, self.sources, self.chunks, self.epochs):
+        for i, s, c, k in ((i, s, c, k) for i in self.nodes for s, c in self.identities
+                           for k in self.epochs):
             self.node_constraint_helper(i, s, c, k)
         logging.debug(
             f'Finished adding node buffer and flow constraints in {time.time() - start}')
@@ -827,7 +844,7 @@ class MILPFormulation(BaseFormulation):
             rule, patterns, largest = self._same_epoch_rule(i, j, pools.get((i, j)))
             self.forward_copy_rules[(i, j)] = rule
             by_size = defaultdict(lambda: defaultdict(gp.LinExpr))     # k -> t -> sum of u_t
-            for s, c, k in product(self.sources, self.chunks, self.epochs):
+            for s, c, k in self._live_epochs():
                 if s == i or k == 0:
                     # the source's own data is native (nothing is forwarded), and at k = 0 a
                     # non-source buffer is empty, so the node constraint already forbids the send.
@@ -917,7 +934,7 @@ class MILPFormulation(BaseFormulation):
                 # every class's window reaches back to epoch 0 there.
                 for b in self.pace_classes(i, j):
                     for l in range(b + 1):
-                        for s, c in product(self.sources, self.chunks):
+                        for s, c in self.identities:
                             var = self._pace(s, i, j, c, k - l).get(b)
                             if var is not None:
                                 cap_constr.add(var, (beta_num_back + 1) / (b + 1))
@@ -927,7 +944,7 @@ class MILPFormulation(BaseFormulation):
             for l in range(beta_num_back + 1):
                 # Only demand-bearing sources carry flow; a zero-demand source's
                 # flow is 0 and contributes nothing to the link load.
-                for s, c in product(self.sources, self.chunks):
+                for s, c in self.identities:
                     if k - l >= 0:
                         cap_constr.add(self.flow[s][i][j][c][k - l])
             self.model.addConstr(
@@ -1004,7 +1021,7 @@ class MILPFormulation(BaseFormulation):
                     name='switch_order_%d_%d_%d_%d' % (s, v, c, k))
             return order[key]
 
-        for s, c, k in product(self.sources, self.chunks, self.epochs):
+        for s, c, k in self._live_epochs():
             for (a, b) in ss_links:
                 f = self.flow[s][a][b][c][k]
                 if not isinstance(f, gp.Var):
@@ -1063,7 +1080,7 @@ class MILPFormulation(BaseFormulation):
             outs = [v for v in self.nodes if topo.capacity[i][v] > 0]
             state = defaultdict(lambda: gp.LinExpr(0.0))
             thru = defaultdict(lambda: gp.LinExpr(0.0))
-            for s, c, k in product(self.sources, self.chunks, self.epochs):
+            for s, c, k in self._live_epochs():
                 streams = defaultdict(list)     # every class-b stream leaving i
                 copied = defaultdict(list)      # the copied ones: a merge, mirrored
                 for v in outs:
@@ -1152,7 +1169,8 @@ class MILPFormulation(BaseFormulation):
             for j in symmetry_nodes[1:]:
                 flow_equality_out_constr = gp.LinExpr(0.0)
                 flow_equality_in_constr = gp.LinExpr(0.0)
-                for s, l, c, k in product(self.sources, self.nodes, self.chunks, self.epochs):
+                for s, l, c, k in ((s, l, c, k) for s in self.sources for l in self.nodes
+                                   for c in self.live_chunks[s] for k in self.epochs):
                     flow_equality_out_constr.add(self.flow[s][i][l][c][k])
                     flow_equality_out_constr.add(self.flow[s][j][l][c][k], -1)
                     flow_equality_in_constr.add(self.flow[s][l][i][c][k])
@@ -1198,7 +1216,7 @@ class MILPFormulation(BaseFormulation):
                         # a class-b traversal keeps its first link busy for b + 1 epochs
                         for b in self.pace_classes(i, j):
                             for l in range(b + 1):
-                                for s, c in product(self.sources, self.chunks):
+                                for s, c in self.identities:
                                     var = self._pace(s, i, j, c, k - l).get(b)
                                     if var is not None:
                                         tmp.add(var)
@@ -1207,7 +1225,7 @@ class MILPFormulation(BaseFormulation):
                     if k - beta_num_back < 0:
                         continue
                     for l in range(beta_num_back + 1):
-                        for s, c in product(self.sources, self.chunks):
+                        for s, c in self.identities:
                             if k - l >= 0:
                                 tmp.add(self.flow[s][i][j][c][k - l])
                 self.model.addConstr(
@@ -1256,7 +1274,7 @@ class MILPFormulation(BaseFormulation):
                 for j in self.topology.switch_indices
                 if self.topology.capacity[i][j] > 0
             ]
-            for s, c, k in product(self.sources, self.chunks, self.epochs):
+            for s, c, k in self._live_epochs():
                 for (i, j) in switch_switch_links:
                     objective.add(self.flow[s][i][j][c][k], GAMMA)
 
@@ -1359,7 +1377,7 @@ class MILPFormulation(BaseFormulation):
         for d in self.nodes:
             if d in self.topology.switch_indices:
                 continue
-            need = sum(1 for s, c in product(self.sources, self.chunks)
+            need = sum(1 for s, c in self.identities
                        if s != d and self.demand[s][d][c])
             if need == 0:
                 continue
@@ -1421,7 +1439,7 @@ class MILPFormulation(BaseFormulation):
         a LinExpr as a constant.
         """
         instance = self.user_input.instance
-        demanded = [(s, d, c) for s, d, c in product(self.sources, self.nodes, self.chunks)
+        demanded = [(s, d, c) for s in self.sources for d in self.nodes for c in self.live_chunks[s]
                     if self.demand[s][d][c]]
         self.makespan_earliest = self.ingress_earliest_epoch()
         makespan = self.makespan_tier(
@@ -1430,7 +1448,7 @@ class MILPFormulation(BaseFormulation):
 
         switch_chain = gp.LinExpr(0.0)
         for (i, j) in self.switch_ingress_links():
-            for s, c, k in product(self.sources, self.chunks, self.epochs):
+            for s, c, k in self._live_epochs():
                 switch_chain.add(self.flow[s][i][j][c][k], 1.0)
 
         tiers = [("makespan", makespan, instance.objective_makespan_rel_tol)]
@@ -1440,7 +1458,7 @@ class MILPFormulation(BaseFormulation):
                 for j in self.nodes:
                     if self.topology.capacity[n][j] <= 0:
                         continue
-                    for s, c, k in product(self.sources, self.chunks, self.epochs):
+                    for s, c, k in self._live_epochs():
                         if s != n:
                             relay.add(self.flow[s][n][j][c][k], 1.0)
             tiers.append(("host_relay", relay, instance.objective_relay_rel_tol))
@@ -1966,6 +1984,7 @@ class MILPFormulation(BaseFormulation):
              "branches": [{"to": b.receiver, "via": list(b.via), "ready": b.ready}
                           for b in x.fanout]}
             for x in self.sends]
+        self.write_demand_section(flows_str_info)
         return flows_str_info
 
     def find_demand_satisfied_k(self):

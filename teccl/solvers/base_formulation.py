@@ -178,6 +178,21 @@ class BaseFormulation(ABC):
     # Objective wiring
     # ---------------------------------------------------------------------------------
 
+    def write_demand_section(self, info: dict) -> None:
+        """A variable-size collective's "12-Demand" section (demand_input.demand_section): its
+        layout, chunk size and requested bytes, and a report against nccl-tests' bandwidth and the
+        cut bound on the requested bytes. "5-Algo_Bandwidth" becomes nccl-tests' algbw for such a schedule.
+        Nothing is written for a fixed-size collective, whose demand carries no byte request."""
+        units = getattr(self.demand_spec, "request", None)
+        if units is None:
+            return
+        from teccl.solvers.demand_input import demand_report, demand_section
+        report = demand_report(units, self.topology, info["4-Collective_Finish_Time"],
+                               getattr(self, "orbit_size", None))
+        info["5-Algo_Bandwidth"] = report["algbw_GBps"]
+        info["12-Demand"] = demand_section(units, report,
+                                           self.user_input.instance.collective.name.lower())
+
     def write_participants(self, info: dict) -> None:
         """Record the GPUs taking part ("0-Participants"), whichever of active_node_indices /
         passive_node_indices the input used, so a schedule describes its own participation."""

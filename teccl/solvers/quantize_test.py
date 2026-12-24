@@ -133,19 +133,30 @@ def test_fine_demand():
 
 
 def test_policy_validation():
-    for bad in ("bundle", 0, -2, True, 1.5):
+    for bad in ("bundle", 0, -2, True, 1.5, {"bytes": 0}, {"gcd_multiple": 1.5}, {"size": 4},
+                {"bytes": 4, "gcd_multiple": 2}):
         try:
             ChunkPolicy(bad)
         except ValueError:
             continue
         raise AssertionError(f"ChunkPolicy({bad!r}) was accepted")
     try:
-        ChunkPolicy("fine", rounding="ceil")
+        ChunkPolicy("fine", rounding="floor")
     except ValueError:
         pass
     else:
-        raise AssertionError("rounding='ceil' is not implemented yet")
-    print("  [5] a ChunkPolicy is validated where it is built")
+        raise AssertionError("rounding='floor' was accepted")
+    # ceil and the dict units are the root's (demand_input_test); a level refuses them until P5.
+    fine, tensor = _fine(HeteroTaperedCluster, Collective.ALLGATHER)
+    _coarse, mapping = abstract(fine)
+    for policy in (ChunkPolicy("cell", "ceil"), ChunkPolicy({"gcd_multiple": 2})):
+        for formulation in (Formulation.LP, Formulation.MILP):
+            try:
+                quantize(CollapsedDemand(tensor, mapping), policy, formulation)
+            except NotImplementedError:
+                continue
+            raise AssertionError(f"a level accepted {policy}")
+    print("  [5] a ChunkPolicy is validated where it is built; a level refuses ceil / dict units")
 
 
 if __name__ == "__main__":

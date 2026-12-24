@@ -111,6 +111,12 @@ class Collective(Enum):
     # in time (teccl/reduction.py, teccl/reduction_design.md).
     REDUCE_SCATTER = 5  # GPU s ends with the reduction of every GPU's shard s
     REDUCE = 6          # the root ends with the reduction of every GPU's data
+    # Variable-size collectives: the bytes per (source, destination) come from InstanceParams.demand
+    # (teccl/solvers/demand_input.py, teccl/demand_input_design.md).
+    ALLTOALLV = 7       # a P x P byte matrix: rank s sends demand[s][t] bytes to rank t
+
+# Collectives whose sizes come from InstanceParams.demand rather than num_chunks.
+V_COLLECTIVES = (Collective.ALLTOALLV,)
 
 class Formulation(Enum):
     """
@@ -259,6 +265,12 @@ class InstanceParams:
     formulation: Union[Formulation, List[Formulation]] = None
     root: int = 0 # Root GPU index for rooted collectives (GATHER / REDUCE destination, BROADCAST source); ignored otherwise
     num_chunks: int = 1 # Number of chunks to be transferred from each node to each other node
+    # The traffic of a variable-size collective (Collective.ALLTOALLV): a JSON block naming its source
+    # -- a byte matrix, a matrix file in nccl-tests' format, or a generator (nccl_spread,
+    # rccl_rotated, moe_expected) -- and how bytes become chunks. Parsed and validated by
+    # teccl.solvers.demand_input.DemandInput.from_json; must be unset for a fixed-size collective,
+    # whose size is num_chunks (left at 1 here).
+    demand: dict = None
     # Scalar (one policy for the whole solve) or a LIST indexed by hierarchy level depth, so each
     # level can size its own epoch; depths past the end take the last entry. See
     # resolve_epoch_policy, which is the ONLY place either field should be read. Note epoch_duration

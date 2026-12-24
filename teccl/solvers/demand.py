@@ -9,11 +9,11 @@ the tensor. Keeping the builders here -- Gurobi-free -- lets the coarsification 
 build demand without constructing a solver model. BaseFormulation just assigns the result.
 """
 from dataclasses import dataclass, replace
-from typing import Optional
+from typing import Any, Optional
 
 import numpy as np
 
-from teccl.input_data import Collective
+from teccl.input_data import V_COLLECTIVES, Collective
 from teccl.solvers.demand_layout import BROADCAST, GATHER, DemandLayout, kind_of
 from teccl.topologies.topology import Topology
 
@@ -28,11 +28,18 @@ class Demand:
     combined with every contribution (fan-in: ReduceScatter, Reduce). `volumes` marks a tensor of
     aggregate volumes of distinct data -- the LP's weighted coarse slot -- where a per-identity
     question (does this identity fan out?) has no answer.
+
+    `layout` says what the chunk labels mean when they are not a fixed collective's uniform labels
+    (a variable-size collective, teccl/solvers/demand_layout.py), and `request` is the byte demand
+    it was quantized from (quantize.RootUnits): the requested bytes, the chunk size, the padding.
+    Both are None for a fixed-size collective and for a hierarchy level's coarse demand.
     """
     tensor: np.ndarray
     combining: bool = False
     root: Optional[int] = None
     volumes: bool = False
+    layout: Optional[DemandLayout] = None
+    request: Optional[Any] = None
 
 
 def fan(d: Demand) -> np.ndarray:
@@ -76,6 +83,9 @@ def uniform_layout(collective: Collective, topology: Topology, num_chunks: int,
     """The layout of a fixed-size collective whose chunk axis is `num_chunks` wide (chunk_axis),
     over `topology`'s participants. A reducing collective has its dual's layout (build_demand_spec).
     """
+    if collective in V_COLLECTIVES:
+        raise ValueError(f"{collective.name} has no uniform layout; its demand comes from "
+                         f"InstanceParams.demand (demand_input.v_demand)")
     try:
         kind = kind_of(collective.name.lower())
     except ValueError:
@@ -176,7 +186,18 @@ def chunk_axis(collective: Collective, topology: Topology, num_chunks: int) -> i
 def requested_demand(instance, topology: Topology) -> Demand:
     """The demand the user asked for: `instance.num_chunks` chunks per (source, destination),
     in the frame the formulation solves (solved_frame). The ONE place a user's num_chunks becomes a
-    chunk axis, for flat and hierarchical solves alike."""
+    chunk axis, for flat and hierarchical solves alike.
+
+    A variable-size collective is built from `instance.demand` instead (demand_input.v_demand),
+    which also puts `topology` into the chunk size it quantized the bytes to. That is idempotent,
+    so calling this again on the same topology returns the same demand."""
+    if instance.collective in V_COLLECTIVES:
+        from teccl.solvers.demand_input import v_demand
+        return solved_frame(instance, v_demand(instance, topology))
+    if getattr(instance, "demand", None) is not None:
+        raise ValueError(f"InstanceParams.demand is only for a variable-size collective "
+                         f"({', '.join(c.name for c in V_COLLECTIVES)}); {instance.collective.name} "
+                         f"takes its size from num_chunks")
     num = chunk_axis(instance.collective, topology, instance.num_chunks)
     d = build_demand_spec(instance.collective, topology, num, instance.root)
     return solved_frame(instance, d)

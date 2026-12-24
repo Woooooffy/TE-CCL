@@ -1,4 +1,5 @@
 import logging
+import math
 from abc import ABC, abstractmethod
 from collections import Counter
 from itertools import product
@@ -373,6 +374,33 @@ class Topology(ABC):
                     max_time = max(max_time, time_for_chunk)
         assert max_time > 0, "Max time chunk is 0"
         return max_time
+
+    def set_chunk_bytes(self, chunk_bytes: int) -> None:
+        """Re-express this topology in chunks of `chunk_bytes` bytes (decimal GB, as chunk_size).
+
+        `capacity` is in chunks/s at `chunk_size`, so it scales by old / new chunk size, and both
+        cached epoch durations are re-derived (BaseFormulation.set_epoch_duration reads them
+        directly; see CoarseTopology.rescale_to_chunk, the integer-factor version a hierarchy level
+        uses). Setting the size the topology already has is a no-op, so calling this twice, or with
+        the default chunk, leaves every capacity bit-for-bit as built. `alpha` is a time and does
+        not change. The factor may be non-integer: a variable-size demand's unit comes from its
+        bytes (teccl/solvers/quantize.py), not from a multiple of chunk_size.
+        """
+        if chunk_bytes <= 0:
+            raise ValueError(f"chunk size must be positive, got {chunk_bytes} bytes")
+        new = chunk_bytes / 1e9
+        if math.isclose(new, self.chunk_size, rel_tol=1e-12):
+            return
+        factor = self.chunk_size / new
+        for row in self.capacity:
+            for j, c in enumerate(row):
+                if c:
+                    row[j] = c * factor
+        self.chunk_size = new
+        self.epoch_duration_fast_link = 0.0
+        self.epoch_duration_slow_link = 0.0
+        self.get_epoch_duration_fast_link()
+        self.get_epoch_duration_slow_link()
 
     def get_min_alpha(self) -> float:
         return min([min(filter(lambda x: x >= 0, row)) for row in self.alpha])

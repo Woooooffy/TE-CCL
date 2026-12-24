@@ -16,44 +16,111 @@ topology and the ChunkScale) in that unit. `quantize` is that operation, and eve
 the user's through `TECCLSolver`, a level's through `hierarchy.solve._solve_recursive` -- before
 handing the result to the same formulation entry (`scheduler.solve_on_topology`).
 
+A variable-size collective adds a fourth case, the ROOT's bytes -> chunks (`ByteRequest`): its
+classes are (source GPU, destination) blocks of bytes, and the unit is a chunk size in bytes.
+
 Policies (`ChunkPolicy.unit`):
 
-    "fine"     unit 1: one identity per chunk
-    "holder"   MILP: gcd of the (holder node, destination-cell set) class sizes
+    "fine"     unit 1: one identity per chunk (levels only: at the root a byte is no chunk)
+    "holder"   MILP: gcd of the (holder node, destination-cell set) class sizes;
+               root: gcd of the (source, destination) block bytes
     "cell"     MILP: gcd of the (cell, destination-cell set) class sizes;
                LP:   gcd of the (cell, destination cell) volumes -- the LP cannot copy, so each
-                     destination cell is its own commodity (this is abstract.level_chunk_units)
+                     destination cell is its own commodity (this is abstract.level_chunk_units);
+               root: the same as "holder" (a root holder is a GPU)
     int b      b identities per chunk; must divide every class (MILP: every holder class, else
-               every cell class, exactly as milp_chunking=int always has)
+               every cell class, exactly as milp_chunking=int always has). Levels only.
+    {"gcd_multiple": k}   root: k x the "holder" gcd
+    {"bytes": x}          root: x bytes per chunk
 
-Rounding is "exact" only for now: a unit that does not divide a class is an error, never a silent
-padding. "ceil" (a partially filled last unit) is a later phase (teccl/demand_input_design.md §5.3).
+Rounding: "exact" -- a unit that does not divide a class is an error naming it -- or, at the root,
+"ceil": a block of n bytes gets ceil(n / unit) chunks, the last partly filled, and the padding is
+recorded (RootUnits). At a level "ceil" and gcd_multiple are phase P5
+(teccl/demand_input_design.md §5.3, §5.5).
 """
+import math
 from dataclasses import dataclass
-from typing import Any, Optional, Union
+from functools import reduce
+from typing import Any, Dict, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
 from teccl.input_data import Formulation
 from teccl.solvers.demand import Demand
+from teccl.solvers.demand_layout import ALLTOALL, DemandLayout
 
 POLICY_NAMES = ("fine", "holder", "cell")
-ROUNDINGS = ("exact",)
+ROUNDINGS = ("exact", "ceil")
+
+
+def _positive_int(x) -> bool:
+    return isinstance(x, int) and not isinstance(x, bool) and x > 0
 
 
 @dataclass(frozen=True)
 class ChunkPolicy:
     """How a solve picks its chunk unit; see the module docstring."""
-    unit: Union[str, int] = "fine"
+    unit: Union[str, int, Dict] = "fine"
     rounding: str = "exact"
 
     def __post_init__(self) -> None:
         u = self.unit
-        if not (u in POLICY_NAMES or (isinstance(u, int) and not isinstance(u, bool) and u > 0)):
-            raise ValueError(f"chunk unit must be one of {POLICY_NAMES} or a positive int, "
+        ok = u in POLICY_NAMES or _positive_int(u) or (
+            isinstance(u, dict) and len(u) == 1 and
+            (("bytes" in u and _positive_int(u["bytes"])) or
+             ("gcd_multiple" in u and _positive_int(u["gcd_multiple"]))))
+        if not ok:
+            raise ValueError(f"chunk unit must be one of {POLICY_NAMES}, a positive int, "
+                             f"{{'bytes': x}} or {{'gcd_multiple': k}} with positive ints, "
                              f"got {u!r}")
         if self.rounding not in ROUNDINGS:
             raise ValueError(f"chunk rounding must be one of {ROUNDINGS}, got {self.rounding!r}")
+
+    @classmethod
+    def from_json(cls, d) -> "ChunkPolicy":
+        """{"unit": ..., "rounding": ...}, or a bare unit."""
+        if not isinstance(d, dict) or not ({"unit", "rounding"} & set(d)):
+            return cls(d)
+        unknown = set(d) - {"unit", "rounding"}
+        if unknown:
+            raise ValueError(f"unknown chunk policy field(s) {sorted(unknown)}")
+        return cls(d.get("unit", "fine"), d.get("rounding", "exact"))
+
+    def is_level_policy(self) -> bool:
+        """What a hierarchy level accepts today: exact rounding of a named or int unit."""
+        return self.rounding == "exact" and not isinstance(self.unit, dict)
+
+
+@dataclass(frozen=True)
+class ByteRequest:
+    """A variable-size collective's demand before it has a chunk size: `requested[s][t]` bytes
+    from rank slot s to rank slot t (the diagonal is s's local copy), over node ids `ranks` of a
+    topology with `num_nodes` nodes."""
+    kind: str
+    ranks: Tuple[int, ...]
+    requested: np.ndarray
+    num_nodes: int
+    max_identities: int = 65536
+
+
+@dataclass(frozen=True, eq=False)
+class RootUnits:
+    """A ByteRequest in chunks: the chunk size, the layout (chunks per block), and what the
+    rounding cost. `padded` = layout counts x unit_bytes; padding = padded - requested."""
+    unit_bytes: int
+    rounding: str
+    requested: np.ndarray
+    layout: DemandLayout
+
+    @property
+    def padded(self) -> np.ndarray:
+        return np.asarray(self.layout.counts, dtype=np.int64) * self.unit_bytes
+
+    def padding_bytes(self, network_only: bool = True) -> int:
+        pad = self.padded - self.requested
+        if network_only:
+            np.fill_diagonal(pad, 0)
+        return int(pad.sum())
 
 
 @dataclass
@@ -79,12 +146,20 @@ class Quantized:
     milp_demand: Optional[Any] = None
 
 
-def quantize(demand: Union[Demand, CollapsedDemand], policy: ChunkPolicy,
+def quantize(demand: Union[Demand, CollapsedDemand, ByteRequest], policy: ChunkPolicy,
              formulation: Optional[Formulation] = None) -> Quantized:
     """Express `demand` in the unit `policy` picks for `formulation`. See the module docstring.
-    `formulation` decides a level's classes; a solve's own (fine) demand does not need it."""
+    `formulation` decides a level's classes; a solve's own (fine) demand does not need it. For a
+    ByteRequest, `unit` is the chunk size in BYTES and `demand.request` the RootUnits."""
+    if isinstance(demand, ByteRequest):
+        return _quantize_bytes(demand, policy)
     if isinstance(demand, Demand):
         return _quantize_fine(demand, policy)
+    if not policy.is_level_policy():
+        raise NotImplementedError(
+            f"chunk policy {policy} at a hierarchy level: ceil rounding and gcd_multiple / bytes "
+            f"units are phase P5 (teccl/demand_input_design.md §5.5); levels take exact named or "
+            f"int units")
     if isinstance(demand, CollapsedDemand):
         if formulation == Formulation.MILP:
             return _quantize_collapsed_milp(demand, policy)
@@ -100,6 +175,57 @@ def _quantize_fine(demand: Demand, policy: ChunkPolicy) -> Quantized:
             f"chunk unit {policy.unit!r} on a solve's own (fine) demand is not implemented yet; "
             f"only 'fine' is")
     return Quantized(unit=1, demand=demand)
+
+
+def _quantize_bytes(req: ByteRequest, policy: ChunkPolicy) -> Quantized:
+    """The root of a variable-size collective: (source, destination) blocks of bytes -> chunks.
+
+    The CLASSES are the off-diagonal blocks: the diagonal is s's local copy, never a network
+    demand, so it neither shapes the unit nor has to divide by it -- it is always rounded up (its
+    padding is a local copy's, and its labels are dead slots the MILP never builds)."""
+    if req.kind != ALLTOALL:
+        raise NotImplementedError(f"byte requests of kind {req.kind!r} are phase P6")
+    B = np.asarray(req.requested, dtype=np.int64)
+    P = len(req.ranks)
+    if B.shape != (P, P):
+        raise ValueError(f"a byte request over {P} ranks needs a {P} x {P} matrix, got {B.shape}")
+    if (B < 0).any():
+        raise ValueError("requested bytes must be non-negative")
+    off = ~np.eye(P, dtype=bool)
+    classes = sorted({int(b) for b in B[off] if b > 0})
+    if not classes:
+        raise ValueError("the request has no traffic between different ranks; nothing to schedule")
+
+    u = policy.unit
+    if u in ("holder", "cell"):
+        unit = reduce(math.gcd, classes)
+    elif isinstance(u, dict) and "gcd_multiple" in u:
+        unit = u["gcd_multiple"] * reduce(math.gcd, classes)
+    elif isinstance(u, dict) and "bytes" in u:
+        unit = u["bytes"]
+    else:
+        raise ValueError(f"chunk unit {u!r} does not apply to a byte request: use 'holder', "
+                         f"{{'gcd_multiple': k}} or {{'bytes': x}}")
+
+    if policy.rounding == "exact":
+        bad = [(req.ranks[s], req.ranks[t], int(B[s][t])) for s in range(P) for t in range(P)
+               if s != t and B[s][t] % unit]
+        if bad:
+            raise ValueError(
+                f"a chunk of {unit} bytes does not divide {len(bad)} block(s) under exact "
+                f"rounding, e.g. (source, destination, bytes) {bad[:5]}; use rounding 'ceil', or "
+                f"unit 'holder' (the gcd, {reduce(math.gcd, classes)} bytes)")
+    counts = -(-B // unit)                                           # ceil
+    network = int(counts[off].sum())
+    if network > req.max_identities:
+        raise ValueError(
+            f"a chunk of {unit} bytes makes {network} network chunks, above max_identities "
+            f"{req.max_identities}; pick a larger chunk (e.g. {{'gcd_multiple': k}}) or raise "
+            f"the guard")
+    layout = DemandLayout(ALLTOALL, tuple(req.ranks), counts.tolist())
+    units = RootUnits(unit_bytes=int(unit), rounding=policy.rounding, requested=B, layout=layout)
+    return Quantized(unit=int(unit),
+                     demand=Demand(layout.tensor(req.num_nodes), layout=layout, request=units))
 
 
 def _quantize_collapsed_lp(demand: CollapsedDemand, policy: ChunkPolicy) -> Quantized:

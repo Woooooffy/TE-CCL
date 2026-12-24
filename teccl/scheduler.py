@@ -2,6 +2,7 @@ import copy
 import json
 import logging
 import math
+import os
 import pathlib
 from time import time
 from typing import Dict, Optional, Tuple, Union
@@ -89,6 +90,11 @@ class TECCLSolver(object):
         # the user's own identities the unit is the identity, so this is exact.
         demand = quantize(solved_frame(user_input.instance, requested), ChunkPolicy("fine")).demand
         self._set_demand(demand)
+        if user_input.instance.hierarchical and demand.request is not None:
+            raise NotImplementedError(
+                f"{user_input.instance.collective.name} is solved flat for now: a hierarchy level "
+                f"needs ceil rounding of its coarse units, which is phase P5 "
+                f"(teccl/demand_input_design.md §5.5). Unset hierarchical.")
         if user_input.instance.hierarchical:
             # No flat solver: each level builds its own (see solve_hierarchy). Building one here
             # would not just waste a model on the full fine topology -- get_solver's LP AllGather
@@ -102,8 +108,16 @@ class TECCLSolver(object):
     def _set_demand(self, demand: Demand, epoch_search_chunks: Optional[int] = None) -> None:
         """What every formulation this solve builds satisfies (get_solver hands it to each one, so
         the feasible search and the iterative epoch search solve the same demand), and how many
-        chunks the initial feasible-time estimate assumes per (source, destination)."""
+        chunks the initial feasible-time estimate assumes per (source, destination).
+
+        A variable-size collective has no per-pair count: the estimate (num_chunks * n / 2 chunk
+        times) is sized from its busiest port instead, so that the product is the most chunks any
+        rank sends or receives -- an upper bound however skewed the matrix is."""
         self.demand = demand
+        if epoch_search_chunks is None and getattr(demand, "request", None) is not None:
+            from teccl.solvers.demand_input import max_rank_chunks
+            epoch_search_chunks = (2 * max_rank_chunks(demand.layout)
+                                   / len(self.topology_obj.capacity))
         self.epoch_search_chunks = (epoch_search_chunks if epoch_search_chunks is not None
                                     else self.user_input.instance.num_chunks)
 
@@ -498,6 +512,13 @@ class TECCLSolver(object):
             with open(output_file, 'w+') as f:
                 f.write(schedule_json(epoch_result_schedule_solver[best_epochs]["schedule"][1]))
             print(f'Schedule written to {output_file}')
+            if getattr(self.demand, "request", None) is not None:
+                # The realized matrix in nccl-tests' format, to replay the same traffic there.
+                from teccl.solvers.demand_input import write_replay_matrix
+                replay = f"{os.path.splitext(output_file)[0]}_a2av_matrix.txt"
+                write_replay_matrix(replay, self.demand.request.requested)
+                print(f'Requested matrix written to {replay} '
+                      f'(NCCL_TESTS_ALLTOALLV_MATRIX_FILE format)')
 
 
         else:

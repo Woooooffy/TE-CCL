@@ -974,3 +974,56 @@ label arithmetically any more, so the naming costs nothing.
   AllToAll, hierarchical AllGather LP / MILP, NestedCluster, ForestColl RS LP): identical schedule
   JSONs and XML; the two partial MILPs 2C / 3A hit 600 s on both.
 * The 37 test modules pass.
+
+## 19. As built: P3 (2026-12-24)
+
+**Input.** `Collective.ALLTOALLV = 7` only; AllGatherV / ReduceScatterV stay P6. `InstanceParams.demand`
+is parsed by `DemandInput.from_json` (`teccl/solvers/demand_input.py`, unknown keys refused) inside
+`requested_demand`, not in `cli/solve.py`, so a programmatic caller is validated the same way. The
+five sources of §4.2 are built; `scale` is rounded half up. `moe_expected`'s `hot_order` deals zipf
+popularity ranks round-robin over the ranks (`spread`) or fills each rank's experts in turn
+(`packed`); an explicit popularity list is by expert id.
+
+**Root quantization** is `quantize(ByteRequest, ChunkPolicy)` -> `RootUnits` (unit bytes, layout,
+requested bytes, padding). Its classes are the OFF-diagonal blocks: the diagonal is a local copy,
+never shapes the unit and is always rounded up (its labels are dead slots, below). Default
+`{"bytes": chunk_size}` with `ceil`. `max_identities` counts network chunks. A hierarchy level
+refuses `ceil` and the dict units until P5.
+
+**`Topology.set_chunk_bytes`** is on the base class (idempotent; `built_chunk_size` remembers the
+input chunk for the default unit and a matrix in `"chunks"`). `CoarseTopology.rescale_to_chunk` is
+left as it was: its exact integer division keeps every hierarchical capacity bit-identical.
+
+**`12-Demand`** is written only for a v-collective, so fixed-size schedules are unchanged:
+`collective`, `layout`, `unit_bytes`, `rounding`, `refinement` (1), `requested_bytes`, `report`.
+`5-Algo_Bandwidth` is nccl-tests' algbw for such a schedule. Deviations from §8:
+* **`lower_bound_s` is a directed cut bound** on the requested bytes, not the per-GPU port bound.
+  On mini_2gpu_1nic the port bound was 100x too weak (a GPU's 900 GB/s NVSwitch port against the
+  25 GB/s leg its traffic must leave by, and two GPUs sharing that NIC). Every node subset for at
+  most 20 nodes; above that every single node and every declared cell, with their complements.
+* `symmetry_group_order` is the LP's orbit size; the MILP's is not stored on the formulation (None).
+* The replay matrix is `<schedule file stem>_a2av_matrix.txt`.
+
+**Feasible search (B5):** for a v-collective `epoch_search_chunks = 2 * max_rank_chunks / n`, so the
+estimate's `epoch_search_chunks * n / 2` is the busiest port's network chunk count.
+
+**Not yet:** hierarchical v-collectives (`NotImplementedError`, P5); ncclize does not read
+`12-Demand`, so an AllToAllV schedule cannot be lowered to XML yet (P4).
+
+**MILP dead slots, everywhere** (decided 2026-12-24: also for existing work). The MILP keeps
+`live_chunks[s]` (labels some node wants) and `identities`; every (s, c) loop walks them in the
+order the full product would. A dead label's buffer starts at max-demand 0, so the removal is exact.
+Among fixed collectives only AllToAll has dead labels (its diagonal); AllGather, RS, Gather and
+Broadcast models are unchanged, and the LP has no per-chunk variables. On the seven AllToAll MILP
+sample inputs the model loses 12-49 % of its columns and 10-42 % of its rows; the three that finish
+prove the same optimum as before (the 2B schedule differs, a TOTAL_DEMAND tie with 4 more hops).
+
+**Suite (§11)**, `teccl/examples/a2av_suite/gen_inputs.py`: star (3 GPUs), mini4 (case 2B's four
+active GPUs) and mini8, patterns 1-10 (13 variants), LP everywhere and MILP on star / mini4, chunk =
+half the base block. 54 of 61 solve within 300 s; every run without padding finishes exactly at its
+cut bound, the rest are above it by the padding (up to 37.5 %) and the epoch grid; where the MILP
+finishes it equals the LP. The 7 MILP time-outs are the larger chunk counts (27-84 chunks) and
+star's hot sender: the MILP's feasible-time probes have an ingress floor
+(`ingress_earliest_epoch`) but no egress one, so a hot SENDER's short horizons are proven
+infeasible by search while the mirrored hot receiver's are refused at once. Fixed collectives never
+had a lopsided sender to show it.
