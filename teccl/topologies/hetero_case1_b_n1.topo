@@ -1,0 +1,60 @@
+// Heterogeneous Case 1b: 2 x DGX H200 + 2 x DGX B300, 32 GPUs, network N1.
+// Design: teccl/hetero_case1_design.md (sections 2 and 3).
+//
+// HOSTS. Each host is one NVSwitch node with one link per GPU (a cell, so the hierarchical
+// solve folds it), and every GPU has its own NIC link to the network, as rail256 and pod256
+// write it: the NIC and its PCIe leg are not separate nodes (the PCIe leg is never the
+// bottleneck at these rates).
+//   DGX H200       NVSwitch 450 GB/s per GPU, NIC 400G (50 GB/s)
+//   DGX B300       NVSwitch 900 GB/s per GPU, NIC 800G (100 GB/s)
+// Every rate is PER DIRECTION (each link carries that much each way), unlike rail256's
+// 1800 GB/s NVSwitch, which is B200's bidirectional figure.
+//
+// NUMBERING. Old hosts first: srv0, srv1 = h200 (GPUs 0-15), srv2, srv3 = b300 (GPUs 16-31).
+// The workloads in the design doc rely on this.
+//
+// LATENCY. 700 ns on every link, the rail256 / pod256 convention.
+//
+// NETWORK N1, one shared switch. All 32 NICs on one switch; the hosts differ only at their
+// ports. This is the "lab bought one switch" case.
+// The B300 ports run at 800G, which an NDR (400G) switch cannot do; the switch is modeled as
+// ideal, with each port at its NIC's rate (an XDR-class part, or 2 x 400G breakout).
+
+module server_h200() {
+    node nvsw type=nvswitch;
+    for g in (0, 7) {
+        node gpu{g} type=gpu;
+        link gpu{g} nvsw bandwidth=450[GBps] latency=700[ns];
+    }
+}
+
+module server_b300() {
+    node nvsw type=nvswitch;
+    for g in (0, 7) {
+        node gpu{g} type=gpu;
+        link gpu{g} nvsw bandwidth=900[GBps] latency=700[ns];
+    }
+}
+
+module main() {
+    rdma L2AckInterval=0 L2ChunkSize=4000 Mtu=4096 CcMode=12;
+
+    node sw type=switch;
+
+    use server_h200() as srv0 cell;
+    for g in (0, 7) {
+        link srv0.gpu{g} sw bandwidth=400[Gbps] latency=700[ns];
+    }
+    use server_h200() as srv1 cell;
+    for g in (0, 7) {
+        link srv1.gpu{g} sw bandwidth=400[Gbps] latency=700[ns];
+    }
+    use server_b300() as srv2 cell;
+    for g in (0, 7) {
+        link srv2.gpu{g} sw bandwidth=800[Gbps] latency=700[ns];
+    }
+    use server_b300() as srv3 cell;
+    for g in (0, 7) {
+        link srv3.gpu{g} sw bandwidth=800[Gbps] latency=700[ns];
+    }
+}

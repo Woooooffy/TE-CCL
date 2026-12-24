@@ -1,0 +1,36 @@
+{
+    "_comment": "Hetero Case 1c W0 (uniform control), 2 x DGX A100 80GB + 2 x DGX H100, network N2 (one leaf per generation + spine, non-blocking); teccl/hetero_case1_design.md. NVSwitch 300 / 450 GB/s per GPU, NIC 25 / 50 GB/s per GPU (old / new), per direction. GPUs 0-15 old, 16-31 new. Flat LP AllToAll, settings as syccl_a100_32gpu_flat_alltoall.json: 1 GB per (src, dst) pair. NIC bound 0.96 s (192 GB off each host through 8 ports of the slowest NIC). Root epoch 0.08 s puts that bound at exactly 12 epochs; on N2 tapered the spine may bind instead, and num_epochs=-1 finds the count.",
+    "TopologyParams": {
+        "topo_file": "teccl/topologies/hetero_case1_c_n2.topo",
+        "name": "HeteroCase1CN2",
+        "chassis": 1,
+        "chunk_size": 1
+    },
+    "GurobiParams": {
+        "time_limit": 5,
+        "feasibility_tol": 1e-06,
+        "optimality_tol": 1e-06,
+        "output_flag": 1,
+        "log_file": "_hetero_case1_c_n2_flat_alltoall",
+        "log_to_console": 0,
+        "method": -1,
+        "crossover": -1
+    },
+    "InstanceParams": {
+        "collective": 2,
+        "formulation": 2,
+        "switch_copy": false,
+        "num_chunks": 1,
+        "epoch_type": 3,
+        "epoch_duration": 0.08,
+        "epoch_multiplier": 1,
+        "num_epochs": -1,
+        "alpha_threshold": 0.1,
+        "switch_pipeline": true,
+        "symmetry": true,
+        "objective_type": 6,
+        "solution_method": 1,
+        "hierarchical": false,
+        "schedule_output_file": "Schedules/hetero_case1_c_n2_flat_alltoall.json"
+    }
+}
