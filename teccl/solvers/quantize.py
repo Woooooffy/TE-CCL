@@ -17,7 +17,8 @@ the user's through `TECCLSolver`, a level's through `hierarchy.solve._solve_recu
 handing the result to the same formulation entry (`scheduler.solve_on_topology`).
 
 A variable-size collective adds a fourth case, the ROOT's bytes -> chunks (`ByteRequest`): its
-classes are (source GPU, destination) blocks of bytes, and the unit is a chunk size in bytes.
+classes are its blocks of bytes -- (source GPU, destination) for AllToAllV, one per source GPU for
+AllGatherV -- and the unit is a chunk size in bytes.
 
 Policies (`ChunkPolicy.unit`):
 
@@ -47,7 +48,7 @@ import numpy as np
 
 from teccl.input_data import Formulation
 from teccl.solvers.demand import Demand
-from teccl.solvers.demand_layout import ALLTOALL, DemandLayout
+from teccl.solvers.demand_layout import ALLGATHER, ALLTOALL, DemandLayout
 
 POLICY_NAMES = ("fine", "holder", "cell")
 ROUNDINGS = ("exact", "ceil")
@@ -93,9 +94,10 @@ class ChunkPolicy:
 
 @dataclass(frozen=True)
 class ByteRequest:
-    """A variable-size collective's demand before it has a chunk size: `requested[s][t]` bytes
-    from rank slot s to rank slot t (the diagonal is s's local copy), over node ids `ranks` of a
-    topology with `num_nodes` nodes."""
+    """A variable-size collective's demand before it has a chunk size, over node ids `ranks` of a
+    topology with `num_nodes` nodes, in the shape of its layout kind's counts: AllToAll
+    `requested[s][t]` bytes from rank slot s to rank slot t (the diagonal is s's local copy);
+    AllGather `requested[s]` bytes of rank slot s, wanted by every other rank."""
     kind: str
     ranks: Tuple[int, ...]
     requested: np.ndarray
@@ -117,8 +119,11 @@ class RootUnits:
         return np.asarray(self.layout.counts, dtype=np.int64) * self.unit_bytes
 
     def padding_bytes(self, network_only: bool = True) -> int:
+        """Bytes of padding, each padded chunk counted once (an AllGather chunk is delivered to
+        every other rank, but padded once). `network_only` leaves out AllToAll's diagonal, the
+        local copies."""
         pad = self.padded - self.requested
-        if network_only:
+        if network_only and pad.ndim == 2:
             np.fill_diagonal(pad, 0)
         return int(pad.sum())
 
@@ -178,21 +183,27 @@ def _quantize_fine(demand: Demand, policy: ChunkPolicy) -> Quantized:
 
 
 def _quantize_bytes(req: ByteRequest, policy: ChunkPolicy) -> Quantized:
-    """The root of a variable-size collective: (source, destination) blocks of bytes -> chunks.
+    """The root of a variable-size collective: blocks of bytes -> chunks, for either layout kind.
 
-    The CLASSES are the off-diagonal blocks: the diagonal is s's local copy, never a network
-    demand, so it neither shapes the unit nor has to divide by it -- it is always rounded up (its
-    padding is a local copy's, and its labels are dead slots the MILP never builds)."""
-    if req.kind != ALLTOALL:
-        raise NotImplementedError(f"byte requests of kind {req.kind!r} are phase P6")
+    The CLASSES are the network blocks. AllToAll: the off-diagonal (source, destination) blocks --
+    the diagonal is s's local copy, never a network demand, so it neither shapes the unit nor has
+    to divide by it; it is always rounded up (its padding is a local copy's, and its labels are
+    dead slots the MILP never builds). AllGather: every source's block, which every other rank
+    wants. The rest -- the unit, the rounding, the guard -- is the same for both."""
     B = np.asarray(req.requested, dtype=np.int64)
     P = len(req.ranks)
-    if B.shape != (P, P):
-        raise ValueError(f"a byte request over {P} ranks needs a {P} x {P} matrix, got {B.shape}")
+    if req.kind == ALLTOALL:
+        shape, network = (P, P), ~np.eye(P, dtype=bool)
+    elif req.kind == ALLGATHER:
+        shape, network = (P,), np.full(P, P > 1)
+    else:
+        raise NotImplementedError(f"byte requests of kind {req.kind!r} are not supported")
+    if B.shape != shape:
+        raise ValueError(f"a {req.kind} byte request over {P} ranks needs shape {shape}, got "
+                         f"{B.shape}")
     if (B < 0).any():
         raise ValueError("requested bytes must be non-negative")
-    off = ~np.eye(P, dtype=bool)
-    classes = sorted({int(b) for b in B[off] if b > 0})
+    classes = sorted({int(b) for b in B[network] if b > 0})
     if not classes:
         raise ValueError("the request has no traffic between different ranks; nothing to schedule")
 
@@ -208,21 +219,23 @@ def _quantize_bytes(req: ByteRequest, policy: ChunkPolicy) -> Quantized:
                          f"{{'gcd_multiple': k}} or {{'bytes': x}}")
 
     if policy.rounding == "exact":
-        bad = [(req.ranks[s], req.ranks[t], int(B[s][t])) for s in range(P) for t in range(P)
-               if s != t and B[s][t] % unit]
+        bad = [tuple(req.ranks[i] for i in at) + (int(B[at]),)
+               for at in zip(*np.nonzero(network & (B % unit != 0)))]
         if bad:
+            what = ("(source, destination, bytes)" if req.kind == ALLTOALL
+                    else "(source, bytes)")
             raise ValueError(
                 f"a chunk of {unit} bytes does not divide {len(bad)} block(s) under exact "
-                f"rounding, e.g. (source, destination, bytes) {bad[:5]}; use rounding 'ceil', or "
-                f"unit 'holder' (the gcd, {reduce(math.gcd, classes)} bytes)")
+                f"rounding, e.g. {what} {bad[:5]}; use rounding 'ceil', or unit 'holder' (the "
+                f"gcd, {reduce(math.gcd, classes)} bytes)")
     counts = -(-B // unit)                                           # ceil
-    network = int(counts[off].sum())
-    if network > req.max_identities:
+    chunks = int(counts[network].sum())
+    if chunks > req.max_identities:
         raise ValueError(
-            f"a chunk of {unit} bytes makes {network} network chunks, above max_identities "
+            f"a chunk of {unit} bytes makes {chunks} network chunks, above max_identities "
             f"{req.max_identities}; pick a larger chunk (e.g. {{'gcd_multiple': k}}) or raise "
             f"the guard")
-    layout = DemandLayout(ALLTOALL, tuple(req.ranks), counts.tolist())
+    layout = DemandLayout(req.kind, tuple(req.ranks), counts.tolist())
     units = RootUnits(unit_bytes=int(unit), rounding=policy.rounding, requested=B, layout=layout)
     return Quantized(unit=int(unit),
                      demand=Demand(layout.tensor(req.num_nodes), layout=layout, request=units))

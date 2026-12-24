@@ -513,12 +513,13 @@ class TECCLSolver(object):
                 f.write(schedule_json(epoch_result_schedule_solver[best_epochs]["schedule"][1]))
             print(f'Schedule written to {output_file}')
             if getattr(self.demand, "request", None) is not None:
-                # The realized matrix in nccl-tests' format, to replay the same traffic there.
-                from teccl.solvers.demand_input import write_replay_matrix
-                replay = f"{os.path.splitext(output_file)[0]}_a2av_matrix.txt"
-                write_replay_matrix(replay, self.demand.request.requested)
-                print(f'Requested matrix written to {replay} '
-                      f'(NCCL_TESTS_ALLTOALLV_MATRIX_FILE format)')
+                # The realized request, to replay the same traffic (a matrix in nccl-tests'
+                # format, or a counts file).
+                from teccl.solvers.demand_input import REPLAY_SUFFIX, write_replay
+                name = user_input.instance.collective.name.lower()
+                replay = f"{os.path.splitext(output_file)[0]}{REPLAY_SUFFIX[name]}"
+                write_replay(replay, self.demand.request.requested)
+                print(f'Requested bytes written to {replay}')
 
 
         else:

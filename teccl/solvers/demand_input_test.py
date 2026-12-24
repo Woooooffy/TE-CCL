@@ -13,8 +13,13 @@ bytes -> chunks, and AllToAllV through the real formulations.
   [6] the cut bound finds a shared NIC that no single GPU's ports reveal
   [7] T4: a uniform AllToAllV is ALLTOALL at the solver -- the same schedule from the LP and from
       the MILP, plus its 12-Demand section; the MILP builds no variable for a dead label
+  [8] AllGatherV input (P6): counts / counts_file, the same root rounding as a matrix (one class
+      per source), a zero contributor, the copy-aware cut bound, sources matched to collectives
+  [9] a uniform AllGatherV is ALLGATHER at the solver, LP and MILP
+  [10] a skewed AllGatherV (one heavy and one zero contributor) on the MILP: every chunk reaches
+      every other rank, dead labels get no variable, the makespan is at or above the cut bound
 
-[7] solves two tiny models with Gurobi (seconds). Run from the repo root:
+[7], [9] and [10] solve tiny models with Gurobi (seconds). Run from the repo root:
     PYTHONPATH=. python -m teccl.solvers.demand_input_test
 """
 import copy
@@ -28,8 +33,9 @@ import numpy as np
 from teccl.input_data import (Collective, EpochType, Formulation, ObjectiveType, TopologyParams,
                               UserInputParams)
 from teccl.solvers.demand_input import (DemandInput, cut_bound, moe_expected, nccl_spread,
-                                        read_matrix_file, rccl_rotated, write_replay_matrix)
-from teccl.solvers.demand_layout import ALLTOALL
+                                        read_counts_file, read_matrix_file, rccl_rotated, v_demand,
+                                        write_replay)
+from teccl.solvers.demand_layout import ALLGATHER, ALLTOALL
 from teccl.solvers.quantize import ByteRequest, ChunkPolicy, quantize
 from teccl.topologies.dsl_topology import DslTopology
 
@@ -84,10 +90,10 @@ def test_matrix_file():
     M = np.array([[0, 7, 9], [3, 0, 1], [2, 5, 0]])
     with tempfile.TemporaryDirectory() as d:
         path = os.path.join(d, "m.txt")
-        write_replay_matrix(path, M)
+        write_replay(path, M)
         assert (read_matrix_file(path, 3) == M).all()
         assert (DemandInput.from_json({"source": "matrix_file", "matrix_file": path})
-                .matrix_bytes(3, 1) == M).all()
+                .request_bytes(3, 1) == M).all()
         _refused(lambda: read_matrix_file(path, 4), "4 x 4")
         with open(path, "w") as f:
             f.write("1 2\n3\n")
@@ -138,7 +144,7 @@ def test_validation():
         ({"source": "nccl_spread"}, "needs ['size_bytes']"),
         (dict(ok, sizes=1), "unknown field(s) ['sizes']"),
         (dict(ok, unit="GB"), "'bytes' or 'chunks'"),
-        ({"source": "nccl_spread", "size_bytes": 64, "unit": "chunks"}, "is for a matrix"),
+        ({"source": "nccl_spread", "size_bytes": 64, "unit": "chunks"}, "is for given sizes"),
         (dict(ok, scale=0), "positive number"),
         (dict(ok, chunk={"unit": {"bytes": 0}}), "chunk unit"),
         (dict(ok, chunk={"unit": "holder", "rounding": "floor"}), "rounding"),
@@ -146,7 +152,7 @@ def test_validation():
     ]
     for d, needle in bad:
         _refused(lambda: DemandInput.from_json(d), needle)
-    scaled = DemandInput.from_json(dict(ok, scale=2.5, unit="chunks")).matrix_bytes(2, 4)
+    scaled = DemandInput.from_json(dict(ok, scale=2.5, unit="chunks")).request_bytes(2, 4)
     assert scaled.tolist() == [[0, 10], [10, 0]]
     print(f"[4] demand block: {len(bad)} invalid blocks refused; unit 'chunks' and scale applied")
 
@@ -184,7 +190,7 @@ def test_cut_bound():
           f"searched {lb['cuts_searched']}")
 
 
-def _input(collective, formulation, out):
+def _input(collective, formulation, out, demand=None, num_epochs=12):
     ui = UserInputParams()
     ui.topology = TopologyParams(topo_file=MINI, name="Mini2GPU1NIC", chassis=1, chunk_size=1,
                                  passive_node_indices=[1, 4, 6, 7])
@@ -195,12 +201,14 @@ def _input(collective, formulation, out):
     i.collective, i.formulation = collective, formulation
     i.switch_copy, i.num_chunks = False, 1
     i.epoch_type, i.epoch_duration, i.epoch_multiplier, i.num_epochs = (
-        EpochType.USER_INPUT, 0.08, 1, 12)
+        EpochType.USER_INPUT, 0.08, 1, num_epochs)
     i.alpha_threshold, i.switch_pipeline, i.symmetry = 0.1, True, True
     i.objective_type, i.hierarchical = ObjectiveType.LEXICOGRAPHIC, False
     i.schedule_output_file = out
     if collective == Collective.ALLTOALLV:
-        i.demand = {"source": "matrix", "matrix": [[10 ** 9] * 4 for _ in range(4)]}
+        i.demand = demand or {"source": "matrix", "matrix": [[10 ** 9] * 4 for _ in range(4)]}
+    elif collective == Collective.ALLGATHERV:
+        i.demand = demand or {"source": "counts", "counts": [10 ** 9] * 4}
     return ui
 
 
@@ -238,6 +246,116 @@ def test_uniform_a2av_is_alltoall():
                   f"plus 12-Demand and the replay matrix")
 
 
+def _qv(v, unit, rounding="ceil"):
+    req = ByteRequest(ALLGATHER, tuple(range(len(v))), np.asarray(v), len(v))
+    return quantize(req, ChunkPolicy(unit, rounding))
+
+
+def test_allgatherv_input():
+    q = _qv([25, 10, 0, 7], {"bytes": 10})
+    units = q.demand.request
+    assert units.layout.counts == (3, 1, 0, 1)
+    assert units.padding_bytes() == 5 + 0 + 0 + 3                   # once per chunk, not per receiver
+    assert (q.demand.tensor.sum(axis=2) == np.array(
+        [[0, 3, 3, 3], [1, 0, 1, 1], [0, 0, 0, 0], [1, 1, 1, 0]])).all()
+    _refused(lambda: _qv([25, 10, 0, 7], {"bytes": 10}, "exact"), "does not divide 2 block",
+             "(source, bytes)", "(0, 25)")
+    assert _qv([20, 30, 0, 10], "holder", "exact").unit == 10        # a zero block shapes nothing
+    g2 = _qv([20, 30, 0, 10], {"gcd_multiple": 2})
+    assert g2.unit == 20 and g2.demand.request.layout.counts == (1, 2, 0, 1)
+    _refused(lambda: quantize(ByteRequest(ALLGATHER, (0, 1), np.array([10, 10]), 2, 15),
+                              ChunkPolicy({"bytes": 1}, "ceil")), "max_identities 15")
+    _refused(lambda: _qv([5], "holder"), "no traffic between different ranks")
+    _refused(lambda: quantize(ByteRequest(ALLGATHER, (0, 1), np.ones((2, 2)), 2),
+                              ChunkPolicy("holder")), "needs shape (2,)")
+
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "counts.txt")
+        write_replay(path, [3, 0, 12])
+        assert open(path).read() == "3\n0\n12\n"
+        assert read_counts_file(path, 3).tolist() == [3, 0, 12]
+        _refused(lambda: read_counts_file(path, 4), "must hold 4 numbers")
+        inp = DemandInput.from_json({"source": "counts_file", "counts_file": path, "scale": 2})
+        assert inp.kind == ALLGATHER and inp.request_bytes(3, 1).tolist() == [6, 0, 24]
+    chunks = DemandInput.from_json({"source": "counts", "counts": [1, 2], "unit": "chunks"})
+    assert chunks.request_bytes(2, 4).tolist() == [4, 8]
+    _refused(lambda: DemandInput.from_json({"source": "counts", "counts": [1, -2]})
+             .request_bytes(2, 1), "non-negative")
+
+    for collective, demand, needle in [
+            (Collective.ALLGATHERV, {"source": "matrix", "matrix": [[0, 1], [1, 0]]},
+             "use one of ['counts', 'counts_file']"),
+            (Collective.ALLTOALLV, {"source": "counts", "counts": [1, 1, 1, 1]},
+             "describes a allgather request")]:
+        ui = _input(collective, Formulation.MILP, "unused.json", demand)
+        _refused(lambda: v_demand(ui.instance, _mini()), needle)
+
+    topo = _mini()
+    gpus = [0, 2, 3, 5]                      # 0, 2, 3 share one pod; its uplinks carry 12.5 GB/s
+    lb = cut_bound(np.full(4, 10 ** 9), gpus, topo, ALLGATHER)
+    assert abs(lb["bound_s"] - 0.24) < 1e-12 and {0, 2, 3} <= set(lb["cut"]), lb
+    print(f"[8] AllGatherV input: counts / counts_file, ceil and exact on one class per source, "
+          f"zero contributor; cut bound {lb['bound_s']:.2f} s (3 blocks leave the pod once)")
+
+
+def test_uniform_agv_is_allgather():
+    from teccl.scheduler import TECCLSolver
+
+    with tempfile.TemporaryDirectory() as d:
+        for formulation in (Formulation.LP, Formulation.MILP):
+            out = {}
+            for collective in (Collective.ALLGATHER, Collective.ALLGATHERV):
+                path = os.path.join(d, f"{collective.name}_{formulation.name}.json")
+                TECCLSolver(_input(collective, formulation, path)).solve()
+                with open(path) as f:
+                    out[collective] = json.load(f)
+            a, b = out[Collective.ALLGATHER], out[Collective.ALLGATHERV]
+            assert set(b) - set(a) == {"12-Demand"}, set(b) ^ set(a)
+            for k in a:
+                if k not in ("Solver_Time", "0-Collective", "5-Algo_Bandwidth"):
+                    assert a[k] == b[k], (formulation, k)
+            rep = b["12-Demand"]["report"]
+            assert b["0-Collective"] == "allgatherv" and rep["padding_bytes"] == 0
+            assert rep["network_chunks"] == 4 and rep["delivered_chunks"] == 12
+            assert abs(b["5-Algo_Bandwidth"] - 4e9 / b["4-Collective_Finish_Time"] / 1e9) < 1e-9
+            assert os.path.exists(path.replace(".json", "_agv_counts.txt"))
+            print(f"[9] {formulation.name}: uniform AllGatherV gives ALLGATHER's schedule "
+                  f"({a['4-Collective_Finish_Time']:.2f} s, bound {rep['lower_bound_s']:.2f} s)")
+
+
+def test_skewed_agv_milp():
+    from teccl.scheduler import TECCLSolver
+
+    counts = [3 * 10 ** 9, 10 ** 9, 0, 10 ** 9]             # ranks 0, 2, 3, 5; rank 3 sends nothing
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "agv.json")
+        solver = TECCLSolver(_input(Collective.ALLGATHERV, Formulation.MILP, path,
+                                    {"source": "counts", "counts": counts}, num_epochs=16))
+        solver.solve()
+        with open(path) as f:
+            info = json.load(f)
+        f = solver.best_solver
+        dead = [(s, c) for s in f.sources for c in f.chunks if not f.demand[s][:, c].any()]
+        assert 3 not in f.sources                     # it contributes nothing, so is no source
+        assert sorted(dead) == [(2, 1), (2, 2), (5, 1), (5, 2)], dead   # 1 of rank 0's 3 labels
+        assert all(not f.flow[s][i][j][c] for s, c in dead for i in f.flow[s]
+                   for j in f.flow[s][i]), "a dead label got a flow variable"
+        layout = solver.demand.layout
+        got = {(s, c, t) for s in f.sources for c in f.chunks for t in f.nodes
+               if f.demand[s][t][c] and f.total_demand_sat[s][t][c][f.num_epochs - 1].X > 0.5}
+        want = {(s, c, t) for s in layout.ranks for c in range(layout.num_labels(s))
+                for t in layout.destinations(s, c)}
+        assert got == want and len(want) == 5 * 3, (got ^ want)
+        rep = info["12-Demand"]["report"]
+        assert rep["network_bytes"] == 5 * 10 ** 9 and rep["max_recv_bytes"]["ranks"] == [3]
+        assert abs(rep["lower_bound_s"] - 0.32) < 1e-12        # blocks of 0 and 2 leave their pod
+        assert info["4-Collective_Finish_Time"] >= rep["lower_bound_s"] - 1e-9
+        assert open(path.replace(".json", "_agv_counts.txt")).read().split() == list(map(str, counts))
+        print(f"[10] skewed AllGatherV (MILP): all {len(want)} deliveries met, {len(dead)} dead "
+              f"labels unbuilt, {info['4-Collective_Finish_Time']:.2f} s vs bound "
+              f"{rep['lower_bound_s']:.2f} s")
+
+
 if __name__ == "__main__":
     test_generators()
     test_matrix_file()
@@ -246,4 +364,7 @@ if __name__ == "__main__":
     test_set_chunk_bytes()
     test_cut_bound()
     test_uniform_a2av_is_alltoall()
+    test_allgatherv_input()
+    test_uniform_agv_is_allgather()
+    test_skewed_agv_milp()
     print("demand_input_test: all passed")

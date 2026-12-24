@@ -7,28 +7,34 @@ v-schedule reports about itself (teccl/demand_input_design.md §4, §8).
                  "chunk": {"unit": {"bytes": 1048576}, "rounding": "ceil"}}
     }
 
-`DemandInput.from_json` parses and validates the block (unknown keys are errors); `matrix_bytes`
-realizes it as a P x P byte matrix, row = sending rank, over the topology's participants in
-ascending order (rank r = the r-th active GPU). `v_demand` quantizes that matrix into chunks with
-the same `quantize` every solve uses (teccl/solvers/quantize.py) and puts the topology into the
-chunk size it chose.
+`DemandInput.from_json` parses and validates the block (unknown keys are errors); `request_bytes`
+realizes it over the topology's participants in ascending order (rank r = the r-th active GPU): a
+P x P byte matrix, row = sending rank, for AllToAllV; a length-P byte vector, entry s = rank s's
+contribution, for AllGatherV. `v_demand` quantizes it into chunks with the same `quantize` every
+solve uses (teccl/solvers/quantize.py) and puts the topology into the chunk size it chose.
 
-Sources (`demand.source`):
+Sources (`demand.source`), by the layout kind they describe:
 
+  AllToAllV (a P x P matrix):
     matrix_file   nccl-tests' NCCL_TESTS_ALLTOALLV_MATRIX_FILE format: whitespace-separated, row i
                   = sender i, entry [i][j] = bytes i -> j, exactly P x P
     matrix        the same, inline (a list of P lists)
     nccl_spread   nccl-tests' generated pattern (src/alltoallv.cu), bit for bit
     rccl_rotated  rccl-tests' alltoallv pattern (src/alltoallv.cu)
     moe_expected  the expected MoE dispatch traffic for a known or predicted expert popularity
+  AllGatherV (a length-P vector; one block per rank, wanted by every other rank):
+    counts_file   whitespace-separated integers, entry s = rank s's bytes, exactly P of them (one
+                  per line is what the replay file writes, as MPI_Allgatherv's recvcounts)
+    counts        the same, inline (a list of P numbers)
 
-Common fields: `unit` ("bytes", or "chunks" of the topology's chunk_size, matrix sources only),
+Common fields: `unit` ("bytes", or "chunks" of the topology's chunk_size, data sources only),
 `scale` (multiplies every entry, as NCCL_TESTS_ALLTOALLV_MATRIX_SCALE; rounded half up), `chunk`
 (the root ChunkPolicy; default {"unit": {"bytes": chunk_size}, "rounding": "ceil"}) and
 `max_identities` (a guard on the network chunk count, default 65536).
 
-The diagonal is kept: it is the rank's local copy, counted in nccl-tests' bandwidth (and ours), never
-a network demand.
+The AllToAllV diagonal is kept: it is the rank's local copy, counted in nccl-tests' bandwidth (and
+ours), never a network demand. An AllGatherV rank's own block is likewise its local copy in its own
+receive buffer, and also what it sends: every other rank wants it.
 """
 import math
 from dataclasses import dataclass
@@ -36,7 +42,7 @@ from typing import Dict, Optional, Sequence
 
 import numpy as np
 
-from teccl.solvers.demand_layout import ALLTOALL
+from teccl.solvers.demand_layout import ALLGATHER, ALLTOALL, kind_of
 
 SOURCE_FIELDS = {
     "matrix_file": ({"matrix_file"}, set()),
@@ -45,9 +51,16 @@ SOURCE_FIELDS = {
     "rccl_rotated": ({"count"}, {"elt_size"}),
     "moe_expected": ({"tokens_per_rank", "bytes_per_token", "top_k", "num_experts"},
                      {"placement", "popularity", "hot_order"}),
+    "counts_file": ({"counts_file"}, set()),
+    "counts": ({"counts"}, set()),
 }
 COMMON_FIELDS = {"source", "unit", "scale", "chunk", "max_identities"}
-MATRIX_SOURCES = ("matrix_file", "matrix")
+# Sources that give the sizes themselves (rather than generating bytes), so they take unit "chunks".
+DATA_SOURCES = ("matrix_file", "matrix", "counts_file", "counts")
+# The layout kind each source describes: a matrix for AllToAllV, a vector for AllGatherV.
+SOURCE_KIND = {"matrix_file": ALLTOALL, "matrix": ALLTOALL, "nccl_spread": ALLTOALL,
+               "rccl_rotated": ALLTOALL, "moe_expected": ALLTOALL,
+               "counts_file": ALLGATHER, "counts": ALLGATHER}
 
 
 @dataclass
@@ -81,8 +94,9 @@ class DemandInput:
         unit = d.get("unit", "bytes")
         if unit not in ("bytes", "chunks"):
             raise ValueError(f"demand unit must be 'bytes' or 'chunks', got {unit!r}")
-        if unit == "chunks" and source not in MATRIX_SOURCES:
-            raise ValueError(f"demand unit 'chunks' is for a matrix; {source!r} generates bytes")
+        if unit == "chunks" and source not in DATA_SOURCES:
+            raise ValueError(f"demand unit 'chunks' is for given sizes ({', '.join(DATA_SOURCES)}); "
+                             f"{source!r} generates bytes")
         scale = d.get("scale", 1.0)
         if not (isinstance(scale, (int, float)) and scale > 0):
             raise ValueError(f"demand scale must be a positive number, got {scale!r}")
@@ -93,10 +107,20 @@ class DemandInput:
         params = {k: d[k] for k in required | optional if k in d}
         return cls(source, params, unit, float(scale), chunk, max_identities)
 
-    def matrix_bytes(self, P: int, chunk_bytes: int) -> np.ndarray:
-        """The realized P x P request in bytes (int64), `scale` applied."""
+    @property
+    def kind(self) -> str:
+        """The layout kind the source describes (SOURCE_KIND)."""
+        return SOURCE_KIND[self.source]
+
+    def request_bytes(self, P: int, chunk_bytes: int) -> np.ndarray:
+        """The realized request in bytes (int64), `scale` applied: P x P for AllToAllV, length P for
+        AllGatherV."""
         p = self.params
-        if self.source == "matrix_file":
+        if self.source == "counts_file":
+            M = read_counts_file(p["counts_file"], P)
+        elif self.source == "counts":
+            M = _vector(p["counts"], P, "demand.counts")
+        elif self.source == "matrix_file":
             M = read_matrix_file(p["matrix_file"], P)
         elif self.source == "matrix":
             M = _square(p["matrix"], P, "demand.matrix")
@@ -124,6 +148,28 @@ def _square(rows, P: int, what: str) -> np.ndarray:
     if (M < 0).any() or not np.isfinite(M).all():
         raise ValueError(f"{what} entries must be finite and non-negative")
     return M
+
+
+def _vector(values, P: int, what: str) -> np.ndarray:
+    v = np.asarray(values, dtype=np.float64)
+    if v.shape != (P,):
+        raise ValueError(f"{what} must hold {P} numbers (one per participating GPU), got shape "
+                         f"{v.shape}")
+    if (v < 0).any() or not np.isfinite(v).all():
+        raise ValueError(f"{what} entries must be finite and non-negative")
+    return v
+
+
+def read_counts_file(path: str, P: int) -> np.ndarray:
+    """Whitespace-separated integer byte counts, entry s = rank s's contribution (the format
+    write_replay writes for a vector, one per line)."""
+    with open(path) as f:
+        tokens = f.read().split()
+    try:
+        values = [int(x) for x in tokens]
+    except ValueError as e:
+        raise ValueError(f"{path}: entries must be integer byte counts ({e})") from None
+    return _vector(values, P, path)
 
 
 def read_matrix_file(path: str, P: int) -> np.ndarray:
@@ -260,14 +306,19 @@ def v_demand(instance, topology):
         raise ValueError(f"{instance.collective.name} takes its size from InstanceParams.demand; "
                          f"leave num_chunks at 1 (got {instance.num_chunks})")
     inp = DemandInput.from_json(instance.demand)
+    kind = kind_of(instance.collective.name.lower())
+    if inp.kind != kind:
+        wants = sorted(src for src, k in SOURCE_KIND.items() if k == kind)
+        raise ValueError(f"demand source {inp.source!r} describes a {inp.kind} request, but "
+                         f"{instance.collective.name} is a {kind}; use one of {wants}")
     ranks = participants(topology)
     # The matrix's "chunks" unit and the default chunk are the topology's chunk_size AS BUILT, not
     # after a previous call put it into the chosen unit.
     built = getattr(topology, "built_chunk_size", topology.chunk_size)
     chunk_bytes = int(round(built * 1e9))
-    B = inp.matrix_bytes(len(ranks), chunk_bytes)
+    B = inp.request_bytes(len(ranks), chunk_bytes)
     policy = inp.chunk or ChunkPolicy({"bytes": chunk_bytes}, "ceil")
-    q = quantize(ByteRequest(ALLTOALL, tuple(ranks), B, len(topology.capacity),
+    q = quantize(ByteRequest(kind, tuple(ranks), B, len(topology.capacity),
                              inp.max_identities), policy)
     if not hasattr(topology, "built_chunk_size"):
         topology.built_chunk_size = topology.chunk_size
@@ -285,24 +336,26 @@ def max_rank_chunks(layout) -> int:
 EXHAUSTIVE_CUT_NODES = 20
 
 
-def cut_bound(requested, ranks: Sequence[int], topology) -> Dict:
-    """Seconds no schedule can beat: for a set S of nodes, every byte from a rank in S to a rank
-    outside it crosses the links leaving S, so T >= bytes(S -> not S) / capacity(S -> not S).
+def cut_bound(requested, ranks: Sequence[int], topology, kind: str = ALLTOALL) -> Dict:
+    """Seconds no schedule can beat: for a set S of nodes, every byte that must get from a rank in
+    S to a rank outside it crosses the links leaving S, so T >= bytes(S -> not S) / capacity(S ->
+    not S).
+
+    AllToAllV (`requested` P x P): bytes(S -> not S) sums the blocks from ranks in S to ranks
+    outside. AllGatherV (`requested` of length P): a rank's block is wanted by every other rank, so
+    it must cross once if its rank is in S and some rank is not -- ONCE, as a copy (at a switch, or
+    by a relaying GPU) may fan it out beyond the cut; this is the bound with copying allowed.
 
     Every S when the graph has at most EXHAUSTIVE_CUT_NODES nodes; otherwise every single node
     and every declared cell (a host), each with its complement. The per-GPU family alone is weak
     on real hosts -- a GPU's NVSwitch port is far faster than the NIC its traffic must leave by,
     and several GPUs may share that NIC -- which is what the cells catch."""
-    B = np.asarray(requested, dtype=np.float64).copy()
-    np.fill_diagonal(B, 0.0)
     n = len(topology.capacity)
     cap = np.asarray(topology.capacity, dtype=np.float64) * (topology.chunk_size * 1e9)
-    traffic = np.zeros((n, n))
     idx = np.asarray(ranks)
-    traffic[np.ix_(idx, idx)] = B
     if n <= EXHAUSTIVE_CUT_NODES:
         masks = ((np.arange(1, 2 ** n - 1)[:, None] >> np.arange(n)[None, :]) & 1).astype(np.float64)
-        kind = "every node subset"
+        searched = "every node subset"
     else:
         sets = [[v] for v in range(n)] + [list(c.members) for c in getattr(topology, "cells", [])]
         masks = np.zeros((2 * len(sets), n))
@@ -310,32 +363,55 @@ def cut_bound(requested, ranks: Sequence[int], topology) -> Dict:
             masks[2 * r, members] = 1.0
             masks[2 * r + 1] = 1.0
             masks[2 * r + 1, members] = 0.0
-        kind = "single nodes and cells, with their complements"
+        searched = "single nodes and cells, with their complements"
     out = 1.0 - masks
-    volume = ((masks @ traffic) * out).sum(axis=1)
+    if kind == ALLTOALL:
+        B = np.asarray(requested, dtype=np.float64).copy()
+        np.fill_diagonal(B, 0.0)
+        traffic = np.zeros((n, n))
+        traffic[np.ix_(idx, idx)] = B
+        volume = ((masks @ traffic) * out).sum(axis=1)
+    elif kind == ALLGATHER:
+        inside = masks[:, idx]
+        volume = (inside @ np.asarray(requested, dtype=np.float64)) * (inside < 1).any(axis=1)
+    else:
+        raise ValueError(f"no cut bound for a {kind} request")
     capacity = ((masks @ cap) * out).sum(axis=1)
     with np.errstate(divide="ignore", invalid="ignore"):
         t = np.where(volume > 0, volume / capacity, 0.0)
     best = int(np.argmax(t))
     inside = [int(v) for v in np.flatnonzero(masks[best])]
     return {"bound_s": float(t[best]), "cut": inside if len(inside) <= 32 else f"{len(inside)} nodes",
-            "cuts_searched": kind}
+            "cuts_searched": searched}
 
 
 def demand_report(units, topology, finish_time_s: float, orbit_size: Optional[int] = None) -> Dict:
     """What a v-schedule reports (design §8): nccl-tests' bandwidth, the busiest ranks, the padding
-    the rounding cost, and how far the makespan is from a cut bound on the requested bytes."""
+    the rounding cost, and how far the makespan is from a cut bound on the requested bytes.
+
+    `network_bytes` is what must leave its rank at least once (AllToAllV: the off-diagonal blocks;
+    AllGatherV: every block, once however many ranks want it), `network_chunks` the same in chunks,
+    and `delivered_chunks` counts each chunk once per rank that receives it. algbw is nccl-tests':
+    the per-rank buffer over the time -- for AllToAll its busiest rank's send or receive buffer,
+    for AllGather the receive buffer every rank ends with (the sum of the contributions)."""
+    layout = units.layout
     B = np.asarray(units.requested, dtype=np.int64)
-    ranks = list(units.layout.ranks)
+    ranks = list(layout.ranks)
     P = len(ranks)
-    send, recv = B.sum(axis=1), B.sum(axis=0)
-    diag = np.diag(B)
-    network = int(B.sum() - diag.sum())
+    if layout.kind == ALLTOALL:
+        send, recv = B.sum(axis=1), B.sum(axis=0)
+        network = int(B.sum() - np.diag(B).sum())
+        buffer = int(np.maximum(send, recv).max())
+        network_chunks = sum(layout.send_chunks(r, network_only=True) for r in ranks)
+    else:
+        send, recv = B, B.sum() - B          # a block leaves once; a rank receives every other one
+        network = int(B.sum()) if P > 1 else 0
+        buffer = int(B.sum())
+        network_chunks = int(sum(layout.counts)) if P > 1 else 0
     padding = units.padding_bytes(network_only=True)
-    busiest = np.maximum(send, recv)
-    lb = cut_bound(B, ranks, topology)
+    lb = cut_bound(B, ranks, topology, layout.kind)
     bound = lb["bound_s"]
-    algbw = float(busiest.max()) / finish_time_s / 1e9 if finish_time_s else 0.0
+    algbw = buffer / finish_time_s / 1e9 if finish_time_s else 0.0
 
     def attained(v):
         return {"bytes": int(v.max()), "ranks": [ranks[i] for i in np.flatnonzero(v == v.max())]}
@@ -345,7 +421,8 @@ def demand_report(units, topology, finish_time_s: float, orbit_size: Optional[in
         "network_bytes": network,
         "unit_bytes": units.unit_bytes,
         "rounding": units.rounding,
-        "network_chunks": sum(units.layout.send_chunks(r, network_only=True) for r in ranks),
+        "network_chunks": network_chunks,
+        "delivered_chunks": sum(layout.recv_chunks(r, network_only=True) for r in ranks),
         "padding_bytes": padding,
         "padding_fraction": padding / network if network else 0.0,
         "max_send_bytes": attained(send),
@@ -375,9 +452,15 @@ def demand_section(units, report: Dict, collective: str = "alltoallv") -> Dict:
     }
 
 
-def write_replay_matrix(path: str, requested) -> None:
-    """The realized request in nccl-tests' NCCL_TESTS_ALLTOALLV_MATRIX_FILE format, so the same
-    traffic can be replayed there."""
+# The replay file next to a v-schedule, by collective: what `write_replay` writes there.
+REPLAY_SUFFIX = {"alltoallv": "_a2av_matrix.txt", "allgatherv": "_agv_counts.txt"}
+
+
+def write_replay(path: str, requested) -> None:
+    """The realized request, so the same traffic can be replayed: a matrix in nccl-tests'
+    NCCL_TESTS_ALLTOALLV_MATRIX_FILE format (row i = sender i), or a vector one count per line (what
+    the counts_file source reads; nccl-tests has no AllGatherV)."""
+    R = np.asarray(requested, dtype=np.int64)
     with open(path, "w") as f:
-        for row in np.asarray(requested, dtype=np.int64):
+        for row in (R if R.ndim == 2 else R[:, None]):
             f.write(" ".join(str(int(x)) for x in row) + "\n")
