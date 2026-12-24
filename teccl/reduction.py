@@ -90,7 +90,7 @@ def contributors_of(tensor: np.ndarray) -> Dict[Identity, FrozenSet[int]]:
 
 def refine(contributors: Contributors, subdivision: int) -> Dict[Identity, FrozenSet[int]]:
     """The contributors of every sub-chunk label: a hierarchical schedule refines chunk c of a
-    source into labels c * Q + j, j < Q (flat_schedule._chunk_label, src-major), each with the
+    source into labels c * Q + j, j < Q (DemandLayout.refine_label of a vector kind), each with the
     contributors of its chunk."""
     if subdivision == 1:
         return dict(contributors)

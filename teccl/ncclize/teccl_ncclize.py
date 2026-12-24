@@ -60,6 +60,13 @@ except ImportError:                   # ... and as part of the teccl package
     from teccl.ncclize.routes import (ReduceTree, Tree, first_hop, is_reduce_tree, is_tree,
                                       last_hop, receivers_of, route_links)
 
+# The chunk-label convention lives in teccl/solvers/demand_layout.py, shared with the solver. This
+# file usually runs as a script with only teccl/ncclize on sys.path, so add the repo root first.
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+from teccl.solvers.demand_layout import GATHER, ROOTED, DemandLayout, kind_of  # noqa: E402
+
 FLOW_RE = re.compile(
     r'Chunk (\d+) from (\d+) traveled over (\d+)->(\d+)'
     r'(?:\s+with volume\s+(?P<volume>[\d.]+))?'
@@ -108,6 +115,28 @@ def _parse_switch_path(switches):
     return tuple(int(s.strip()) for s in switches.split('->'))
 
 
+def _schedule_layout(collective_name, participants, max_label, root_raw=None, demands=()):
+    """The DemandLayout a fixed-size collective's schedule follows, recovered from its participants
+    and its largest chunk label (DemandLayout.uniform_from_max_label). The layout -- not this file
+    -- knows how a label encodes its block: AllToAll interleaves destinations (`k * P + dst_slot`),
+    the other collectives number a source's chunks in order.
+
+    `demands` is (dst_raw, src_raw) pairs; a rooted collective whose schedule names no root takes
+    the one destination (Gather) or the one source (Broadcast) they share.
+    """
+    kind = kind_of(collective_name)
+    root = None
+    if kind in ROOTED:
+        root = root_raw
+        if root is None:
+            ends = {dst if kind == GATHER else src for dst, src in demands}
+            if len(ends) != 1:
+                raise ValueError(f"{collective_name} schedule names no root, and its demands do "
+                                 f"not share one ({sorted(ends)})")
+            root = ends.pop()
+    return DemandLayout.uniform_from_max_label(kind, participants, max_label, root)
+
+
 def parse_flows(schedule, collective_name='allgather', port_qualify=None, gpu_ranks=None):
     """Group TE-CCL's '7-Flows' entries by epoch, remapping GPU ids to a dense
     0-indexed range.
@@ -116,15 +145,12 @@ def parse_flows(schedule, collective_name='allgather', port_qualify=None, gpu_ra
     parse_flows_lp() -- the collective identity and the schedule format are
     independent axes (see is_lp_format):
 
-      - SRC-MAJOR, allgather / gather / broadcast: chunk_id = src_dense * S + c.
-        The destination is not part of the label, because there is only one
-        (gather's root) or every GPU is one (the replicating collectives).
-      - DST-MAJOR, alltoall: the MILP's own chunk index already encodes the
-        destination -- teccl.solvers.demand.all_to_all_demand lays source s's
-        chunks out as `dst_dense + rep * gpus` -- so it is unpacked into
-        chunk_id = (dst_dense * N + src_dense) * S + rep, the layout taccl's
-        alltoall(N).chunk_up(S) expects and the same one parse_flows_lp()
-        builds. S is then the per-PAIR sub-chunk count, not the per-source one.
+      the chunk_id of a label is its DemandLayout address (_schedule_layout):
+      src_slot * S + c for allgather / gather / broadcast, and for alltoall,
+      whose label interleaves destinations (`rep * P + dst_slot`),
+      (dst_slot * P + src_slot) * S + rep -- the layout taccl's
+      alltoall(P).chunk_up(S) expects and the same one parse_flows_lp()
+      builds. S is then the per-PAIR sub-chunk count, not the per-source one.
 
     TE-CCL's node ids are raw 0-indexed topology indices that may include
     switch nodes at arbitrary positions (e.g. index 0 for NDv2, the last index
@@ -192,7 +218,6 @@ def parse_flows(schedule, collective_name='allgather', port_qualify=None, gpu_ra
 
     if collective_name not in ('alltoall', 'gather', 'allgather', 'broadcast'):
         raise ValueError(f"Unknown MILP collective {collective_name!r}")
-    dst_major = collective_name == 'alltoall'
 
     rank_map, num_nodes = _rank_space(raw_ids, gpu_ranks, 'parse_flows')
     switch_rank_map = {raw: idx for idx, raw in enumerate(sorted(switch_raw_ids))}
@@ -201,44 +226,33 @@ def parse_flows(schedule, collective_name='allgather', port_qualify=None, gpu_ra
     # a demand, so they come from "8-Chunk paths" rather than from the hops in "7-Flows": a GPU
     # that only ever appears mid-path is a RELAY and owns no data (a passive_node_indices GPU, or
     # a participant relaying for another pair). The solver labels chunks over the participant
-    # count (teccl.solvers.demand.all_to_all_demand's device_chunk_map enumerates exactly the
-    # non-switch, non-passive GPUs), so P decodes a chunk label, never num_nodes. They coincide
-    # when every GPU participates, leaving the full-participation path unchanged.
-    participants = set()
+    # count (teccl.solvers.demand.participants enumerates exactly the
+    # non-switch, non-passive GPUs), so the layout is over the participants, never num_nodes. They
+    # coincide when every GPU participates, leaving the full-participation path unchanged.
+    participants, demand_ends = set(), set()
     for demand_key in schedule['8-Chunk paths']:
         dm = DEMAND_RE.match(demand_key)
         if not dm:
             raise ValueError(f'Could not parse demand key: {demand_key!r}')
-        participants.update((int(dm.group(1)), int(dm.group(3))))   # destination, origin
+        dst_raw, origin_raw = int(dm.group(1)), int(dm.group(3))
+        participants.update((dst_raw, origin_raw))
+        demand_ends.add((dst_raw, origin_raw))
     participants = sorted(participants)
-    slot = {raw: idx for idx, raw in enumerate(participants)}
-    P = len(participants)
-    if P == 0:
+    if not participants:
         raise ValueError('schedule has no demands, so no participating GPUs')
 
-    if dst_major:
-        # The solver's chunk axis is `pairs_per_source * P` wide (one slot per participating
-        # destination per sub-chunk), so the chunk_up factor is the per-PAIR count.
-        if (max_subchunk + 1) % P:
-            raise ValueError(
-                f'AllToAll chunk axis has {max_subchunk + 1} slots per source, which is '
-                f'not a multiple of the {P} participating GPU(s); the schedule was not built '
-                f'by teccl.solvers.demand.all_to_all_demand.')
-        num_subchunks = (max_subchunk + 1) // P
-    else:
-        num_subchunks = max_subchunk + 1
+    # The chunk_up factor is the per-BLOCK count: per pair for AllToAll, per source otherwise.
+    layout = _schedule_layout(collective_name, participants, max_subchunk,
+                              schedule.get('0-Root'), demand_ends)
+    num_subchunks = layout.uniform_chunks
 
     def chunk_id_of(origin_raw, solver_chunk):
-        """The taccl chunk index for the solver's (source, chunk-slot) pair.
+        """The taccl chunk index for the solver's (source, chunk-slot) pair: its layout address.
 
         Indexed by PARTICIPANT slot, not by rank: the solver's chunk axis counts only the GPUs
         that contribute data (see the note on `participants` above).
         """
-        src_slot = slot[origin_raw]
-        if not dst_major:
-            return src_slot * num_subchunks + solver_chunk
-        dst_slot, rep = solver_chunk % P, solver_chunk // P
-        return (dst_slot * P + src_slot) * num_subchunks + rep
+        return layout.address(origin_raw, solver_chunk)
 
     by_epoch = defaultdict(list)
     for epoch, subchunk, origin, src, dst, _ in parsed:
@@ -296,11 +310,11 @@ def parse_flows(schedule, collective_name='allgather', port_qualify=None, gpu_ra
                 f'Epoch {hop_epoch} in "8-Chunk paths" entry {demand_key!r} '
                 f'does not appear in "7-Flows"')
 
-        if dst_major and subchunk % P != slot[dst_raw]:
+        if dst_raw not in layout.destinations(origin_raw, subchunk):
             raise ValueError(
-                f'AllToAll chunk label {subchunk} implies participant slot '
-                f'{subchunk % P} of {P} but demand {demand_key!r} is at raw {dst_raw} '
-                f'(slot {slot[dst_raw]}, rank {rank_map[dst_raw]}).')
+                f'{collective_name} chunk label {subchunk} is wanted by '
+                f'{layout.destinations(origin_raw, subchunk)} but demand {demand_key!r} is at '
+                f'raw {dst_raw} (rank {rank_map[dst_raw]}).')
         chunk_id = chunk_id_of(origin_raw, subchunk)
         step_idx = epoch_to_step_idx[hop_epoch]
         flow_completion_epochs[
@@ -734,16 +748,17 @@ def parse_flows_lp(schedule, collective_name, port_qualify=None, gpu_ranks=None)
     per-collective base index (and how the chunk label c decodes into a
     sub-chunk) is:
 
-      - DST-MAJOR, alltoall(N): base = dst_dense * N + src_dense,
-        c = sc * N + dst_dense (precondition rank == index % N is the source,
-        postcondition rank == index // N is the destination).
-      - SRC-MAJOR, allgather(N) / broadcast(N, root) / gather(N, root):
-        base = src_dense, c = sc. The destination is NOT packed into the label,
-        either because there is only one (gather's root) or because every GPU is
-        one (the replicating collectives).
+      - alltoall(N): base = dst_slot * N + src_slot, with the label interleaving
+        destinations, c = sc * N + dst_slot (precondition rank == index % N is
+        the source, postcondition rank == index // N is the destination).
+      - allgather(N) / broadcast(N, root) / gather(N, root): base = src_slot,
+        c = sc. The destination is NOT packed into the label, either because
+        there is only one (gather's root) or because every GPU is one (the
+        replicating collectives).
 
-    The dst-major/src-major split is the collective's own chunk ADDRESSING, not
-    the schedule format (which keys on the formulation, see is_lp_format).
+    Both are the base's DemandLayout address (_schedule_layout): the chunk
+    ADDRESSING is the collective's layout, not the schedule format (which keys
+    on the formulation, see is_lp_format).
 
     Replicating collectives work because src-major labelling makes them work:
     two demands whose paths share a physical hop compute the *same* chunk_id
@@ -760,7 +775,6 @@ def parse_flows_lp(schedule, collective_name, port_qualify=None, gpu_ranks=None)
     """
     if collective_name not in ('alltoall', 'gather', 'allgather', 'broadcast'):
         raise ValueError(f"Unknown LP collective {collective_name!r}")
-    dst_major = collective_name == 'alltoall'
     rooted = collective_name in ('gather', 'broadcast')
 
     root_raw = schedule.get('0-Root')
@@ -825,14 +839,12 @@ def parse_flows_lp(schedule, collective_name, port_qualify=None, gpu_ranks=None)
     # demand. A GPU that only appears inside a path is a RELAY: it forwards for someone else and
     # owns no data of its own (a TE-CCL passive_node_indices GPU, or a participant acting as a
     # relay for a different pair). The solver labels chunks over the PARTICIPANT count -- see
-    # teccl.solvers.demand.all_to_all_demand's device_chunk_map, which enumerates exactly the
-    # non-switch, non-passive GPUs -- so P below, never num_nodes, is what decodes a chunk label.
+    # teccl.solvers.demand.participants, which enumerates exactly the non-switch, non-passive
+    # GPUs -- so the layout below is over them, never over num_nodes.
     # The two coincide whenever every GPU participates, which is why the full-participation path
     # is bit-for-bit unchanged.
     participants = sorted({d[0] for d in demands} | {d[2] for d in demands})
-    slot = {raw: idx for idx, raw in enumerate(participants)}
-    P = len(participants)
-    if P == 0:
+    if not participants:
         raise ValueError('schedule has no demands, so no participating GPUs')
 
     root_dense = None
@@ -843,14 +855,12 @@ def parse_flows_lp(schedule, collective_name, port_qualify=None, gpu_ranks=None)
                 f"in the schedule; cannot map it to a dense rank.")
         root_dense = rank_map[root_raw]
 
-    # S = number of sub-chunks per demand, decoded from the chunk label:
-    #   dst-major packs it above the dense destination (c = subchunk * N + dest),
-    #   src-major uses the label directly (c = subchunk).
-    # The chunk_up factor is S * M (S real sub-chunks x M volume pieces each).
-    if dst_major:
-        num_subchunks = max(chunk for _, chunk, _, _, _ in demands) // P + 1
-    else:
-        num_subchunks = max(chunk for _, chunk, _, _, _ in demands) + 1
+    # S = number of sub-chunks per block, read off the largest label by the layout. The chunk_up
+    # factor is S * M (S real sub-chunks x M volume pieces each).
+    layout = _schedule_layout(collective_name, participants,
+                              max(chunk for _, chunk, _, _, _ in demands), root_raw,
+                              {(d[0], d[2]) for d in demands})
+    num_subchunks = layout.uniform_chunks
     factor = num_subchunks * M
 
     # Second pass: assign disjoint piece ranges per demand and emit sends.
@@ -867,36 +877,23 @@ def parse_flows_lp(schedule, collective_name, port_qualify=None, gpu_ranks=None)
     # multipath routes may each cross the same hop with a different slice. What must
     # hold is that two DIFFERENT demands for the SAME data (same base) crossing the
     # same hop slice it identically -- otherwise the same bytes are labelled two ways.
-    # Under dst-major no two demands ever share a base, so this is vacuous; under
-    # src-major that sharing is the norm (see the docstring) and the dedupe below
+    # Under AllToAll no two demands ever share a base, so this is vacuous; under the
+    # replicating collectives that sharing is the norm (see the docstring) and the dedupe below
     # collapses it to a single send. With whole-chunk volumes every range is [0, 1),
     # so this is the guard for a future fractional replicating schedule.
     hop_pieces = defaultdict(lambda: defaultdict(set))
     for dst_raw, chunk, src_raw, met_epoch, path_records in demands:
         dst_dense = rank_map[dst_raw]
         src_dense = rank_map[src_raw]
-        dst_slot, src_slot = slot[dst_raw], slot[src_raw]
-        if dst_major:
-            subchunk = chunk // P
-            # Chunk labels index the destination by its PARTICIPANT slot (0..P-1), which is
-            # neither the raw node id (switches can occupy interior indices, e.g. incast, where
-            # GPU ids skip the switch) nor the rank id when some GPUs are passive relays.
-            if chunk % P != dst_slot:
-                raise ValueError(
-                    f'Alltoall chunk label {chunk} implies participant slot '
-                    f'{chunk % P} of {P} but demand is at raw {dst_raw} '
-                    f'(slot {dst_slot}, rank {dst_dense}).')
-            base = (dst_slot * P + src_slot) * factor + subchunk * M
-        else:
-            # src-major: the base index is the source; the destination is not part
-            # of the label (there is only one, or every GPU is one).
-            subchunk = chunk
-            if rooted and dst_dense != root_dense:
-                raise ValueError(
-                    f'{collective_name} demand is at dense rank {dst_dense} (raw '
-                    f'{dst_raw}) but the root is dense {root_dense} (raw {root_raw}); '
-                    f'every {collective_name} demand must terminate at the root.')
-            base = src_slot * factor + subchunk * M
+        # The layout indexes ranks by PARTICIPANT slot (0..P-1), which is neither the raw node id
+        # (switches can occupy interior indices, e.g. incast, where GPU ids skip the switch) nor
+        # the rank id when some GPUs are passive relays.
+        if dst_raw not in layout.destinations(src_raw, chunk):
+            raise ValueError(
+                f'{collective_name} chunk label {chunk} from raw {src_raw} is wanted by '
+                f'{layout.destinations(src_raw, chunk)}, but a demand for it is at raw '
+                f'{dst_raw} (rank {dst_dense}).')
+        base = layout.address(src_raw, chunk) * M
         cumulative = Fraction(0)
         for v_frac, hops in path_records:
             lo = cumulative * M
@@ -1021,7 +1018,7 @@ def parse_sends(schedule, collective_name, port_qualify=None, gpu_ranks=None, mu
 
     A record is {chunk, from, sender, epoch, span, rate, volume, branches: [{to, via, ready}]}, in
     the schedule's own epoch units. `chunk` / `from` are the label the "8-Chunk paths" keys use,
-    decoded the same way (src-major, or alltoall's dst-major); `rate` is GB/s for a paced (network)
+    decoded the same way (through the layout, _schedule_layout); `rate` is GB/s for a paced (network)
     send and null for an unpaced one; `volume` is always 1 -- the section is only written for
     schedules whose sends carry whole (sub-)chunks, so there is no M-way piece subdivision here.
 
@@ -1039,7 +1036,6 @@ def parse_sends(schedule, collective_name, port_qualify=None, gpu_ranks=None, mu
     """
     if collective_name not in ('alltoall', 'gather', 'allgather', 'broadcast'):
         raise ValueError(f"Unknown collective {collective_name!r}")
-    dst_major = collective_name == 'alltoall'
     rooted = collective_name in ('gather', 'broadcast')
     records = schedule['10-Sends']
 
@@ -1065,26 +1061,22 @@ def parse_sends(schedule, collective_name, port_qualify=None, gpu_ranks=None, mu
     rank_map, num_nodes = _rank_space(raw_ids, gpu_ranks, 'parse_sends')
     switch_rank_map = {raw: idx for idx, raw in enumerate(sorted(switch_raw_ids))}
     participants = sorted({d[0] for d in demands} | {d[2] for d in demands})
-    slot = {raw: idx for idx, raw in enumerate(participants)}
-    P = len(participants)
-    if P == 0:
+    if not participants:
         raise ValueError('schedule has no demands, so no participating GPUs')
-    root_dense = None
+    root_dense = root_raw = None
     if rooted:
         root_raw = schedule.get('0-Root')
         if root_raw is None or root_raw not in rank_map:
             raise ValueError(f"{collective_name} schedule has no usable '0-Root' ({root_raw})")
         root_dense = rank_map[root_raw]
-    num_subchunks = (max(c for _, c, _ in demands) // P + 1 if dst_major
-                     else max(c for _, c, _ in demands) + 1)
-    factor = num_subchunks
+    layout = _schedule_layout(collective_name, participants, max(c for _, c, _ in demands),
+                              root_raw, {(d[0], d[2]) for d in demands})
+    factor = layout.uniform_chunks
 
     def chunk_id_of(label, origin_raw):
-        """The taccl chunk index of a label. A dst-major (alltoall) label encodes the DEMAND's
-        destination slot -- not a relay hop's receiver, which is why it is read off the label."""
-        if not dst_major:
-            return slot[origin_raw] * factor + label
-        return ((label % P) * P + slot[origin_raw]) * factor + label // P
+        """The taccl chunk index of a label: its layout address. An AllToAll label encodes the
+        DEMAND's destination -- not a relay hop's receiver, which is why it is read off the label."""
+        return layout.address(origin_raw, label)
 
     def unicast_key(sender, receiver, via, origin, label, epoch):
         key = tuple(via) if via else None

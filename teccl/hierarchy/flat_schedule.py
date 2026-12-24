@@ -68,6 +68,8 @@ from teccl.hierarchy.flatten import aligned_band, assert_bands_fit, derive_grid
 from teccl.hierarchy.reconstruct import Identity, IdentityResolution
 from teccl.hierarchy.scale import ChunkScale
 from teccl.sends import Branch, Send, delivery_index, link_windows, rate
+from teccl.solvers.demand import participants as participants_of
+from teccl.solvers.demand_layout import DemandLayout, kind_of, uniform_layout_of
 from teccl.topologies.topology import Topology
 
 # Record phases. These are ANNOTATION only -- placement is decided by the level that produced the
@@ -241,62 +243,39 @@ def _segment(send: Send, branch: Branch, bytes_per_chunk: float, delta: float) -
     return out
 
 
-def _chunk_label(ci: int, subdivision: int, dst_major: bool, num_gpus: int,
-                 dst_dense: int) -> int:
-    """The refined sub-chunk index, re-expressed in the COLLECTIVE's own chunk addressing.
-
-    Sub-chunk refinement is collective-agnostic on purpose -- it only subdivides bytes, so it names
-    the j-th piece of chunk ci as `ci * Q + j` (reconstruct._emit_refined). But the label written
-    into the schedule is read back by ncclize through the collective's addressing convention, and
-    for a DST-MAJOR collective that convention already packs the destination into the low digits:
-    demand.py lays alltoall down as `chunk = dst_dense + c * num_gpus`, and ncclize decodes
-    `chunk % num_gpus` as the destination. Naively refining that index to `chunk * Q + j` moves the
-    destination into a different digit and the decode yields a different GPU.
-
-    So the refinement has to be applied to the SUB-CHUNK component, keeping the destination where
-    the convention expects it:
-
-        src-major (allgather/gather/broadcast):  label = ci * Q + j     (already the refined index)
-        dst-major (alltoall):                    label = dst + (c * Q + j) * num_gpus
-
-    This belongs here rather than in the refinement itself: the recursion layer's job is to name
-    bytes consistently, and the label convention is a property of the output format.
-    """
-    if not dst_major:
-        return ci
-    original, j = divmod(ci, subdivision)
-    dst, c = original % num_gpus, original // num_gpus
-    if dst != dst_dense:
-        raise AssertionError(
-            f"alltoall chunk {original} encodes destination {dst} but the demand is at dense rank "
-            f"{dst_dense}; the demand array and the label convention disagree.")
-    return dst + (c * subdivision + j) * num_gpus
-
-
 def serialize(records: Sequence[Send],
               paths: Dict[Tuple[int, Identity], List[Delivery]],
               scale: ChunkScale, delta: float, collective: str,
-              num_sources: int, subdivision: int = 1,
+              num_sources: int, layout: DemandLayout, subdivision: int = 1,
               participants: Optional[Sequence[int]] = None) -> Dict:
     """Build the flow_str_info dict, in the nested (LP) format.
 
     Chunk labels are PER-SOURCE: a demand key names the source separately ("for chunk {ci} from
-    {s}"), and ncclize composes the global id itself as src_dense * num_subchunks + ci. Writing a
-    pre-composed global id here would inflate num_subchunks by the GPU count and check_implements
-    would reject the schedule.
+    {s}"), and ncclize composes the global id itself from the layout. Writing a pre-composed global
+    id here would inflate the chunk axis by the GPU count and check_implements would reject the
+    schedule.
+
+    `layout` is the FINE demand's (teccl/solvers/demand_layout.py). Sub-chunk refinement names the
+    j-th piece of chunk c `c * Q + j` (reconstruct._emit_refined), which is only a label of the
+    refined layout for the vector kinds; AllToAll's labels interleave destinations, so the piece is
+    re-expressed through the layout: `layout.refine_label(s, c, j, Q)`. The written schedule is then
+    a plain `layout.refined(Q)` schedule, which ncclize lowers without knowing Q.
     """
     # Dense ranks exactly as ncclize derives them: the sorted set of ids appearing as a flow
     # endpoint is the GPU universe (switch ids only ever appear in a "via switches" annotation).
-    gpus = sorted({r.sender for r in records} | {b.receiver for r in records for b in r.fanout})
-    dense = {g: i for i, g in enumerate(gpus)}
-    dst_major = collective == "alltoall"
     bpc = scale.bytes_per_chunk
 
     label_of: Dict[Identity, int] = {}
 
     def label(identity: Identity, dst: int) -> int:
         s, ci = identity
-        out = _chunk_label(ci, subdivision, dst_major, len(gpus), dense[dst])
+        original, j = divmod(ci, subdivision)
+        if dst not in layout.destinations(s, original):
+            raise AssertionError(
+                f"chunk {original} of source {s} is wanted by {layout.destinations(s, original)} "
+                f"under its {layout.kind} layout, but a demand at {dst} is being served with it; "
+                f"the demand array and the layout disagree.")
+        out = layout.refine_label(s, original, j, subdivision)
         prev = label_of.setdefault(identity, out)
         if prev != out:
             raise AssertionError(
@@ -321,7 +300,7 @@ def serialize(records: Sequence[Send],
     # as ONE send. Only what the demand chains use: a send with only the branches some chain takes,
     # in first-use order, so a schedule without copy expands to exactly the hops, in exactly the
     # order, the legacy parser reads off "8-Chunk paths".
-    # The label is the DEMAND's (a dst-major label encodes the demand's final destination, not a
+    # The label is the DEMAND's (an AllToAll label encodes the demand's final destination, not a
     # relay hop's receiver), exactly as "8-Chunk paths" writes it on every hop of the chain.
     used: Dict[Send, List[Branch]] = {}
     demand_dst: Dict[Send, int] = {}
@@ -616,7 +595,8 @@ def build_flat_schedule(res: IdentityResolution, intra_flows: Sequence[IntraFlow
                       if any(fine_demand[s][t][ci]
                              for t in range(len(fine_demand))
                              for ci in range(len(fine_demand[s][t]))))
-    info = serialize(records, paths, res.scale, delta, collective, num_sources,
+    layout = uniform_layout_of(kind_of(collective), participants_of(fine_topology), fine_demand)
+    info = serialize(records, paths, res.scale, delta, collective, num_sources, layout,
                      subdivision=res.subdivision,
                      participants=getattr(fine_topology, "active_indices", None))
     return info, records

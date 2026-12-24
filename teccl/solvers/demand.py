@@ -8,13 +8,13 @@ representation of a collective; the solvers never branch on collective type, the
 the tensor. Keeping the builders here -- Gurobi-free -- lets the coarsification and its tests
 build demand without constructing a solver model. BaseFormulation just assigns the result.
 """
-from collections import defaultdict
 from dataclasses import dataclass, replace
 from typing import Optional
 
 import numpy as np
 
 from teccl.input_data import Collective
+from teccl.solvers.demand_layout import BROADCAST, GATHER, DemandLayout, kind_of
 from teccl.topologies.topology import Topology
 
 
@@ -59,70 +59,57 @@ def dual(d: Demand) -> Demand:
     return replace(d, combining=not d.combining)
 
 
-def _demand_sources(topology: Topology):
-    """GPUs that can source/sink demand: not switch, not passive."""
+def participants(topology: Topology):
+    """GPUs that can source/sink demand: not switch, not passive. Ascending, so a participant's
+    position is its layout SLOT (teccl/solvers/demand_layout.py)."""
     n = len(topology.capacity)
     switch = set(topology.switch_indices)
     passive = set(topology.passive_indices)
     return [d for d in range(n) if d not in switch and d not in passive]
 
 
+_demand_sources = participants
+
+
+def uniform_layout(collective: Collective, topology: Topology, num_chunks: int,
+                   root: Optional[int] = None) -> DemandLayout:
+    """The layout of a fixed-size collective whose chunk axis is `num_chunks` wide (chunk_axis),
+    over `topology`'s participants. A reducing collective has its dual's layout (build_demand_spec).
+    """
+    try:
+        kind = kind_of(collective.name.lower())
+    except ValueError:
+        raise ValueError(f"Demand type {collective} is not expected") from None
+    return DemandLayout.uniform_from_axis(kind, participants(topology), num_chunks,
+                                          root if kind in (GATHER, BROADCAST) else None)
+
+
 def all_gather_demand(topology: Topology, num_chunks: int) -> np.ndarray:
     """AllGather: every participating GPU's chunks are wanted by every other participating GPU.
     Each source's chunk c is a distinct global identity (the source index distinguishes them)."""
-    n = len(topology.capacity)
-    parts = _demand_sources(topology)
-    demand = np.zeros((n, n, num_chunks), dtype=np.int32)
-    for s in parts:
-        for t in parts:
-            if s == t:
-                continue
-            demand[s][t][:] = 1
-    return demand
+    return uniform_layout(Collective.ALLGATHER, topology, num_chunks).tensor(
+        len(topology.capacity), num_chunks)
 
 
 def all_to_all_demand(topology: Topology, num_chunks: int) -> np.ndarray:
-    """AllToAll: each ordered GPU pair (s, t) exchanges distinct data. The chunk index encodes
-    the destination (device_chunk_map[t] + c*gpus), so (s, chunk) identifies both endpoints --
-    unlike AllGather these identities are per-destination-GPU distinct (no fan-out sharing)."""
-    n = len(topology.capacity)
-    parts = _demand_sources(topology)
-    gpus = len(parts)
-    device_chunk_map = defaultdict(int)
-    for i, d in enumerate(parts):
-        device_chunk_map[d] = i
-    demand = np.zeros((n, n, num_chunks), dtype=np.int32)
-    for s in parts:
-        for t in parts:
-            if s == t:
-                continue
-            for c in range(num_chunks // gpus):
-                demand[s][t][device_chunk_map[t] + c * gpus] = 1
-    return demand
+    """AllToAll: each ordered GPU pair (s, t) exchanges distinct data, num_chunks // P chunks of it
+    (P participants). The layout interleaves a source's blocks, so chunk c of the block to t is
+    label `c * P + slot(t)`: (s, chunk) identifies both endpoints -- unlike AllGather these
+    identities are per-destination distinct (no fan-out sharing)."""
+    return uniform_layout(Collective.ALLTOALL, topology, num_chunks).tensor(
+        len(topology.capacity), num_chunks)
 
 
 def gather_demand(topology: Topology, num_chunks: int, root: int) -> np.ndarray:
     """Gather: every participating GPU (except root) sends its own distinct data to root."""
-    n = len(topology.capacity)
-    parts = _demand_sources(topology)
-    demand = np.zeros((n, n, num_chunks), dtype=np.int32)
-    for s in parts:
-        if s == root:
-            continue
-        demand[s][root][:] = 1
-    return demand
+    return uniform_layout(Collective.GATHER, topology, num_chunks, root).tensor(
+        len(topology.capacity), num_chunks)
 
 
 def broadcast_demand(topology: Topology, num_chunks: int, root: int) -> np.ndarray:
     """Broadcast: root sends its data to every other participating GPU (all want the same)."""
-    n = len(topology.capacity)
-    parts = _demand_sources(topology)
-    demand = np.zeros((n, n, num_chunks), dtype=np.int32)
-    for t in parts:
-        if t == root:
-            continue
-        demand[root][t][:] = 1
-    return demand
+    return uniform_layout(Collective.BROADCAST, topology, num_chunks, root).tensor(
+        len(topology.capacity), num_chunks)
 
 
 def build_demand_spec(collective: Collective, topology: Topology, num_chunks: int,
@@ -178,9 +165,9 @@ def solved_frame(instance, d: Demand) -> Demand:
 
 def chunk_axis(collective: Collective, topology: Topology, num_chunks: int) -> int:
     """The chunk-axis width build_demand_spec needs for `num_chunks` chunks per source per
-    destination. AllToAll's axis is per DESTINATION (all_to_all_demand lays a source's chunks out
-    as `dst_slot + c * gpus`), so it is num_chunks x the participating GPUs; every other collective
-    uses num_chunks as is."""
+    destination. AllToAll's axis is per DESTINATION (its layout has num_chunks labels per ordered
+    pair, interleaved as `c * P + dst_slot`), so it is num_chunks x the P participating GPUs; every
+    other collective uses num_chunks as is."""
     if collective == Collective.ALLTOALL:
         return num_chunks * len(_demand_sources(topology))
     return num_chunks

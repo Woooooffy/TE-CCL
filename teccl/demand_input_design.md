@@ -2,6 +2,7 @@
 
 Status: DESIGN 2026-12-23 (rev 2), against main 6d883db. P0 and P1 BUILT 2026-12-23 on branch
 `demand-identity` (uncommitted); see §16 for what was built and how it deviates from the plan below.
+Rev 3 (2026-12-24) adds §17, union demand: several collectives in one solve (phase P8).
 
 Rev 2 records three decisions (§12):
 * XML stays the output, for simulation.
@@ -36,6 +37,8 @@ Those two routes choose their chunk unit with two different pieces of code. This
    simulation (§4, §6, §7).
 4. **An active or passive GPU list**, whichever is shorter (§3). This change is independent and
    ships first.
+5. **Union demand** (§17): several collectives, each on its own GPU subset, solved together as one
+   demand tensor. All of them start at t = 0; release times are out of scope.
 
 Later, on the same data structures (P7): MoE dispatch with per-node dedup, which is sparse multicast
 (one identity, several but not all destinations), and MoE combine, which is sparse reduction.
@@ -172,6 +175,7 @@ class Collective(Enum):
 | `rccl_rotated` | `count`, `elt_size` (4) | A2AV | rccl-tests `alltoallv_perf` (§4.3) |
 | `moe_expected` | see §4.3 | A2AV | deterministic **predicted** MoE dispatch matrix |
 | `counts` / `counts_file` | length-P list, or one integer per line | AGV, RSV | rank i's contribution (AGV) or owned shard (RSV) |
+| `union` | `components` | UNION | several collectives in one solve (§17) |
 
 Common fields:
 * `unit` (`"bytes"` or `"chunks"`) and `scale`, the analogue of `NCCL_TESTS_ALLTOALLV_MATRIX_SCALE`.
@@ -642,6 +646,15 @@ Open:
 * **O9. Padding-aware coarse capacity.** Under `ceil`, a coarse level reserves a full unit for a
   partial one. Charging the true fill would need weighted MILP chunks. Only pursue it if the §11
   sweep shows padding costs makespan.
+* **O10. Unicast inside a reducing union** (§17.3). Point-to-point traffic could ride in a
+  reducing union as single-contributor shards. Unverified end to end; refused until it is.
+* **O11. Per-component weights** (§17.6). Today every chunk weighs the same in the objective.
+* **O12. Concurrent AllReduces** (§17.7). As two unions (reduce phase, then gather phase) with a
+  barrier between them; concatenating the two schedules is driver work, not built here.
+
+Decided 2026-12-24:
+* **Union demand** (§17): non-reducing components may be mixed freely; reducing components may
+  only be mixed with each other. A mix of the two is an error. No release times.
 
 ## 13. Phases
 
@@ -655,6 +668,7 @@ Open:
 | **P5** | Levels: `ceil` + gcd-multiple (MILP per-column fill, LP slack check), `level_chunking` input | T9, T10; §11 policy sweep on HeteroTaperedCluster |
 | **P6** | ALLGATHERV, REDUCE_SCATTERV | T11 |
 | **P7** | `source: "identities"` (MoE dedup dispatch = sparse multicast, combine = sparse reduction), explicit buffer index maps in `taccl_ncclize` | a dedup-dispatch example lowers and verifies |
+| **P8** | §17 union demand: `UNION` enum, component parsing, chunk-axis offsets, union layout, per-component report. Needs P2-P4 (P6 for reducing components); independent of P7 | T12-T16 |
 
 P1 comes before any feature so that the v-collectives land on one path, and so that a behaviour
 change in the refactor cannot hide behind a feature change.
@@ -683,6 +697,7 @@ change in the refactor cannot hide behind a feature change.
 * **T10. Padded MILP level.** The same through `milp_routing`: the per-column fill is honoured, the
   placement MIP is feasible, and T8's checks pass.
 * **T11. AGV / RSV.** Uneven shards on a 2-host topology; RSV is checked by the reduction verifier.
+* **T12-T16. Union demand**, see §17.8.
 
 ## 15. Files
 
@@ -716,6 +731,10 @@ Changed:
   `ncclize/verify_ncclize.py`: §7
 * `reduction.py`: `DUAL_NAME`
 * `examples/moe_subsets/gen_moe_subset_inputs.py`
+
+P8 (§17): `solvers/demand_input.py` (component parsing), `solvers/demand_layout.py` (union layout),
+`input_data.py` (`UNION`), the reports in `solvers/lp_formulation.py`, `solvers/milp_formulation.py`
+and `hierarchy/flat_schedule.py`; test `teccl/solvers/union_demand_test.py`.
 
 ## References
 
@@ -771,3 +790,187 @@ than planned:
   0). Only a rooted collective solved hierarchically with root != 0 changes.
 * Test: `teccl/solvers/quantize_test.py`, which checks quantize against set_level_chunk,
   coarsify_demand_preserving and rescale_level on 4 topologies x 2 collectives.
+
+## 17. Union demand: several collectives in one solve (P8)
+
+### 17.1 Why it is only an input change
+
+Both formulations satisfy `demand[s][t][c]` and never branch on the collective (§1). The formulation
+is picked from the tensor (`has_multicast`, `has_reduction`), and equivariance keeps only group
+elements that carry the demand (§10). So several collectives that run at the same time are one
+tensor: the sum of their tensors, with **disjoint identities**. Nothing in the LP, the MILP, the
+hierarchy or the symmetry code changes.
+
+Every component is released at t = 0. Release times (layer-wise KV transfer, staggered gradient
+buckets) change the formulation and are out of scope.
+
+Motivating workloads (heterogeneous Case-1 study, 2026-12-24):
+* KV-cache transfer from prefill GPUs to decode GPUs, concurrent with MoE dispatch between an
+  attention pool and an expert pool (both non-reducing);
+* AutoHet-style gradient sync: one ReduceScatter per layer group, each over a different GPU subset
+  that shares hosts with the others (all reducing).
+
+### 17.2 Input
+
+```json
+"InstanceParams": {
+  "collective": 10,
+  "demand": {
+    "source": "union",
+    "chunk": {"unit": "holder", "rounding": "ceil"},
+    "components": [
+      { "name": "kv",   "collective": 7, "active_node_indices": ["0-31"],
+        "source": "matrix_file", "matrix_file": "kv_prefill_to_decode.txt" },
+      { "name": "fsdp", "collective": 8, "active_node_indices": ["0-15", "32-47"],
+        "source": "counts", "counts": [ ... ] },
+      { "name": "bcast", "collective": 4, "active_node_indices": ["16-23"], "root": 16,
+        "size_bytes": 67108864 }
+    ]
+  }
+}
+```
+
+```python
+class Collective(Enum):
+    ...
+    UNION = 10           # demand.source == "union"; the components carry their own collectives
+```
+
+* **A component** is one collective: `collective` (any value except `UNION`), an optional `name`,
+  an optional `active_node_indices`, and that collective's own fields:
+  * v-collectives: their `source` and its fields (§4.2);
+  * fixed-size collectives: `size_bytes`, meaning bytes per rank (AllGather contribution, AllToAll
+    block per pair, Broadcast/Gather/Reduce buffer), plus `root` where the collective has one.
+* **Component participants.** A component's `active_node_indices` (default: every active GPU of the
+  topology) must be a subset of the topology's active GPUs (§3). Component rank r is the r-th GPU of
+  that list in ascending node id (§3.3); the component's matrix or counts are indexed by component
+  rank. A GPU active in the topology but in no component holds no data, which is harmless.
+* **One root chunk policy** for the whole union, `demand.chunk` (§4.4); components may not set
+  their own.
+* **Errors:** an unknown key; a nested `union`; a component with no demand; a component GPU that is
+  passive in the topology or a switch; a root outside its component; duplicate names; the mixes of
+  §17.3. `max_identities` applies to the total.
+
+### 17.3 What may be mixed
+
+`Demand.combining` is one flag for the tensor, and a reducing demand is solved as its dual over the
+whole schedule (§9). Hence:
+
+| components | combining | solved as |
+|---|---|---|
+| non-reducing only (AG, AGV, A2A, A2AV, Broadcast, Gather) | False | as is. Multicast and unicast identities coexist: the copy rules never fire on an identity with one destination |
+| reducing only (RS, RSV, Reduce) | True | the dual once: the union of the duals is the dual of the union |
+| both | — | **error**. Reversing time turns each into the other, so they cannot share a frame. FSDP's AllGather overlapped with its ReduceScatter is out of scope |
+
+O10: a point-to-point transfer a -> b could ride in a reducing union as a shard owned by b with a as
+the only contributor (`tensor[b][a][c]`, b's own value zero). The lowering would emit a
+receive-and-reduce where a receive suffices. Refused until verified.
+
+### 17.4 Identities: per-source offsets on the chunk axis
+
+For source GPU s, component k's identities occupy `[off_k(s), off_k(s) + W_k(s))` on the chunk
+axis, with `off_0(s) = 0` and `off_{k+1}(s) = off_k(s) + W_k(s)`, in component order. `W_k(s)` is
+s's send-chunk count in component k (§6). The tensor width is `W = max_s sum_k W_k(s)`; unused
+slots are dead (`ub = 0`, §6.3).
+
+This keeps §6.1's rule: **an identity is an offset in s's send buffer**, where s's send buffer is
+the concatenation of its component send buffers in component order.
+
+Quantization (§4.4): a root class is `(component, source GPU, destination set)`, so two components
+never share a chunk even when their (source, destination set) pairs coincide, and each component's
+fill and padding stay separable. The unit is still one gcd (or explicit size) over all classes.
+
+### 17.5 Layout and lowering
+
+`DemandLayout` gains `kind = "union"` with `components: Tuple[DemandLayout, ...]` and `names`.
+* **Ranks** are the whole machine's GPUs (participation already works this way, §7.2); each
+  component keeps its own rank map.
+* **Addresses** concatenate the components' receive buffers per rank, in component order:
+  `address(s, ci) = B_k(t) + address_k(s, ci - off_k(s))`, where `B_k(t)` is the receive-buffer
+  length of t in components before k. Within a component §6.2 holds. Across components, both the
+  send side (offsets) and the receive side (B_k) are in component order, so the two sort-order
+  properties still hold; `__post_init__` asserts them.
+* **XML:** `coll="union"`. `chunkbytes` is the common unit. The sidecar `<xml>.layout.json` lists
+  the components with their names, collectives, ranks and per-rank counts and displacements, so the
+  simulator or a replay can split the fused buffers back into calls.
+* **`from_layout`** builds pre- and postconditions per base chunk from each component;
+  `check_implements` and the verify postcondition (§7.4) run per component.
+* A real runtime would issue the union as one fused call. That is fine for simulation, and is the
+  honest statement of what the schedule assumes.
+
+### 17.6 Objective and reporting
+
+* **Objective:** unchanged. Makespan is the finish of the whole union, and the per-chunk sums weigh
+  every chunk of every component equally. Per-component priorities would need weights (O11).
+* **`12-Demand.report.components`**, per component: requested and padded bytes; **finish time** (last
+  delivery, or last contribution for a reducing union, of its identities); its own fluid
+  `lower_bound_s` (§8) computed alone; algbw / busbw by the component's own definition. Plus the
+  union's `lower_bound_s` computed on the summed traffic.
+* `finish_k / lower_bound_k` against `makespan / lower_bound_union` is what shows the interference
+  between components.
+
+### 17.7 Concurrent AllReduces (O12)
+
+The solver has no AllReduce collective. Several concurrent AllReduces are two unions solved one after
+the other: a reducing union of their ReduceScatters, then a non-reducing union of their AllGathers,
+with a barrier between them. This is exact per phase but loses overlap where one AllReduce's gather
+could start while another is still reducing. Concatenating the two schedules into one XML is driver
+work and is not built here.
+
+### 17.8 Tests (`teccl/solvers/union_demand_test.py`)
+
+* **T12. Singleton.** A union of one component gives a schedule JSON and XML identical to the
+  component solved alone, except `coll` and the sidecar.
+* **T13. Disjoint components.** Two AllGathers on two hosts that share no link: the union's makespan
+  equals the max of the two separate solves, and each component's finish equals its separate
+  makespan.
+* **T14. Mixed fan-out.** AllGather on a subset ∪ A2AV on another, overlapping, subset on mini / star:
+  `check_implements` per component, the `verify_ncclize` FIFO and deadlock checks, the layout
+  postcondition.
+* **T15. Reducing union.** RS on {hosts A, B, C} ∪ RS on {A, B, D} through the dual, checked by the
+  reduction verifier.
+* **T16. Errors.** AG ∪ RS; a component GPU passive in the topology; a nested union; duplicate
+  names; a root outside its component.
+
+## 18. As built: P2 (2026-12-24)
+
+**`teccl/solvers/demand_layout.py`** (numpy only; ncclize imports it). `DemandLayout(kind, ranks,
+counts, root)` with kinds `alltoall` (P x P counts, diagonal included) and `allgather` / `gather` /
+`broadcast` (length-P counts). It answers `block(s, label) -> (t, k)`, `label(s, t, k)`,
+`address`, `destinations`, `refined(Q)` / `refine_label`, `tensor`, `uniform_chunks`;
+`uniform`, `uniform_from_axis` (a demand's chunk-axis width) and `uniform_from_max_label` (a
+schedule's largest label) build the fixed collectives' layouts; `uniform_layout_of(kind, ranks,
+tensor)` recovers one from a tensor and refuses a tensor it does not reproduce.
+
+**Labels are names; the layout maps them to buffer positions.** The buffers are exactly §6.2's
+(send buffer in destination order, receive buffer in source order). Where §6.1 also made the solver
+label equal the send-buffer offset, P2 keeps AllToAll's existing label `k * P + slot(t)` instead:
+the layout interleaves a source's blocks (chunk 0 of every block in destination order, then chunk
+1, ...). Renaming would permute the formulations' chunk axis, and with it which of several tied
+optima Gurobi returns, so an old-vs-new comparison could not tell a bug from a tie. Nothing reads a
+label arithmetically any more, so the naming costs nothing.
+
+**What moved onto the layout:**
+* `demand.py`: the four fixed builders are `uniform_layout(...).tensor(...)`; `participants`
+  (was `_demand_sources`, kept as an alias) gives the slot order.
+* `flat_schedule.serialize`: `_chunk_label` and its dst-major branch are gone; sub-chunk j of chunk
+  c is `layout.refine_label(s, c, j, Q)`, and the layout comes from the fine demand
+  (`uniform_layout_of`), so a demand that is not the collective's uniform one is an error for every
+  collective, not only AllToAll. The written schedule is a plain `refined(Q)` schedule.
+* `teccl_ncclize`: `parse_flows`, `parse_flows_lp` and `parse_sends` decode through
+  `_schedule_layout` (participants + largest label + root). No `dst_major` remains. The
+  destination check (`dst in layout.destinations(src, label)`) now covers every collective; the LP
+  decoder's old rooted check required every demand to end at the root, which rejected Broadcast.
+* Not changed: `parse_reduces` (owner rank x factor; P6), `taccl_collectives` (`from_layout` is P4).
+
+**Verified:**
+* `teccl/solvers/demand_layout_test.py`: the legacy builders, ncclize decode and stitch labels,
+  copied verbatim, against the layout (144 tensor, 48 address, 48 refinement cases); 20 random
+  A2AV layouts (labels invert, addresses tile 0..N-1 in send- and receive-buffer order).
+* T5: 248 committed schedule JSONs under 8 MB lowered by base (6d883db) and P2 ncclize: the 104
+  that lower give byte-identical XML and switch JSON; the rest fail identically on both
+  (intermediate files, three pre-existing postcondition failures).
+* 16 inputs solved by base and P2 (partial-participation AllToAll LP + MILP, flat and hierarchical
+  AllToAll, hierarchical AllGather LP / MILP, NestedCluster, ForestColl RS LP): identical schedule
+  JSONs and XML; the two partial MILPs 2C / 3A hit 600 s on both.
+* The 37 test modules pass.

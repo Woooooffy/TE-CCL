@@ -42,7 +42,8 @@ from teccl.hierarchy.crossbar_solve import (PROLOGUE_BAND, IntraFlow, _assign_ba
                                          schedule_cell)
 from teccl.hierarchy.reconstruct import IdentityResolution, IntraCellDemand, resolve_identities
 from teccl.hierarchy.scale import ChunkScale
-from teccl.hierarchy.flat_schedule import (NETWORK, PROLOGUE, _chunk_label, _segment,
+from teccl.solvers.demand_layout import ALLGATHER, ALLTOALL, DemandLayout
+from teccl.hierarchy.flat_schedule import (NETWORK, PROLOGUE, _segment,
                                            back_trace, build_flat_schedule, build_records)
 from teccl.hierarchy.flatten import derive_grid
 from teccl.input_data import Collective, TopologyParams
@@ -197,23 +198,20 @@ def test_back_trace_rejects_violations():
 
 # ------------------------------------------------------------------------------------------
 def test_chunk_label_addressing():
-    """Refinement must not move a dst-major collective's destination out of the low digits."""
+    """Refinement must not move an AllToAll label's destination out of the low digits."""
     N, Q = 4, 2
-    # src-major: the refined index IS the label
-    assert _chunk_label(7, Q, dst_major=False, num_gpus=N, dst_dense=3) == 7
-    # dst-major: demand.py lays alltoall down as chunk = dst + c*N, so original chunk 6 is
-    # (dst=2, c=1); its two sub-chunks must stay decodable as destination 2.
+    ranks = tuple(range(N))
+    # vector kinds: the refined index IS the label
+    ag = DemandLayout.uniform(ALLGATHER, ranks, 4)
+    assert ag.refine_label(0, 3, 1, Q) == 7
+    # AllToAll interleaves destinations: chunk = dst + c*N, so original chunk 6 is (dst=2, c=1);
+    # its two sub-chunks must stay decodable as destination 2.
+    a2a = DemandLayout.uniform(ALLTOALL, ranks, 2)
     for j, want in ((0, 2 + 2 * N), (1, 2 + 3 * N)):
-        got = _chunk_label(6 * Q + j, Q, dst_major=True, num_gpus=N, dst_dense=2)
+        got = a2a.refine_label(0, 6, j, Q)
         assert got == want, (j, got, want)
-        assert got % N == 2, "the destination must survive in the low digits"
-    # and it fails loud if the label and the demand disagree
-    try:
-        _chunk_label(6 * Q, Q, dst_major=True, num_gpus=N, dst_dense=3)
-        raise SystemExit("mismatched destination accepted")
-    except AssertionError as e:
-        assert "encodes destination" in str(e), e
-    print("  [4] chunk labels: src-major passthrough, dst-major keeps the destination OK")
+        assert a2a.refined(Q).destinations(0, got) == (2,), "the destination must survive"
+    print("  [4] chunk labels: vector kinds pass through, AllToAll keeps the destination OK")
 
 
 # ------------------------------------------------------------------------------------------

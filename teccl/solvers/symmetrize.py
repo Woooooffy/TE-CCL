@@ -167,8 +167,8 @@ def preserves_demand(demand, perm: Perm) -> bool:
     collective's is not, and its root-moving permutations are rejected here.
 
     AGGREGATED, and that is load-bearing rather than a convenience. AllToAll builds its demand as
-    demand[s][t][device_chunk_map[t] + c*gpus] = 1, i.e. THE CHUNK INDEX ENCODES THE DESTINATION
-    (see solvers/demand.py), so the per-chunk vector for (s, t) is a one-hot whose position moves
+    demand[s][t][c*gpus + slot(t)] = 1, i.e. THE CHUNK INDEX ENCODES THE DESTINATION (its
+    DemandLayout interleaves destinations, solvers/demand_layout.py), so the per-chunk vector for (s, t) is a one-hot whose position moves
     with t. Compared chunk-by-chunk, every permutation that moves any GPU would be rejected and
     this pass could never fire on the collective it was written for.
 
