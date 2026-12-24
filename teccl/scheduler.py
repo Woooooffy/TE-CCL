@@ -136,6 +136,7 @@ class TECCLSolver(object):
             collective=instance.collective.name.lower(),
             contributors=contributors_of(requested.tensor), topology=self.topology_obj,
             root=requested.root, reduce_skew=instance.reduce_skew,
+            request=getattr(requested, "request", None),
             # On unless explicitly off. It shifts the REDUCTION; the dual itself must not be
             # left-shifted (that would push the reduction late), so the instance's own flag,
             # which the MILP and the stitch read, is turned off.
@@ -179,7 +180,19 @@ class TECCLSolver(object):
         info["Dual_Solver_Time"] = dual.get("Solver_Time")
         info["Solver_Time"] = time() - start
         self._write_schedule(info, output_file)
+        self._write_replay(output_file)
         return info
+
+    def _write_replay(self, output_file: str) -> None:
+        """A variable-size collective's realized request next to its schedule, to replay the same
+        traffic (a matrix in nccl-tests' format, or a counts file). Nothing for a fixed-size one."""
+        if getattr(self.demand, "request", None) is None:
+            return
+        from teccl.solvers.demand_input import REPLAY_SUFFIX, write_replay
+        name = self.user_input.instance.collective.name.lower()
+        replay = f"{os.path.splitext(output_file)[0]}{REPLAY_SUFFIX[name]}"
+        write_replay(replay, self.demand.request.requested)
+        print(f'Requested bytes written to {replay}')
 
     def _require_hierarchy(self) -> None:
         if not self.topology_obj.cells:
@@ -548,14 +561,7 @@ class TECCLSolver(object):
             ) - start
             self._write_schedule(
                 epoch_result_schedule_solver[best_epochs]["schedule"][1], output_file)
-            if getattr(self.demand, "request", None) is not None:
-                # The realized request, to replay the same traffic (a matrix in nccl-tests'
-                # format, or a counts file).
-                from teccl.solvers.demand_input import REPLAY_SUFFIX, write_replay
-                name = user_input.instance.collective.name.lower()
-                replay = f"{os.path.splitext(output_file)[0]}{REPLAY_SUFFIX[name]}"
-                write_replay(replay, self.demand.request.requested)
-                print(f'Requested bytes written to {replay}')
+            self._write_replay(output_file)
 
 
         else:

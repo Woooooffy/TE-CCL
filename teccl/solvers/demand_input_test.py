@@ -18,8 +18,13 @@ bytes -> chunks, and AllToAllV through the real formulations.
   [9] a uniform AllGatherV is ALLGATHER at the solver, LP and MILP
   [10] a skewed AllGatherV (one heavy and one zero contributor) on the MILP: every chunk reaches
       every other rank, dead labels get no variable, the makespan is at or above the cut bound
+  [11] a uniform ReduceScatterV is REDUCE_SCATTER (MILP, through the dual)
+  [12] a skewed ReduceScatterV: the mirrored schedule passes the reduction checker, and its
+      12-Demand is the reduction's (name, finish time, send and receive swapped)
+  [13] the same ReduceScatterV from [10]'s saved AllGatherV (dual_schedule_file), no solve; a
+      saved schedule for other bytes is refused
 
-[7], [9] and [10] solve tiny models with Gurobi (seconds). Run from the repo root:
+[7] and [9]-[12] solve tiny models with Gurobi (seconds to a minute). Run from the repo root:
     PYTHONPATH=. python -m teccl.solvers.demand_input_test
 """
 import copy
@@ -207,7 +212,7 @@ def _input(collective, formulation, out, demand=None, num_epochs=12):
     i.schedule_output_file = out
     if collective == Collective.ALLTOALLV:
         i.demand = demand or {"source": "matrix", "matrix": [[10 ** 9] * 4 for _ in range(4)]}
-    elif collective == Collective.ALLGATHERV:
+    elif collective in (Collective.ALLGATHERV, Collective.REDUCE_SCATTERV):
         i.demand = demand or {"source": "counts", "counts": [10 ** 9] * 4}
     return ui
 
@@ -323,37 +328,116 @@ def test_uniform_agv_is_allgather():
                   f"({a['4-Collective_Finish_Time']:.2f} s, bound {rep['lower_bound_s']:.2f} s)")
 
 
-def test_skewed_agv_milp():
+SKEWED = [3 * 10 ** 9, 10 ** 9, 0, 10 ** 9]             # ranks 0, 2, 3, 5; rank 3 has no block
+
+
+def test_skewed_agv_milp(d):
+    """Returns the AllGatherV schedule's path, for [13]."""
     from teccl.scheduler import TECCLSolver
 
-    counts = [3 * 10 ** 9, 10 ** 9, 0, 10 ** 9]             # ranks 0, 2, 3, 5; rank 3 sends nothing
+    counts = SKEWED
+    path = os.path.join(d, "agv.json")
+    solver = TECCLSolver(_input(Collective.ALLGATHERV, Formulation.MILP, path,
+                                {"source": "counts", "counts": counts}, num_epochs=16))
+    solver.solve()
+    with open(path) as f:
+        info = json.load(f)
+    f = solver.best_solver
+    dead = [(s, c) for s in f.sources for c in f.chunks if not f.demand[s][:, c].any()]
+    assert 3 not in f.sources                     # it contributes nothing, so is no source
+    assert sorted(dead) == [(2, 1), (2, 2), (5, 1), (5, 2)], dead   # 1 of rank 0's 3 labels
+    assert all(not f.flow[s][i][j][c] for s, c in dead for i in f.flow[s]
+               for j in f.flow[s][i]), "a dead label got a flow variable"
+    layout = solver.demand.layout
+    got = {(s, c, t) for s in f.sources for c in f.chunks for t in f.nodes
+           if f.demand[s][t][c] and f.total_demand_sat[s][t][c][f.num_epochs - 1].X > 0.5}
+    want = {(s, c, t) for s in layout.ranks for c in range(layout.num_labels(s))
+            for t in layout.destinations(s, c)}
+    assert got == want and len(want) == 5 * 3, (got ^ want)
+    rep = info["12-Demand"]["report"]
+    assert rep["network_bytes"] == 5 * 10 ** 9 and rep["max_recv_bytes"]["ranks"] == [3]
+    assert abs(rep["lower_bound_s"] - 0.32) < 1e-12        # blocks of 0 and 2 leave their pod
+    assert info["4-Collective_Finish_Time"] >= rep["lower_bound_s"] - 1e-9
+    assert open(path.replace(".json", "_agv_counts.txt")).read().split() == list(map(str, counts))
+    print(f"[10] skewed AllGatherV (MILP): all {len(want)} deliveries met, {len(dead)} dead "
+          f"labels unbuilt, {info['4-Collective_Finish_Time']:.2f} s vs bound "
+          f"{rep['lower_bound_s']:.2f} s")
+    return path
+
+
+def test_uniform_rsv_is_reduce_scatter():
+    from teccl.scheduler import TECCLSolver
+
     with tempfile.TemporaryDirectory() as d:
-        path = os.path.join(d, "agv.json")
-        solver = TECCLSolver(_input(Collective.ALLGATHERV, Formulation.MILP, path,
-                                    {"source": "counts", "counts": counts}, num_epochs=16))
-        solver.solve()
-        with open(path) as f:
-            info = json.load(f)
-        f = solver.best_solver
-        dead = [(s, c) for s in f.sources for c in f.chunks if not f.demand[s][:, c].any()]
-        assert 3 not in f.sources                     # it contributes nothing, so is no source
-        assert sorted(dead) == [(2, 1), (2, 2), (5, 1), (5, 2)], dead   # 1 of rank 0's 3 labels
-        assert all(not f.flow[s][i][j][c] for s, c in dead for i in f.flow[s]
-                   for j in f.flow[s][i]), "a dead label got a flow variable"
-        layout = solver.demand.layout
-        got = {(s, c, t) for s in f.sources for c in f.chunks for t in f.nodes
-               if f.demand[s][t][c] and f.total_demand_sat[s][t][c][f.num_epochs - 1].X > 0.5}
-        want = {(s, c, t) for s in layout.ranks for c in range(layout.num_labels(s))
-                for t in layout.destinations(s, c)}
-        assert got == want and len(want) == 5 * 3, (got ^ want)
-        rep = info["12-Demand"]["report"]
-        assert rep["network_bytes"] == 5 * 10 ** 9 and rep["max_recv_bytes"]["ranks"] == [3]
-        assert abs(rep["lower_bound_s"] - 0.32) < 1e-12        # blocks of 0 and 2 leave their pod
-        assert info["4-Collective_Finish_Time"] >= rep["lower_bound_s"] - 1e-9
-        assert open(path.replace(".json", "_agv_counts.txt")).read().split() == list(map(str, counts))
-        print(f"[10] skewed AllGatherV (MILP): all {len(want)} deliveries met, {len(dead)} dead "
-              f"labels unbuilt, {info['4-Collective_Finish_Time']:.2f} s vs bound "
-              f"{rep['lower_bound_s']:.2f} s")
+        out = {}
+        for collective in (Collective.REDUCE_SCATTER, Collective.REDUCE_SCATTERV):
+            path = os.path.join(d, f"{collective.name}.json")
+            TECCLSolver(_input(collective, Formulation.MILP, path)).solve()
+            with open(path) as f:
+                out[collective] = json.load(f)
+        a, b = out[Collective.REDUCE_SCATTER], out[Collective.REDUCE_SCATTERV]
+        assert set(b) - set(a) == {"12-Demand"}, set(b) ^ set(a)
+        for k in a:
+            if k not in ("Solver_Time", "0-Collective", "0-Dual", "5-Algo_Bandwidth"):
+                assert a[k] == b[k], k
+        assert (b["0-Collective"], b["0-Dual"]) == ("reduce_scatterv", "allgatherv")
+        rep = b["12-Demand"]["report"]
+        assert b["12-Demand"]["collective"] == "reduce_scatterv"
+        assert rep["makespan_s"] == b["4-Collective_Finish_Time"]
+        print(f"[11] uniform ReduceScatterV gives REDUCE_SCATTER's schedule "
+              f"({a['4-Collective_Finish_Time']:.2f} s, {len(a['11-Reduces'])} reduce records)")
+
+
+def _check_rsv(info, what):
+    sec = info["12-Demand"]
+    rep = sec["report"]
+    assert info["0-Collective"] == "reduce_scatterv" and sec["collective"] == "reduce_scatterv"
+    assert rep["makespan_s"] == info["4-Collective_Finish_Time"], what
+    assert abs(info["5-Algo_Bandwidth"] - 5e9 / info["4-Collective_Finish_Time"] / 1e9) < 1e-9
+    assert rep["max_send_bytes"] == {"bytes": 5 * 10 ** 9, "ranks": [3]}, rep["max_send_bytes"]
+    assert rep["max_recv_bytes"] == {"bytes": 3 * 10 ** 9, "ranks": [0]}, rep["max_recv_bytes"]
+    assert abs(rep["lower_bound_s"] - 0.32) < 1e-12
+    assert info["4-Collective_Finish_Time"] >= rep["lower_bound_s"] - 1e-9
+
+
+def test_skewed_rsv(d, agv_path):
+    from teccl.reduction import ReductionError
+    from teccl.scheduler import TECCLSolver
+
+    demand = {"source": "counts", "counts": SKEWED}
+    path = os.path.join(d, "rsv.json")
+    TECCLSolver(_input(Collective.REDUCE_SCATTERV, Formulation.MILP, path, demand,
+                       num_epochs=16)).solve()
+    with open(path) as f:
+        solved = json.load(f)
+    _check_rsv(solved, "solved")
+    assert open(path.replace(".json", "_rsv_counts.txt")).read().split() == list(map(str, SKEWED))
+    print(f"[12] skewed ReduceScatterV: {len(solved['11-Reduces'])} reduce records pass the "
+          f"checker, {solved['4-Collective_Finish_Time']:.2f} s vs bound "
+          f"{solved['12-Demand']['report']['lower_bound_s']:.2f} s")
+
+    path = os.path.join(d, "rsv_reused.json")
+    ui = _input(Collective.REDUCE_SCATTERV, Formulation.MILP, path, demand)
+    ui.instance.dual_schedule_file = agv_path
+    solver = TECCLSolver(ui)
+    assert solver.solver is None
+    solver.solve()
+    with open(path) as f:
+        reused = json.load(f)
+    _check_rsv(reused, "reused")
+    assert reused["Dual_Schedule_File"] == agv_path
+    assert os.path.exists(path.replace(".json", "_rsv_counts.txt"))
+    other = dict(demand, counts=[10 ** 9] * 4)
+    ui = _input(Collective.REDUCE_SCATTERV, Formulation.MILP, os.path.join(d, "x.json"), other)
+    ui.instance.dual_schedule_file = agv_path
+    try:
+        TECCLSolver(ui).solve()
+    except ReductionError as e:
+        assert "solved for requested bytes" in str(e), e
+    else:
+        raise AssertionError("a saved AllGatherV for other bytes was reused")
+    print(f"[13] ReduceScatterV from the saved AllGatherV, no solve: "
+          f"{reused['4-Collective_Finish_Time']:.2f} s; other bytes refused")
 
 
 if __name__ == "__main__":
@@ -366,5 +450,8 @@ if __name__ == "__main__":
     test_uniform_a2av_is_alltoall()
     test_allgatherv_input()
     test_uniform_agv_is_allgather()
-    test_skewed_agv_milp()
+    with tempfile.TemporaryDirectory() as tmp:
+        agv = test_skewed_agv_milp(tmp)
+        test_uniform_rsv_is_reduce_scatter()
+        test_skewed_rsv(tmp, agv)
     print("demand_input_test: all passed")

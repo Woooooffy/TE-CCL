@@ -57,7 +57,8 @@ ROOTED = (GATHER, BROADCAST)
 # A collective's layout kind, by its schedule name ("0-Collective"). A reducing collective has its
 # multicast dual's demand tensor (teccl.solvers.demand.build_demand_spec), hence its layout.
 COLLECTIVE_KIND = {"alltoall": ALLTOALL, "alltoallv": ALLTOALL, "allgather": ALLGATHER,
-                   "allgatherv": ALLGATHER, "reduce_scatter": ALLGATHER, "gather": GATHER, "broadcast": BROADCAST,
+                   "allgatherv": ALLGATHER, "reduce_scatter": ALLGATHER,
+                   "reduce_scatterv": ALLGATHER, "gather": GATHER, "broadcast": BROADCAST,
                    "reduce": BROADCAST}
 
 

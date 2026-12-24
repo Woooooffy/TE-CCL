@@ -22,7 +22,8 @@ Sources (`demand.source`), by the layout kind they describe:
     nccl_spread   nccl-tests' generated pattern (src/alltoallv.cu), bit for bit
     rccl_rotated  rccl-tests' alltoallv pattern (src/alltoallv.cu)
     moe_expected  the expected MoE dispatch traffic for a known or predicted expert popularity
-  AllGatherV (a length-P vector; one block per rank, wanted by every other rank):
+  AllGatherV and ReduceScatterV (a length-P vector; one block per rank, wanted by -- or, for
+  ReduceScatterV, reduced from -- every other rank):
     counts_file   whitespace-separated integers, entry s = rank s's bytes, exactly P of them (one
                   per line is what the replay file writes, as MPI_Allgatherv's recvcounts)
     counts        the same, inline (a list of P numbers)
@@ -37,7 +38,7 @@ ours), never a network demand. An AllGatherV rank's own block is likewise its lo
 receive buffer, and also what it sends: every other rank wants it.
 """
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Dict, Optional, Sequence
 
 import numpy as np
@@ -323,6 +324,8 @@ def v_demand(instance, topology):
     if not hasattr(topology, "built_chunk_size"):
         topology.built_chunk_size = topology.chunk_size
     topology.set_chunk_bytes(q.unit)
+    if instance.collective.name.lower() in REDUCING:
+        return replace(q.demand, combining=True)
     return q.demand
 
 
@@ -453,7 +456,12 @@ def demand_section(units, report: Dict, collective: str = "alltoallv") -> Dict:
 
 
 # The replay file next to a v-schedule, by collective: what `write_replay` writes there.
-REPLAY_SUFFIX = {"alltoallv": "_a2av_matrix.txt", "allgatherv": "_agv_counts.txt"}
+REPLAY_SUFFIX = {"alltoallv": "_a2av_matrix.txt", "allgatherv": "_agv_counts.txt",
+                 "reduce_scatterv": "_rsv_counts.txt"}
+
+# The variable-size collectives that reduce: their demand is the multicast one with `combining`,
+# solved as its dual (teccl/reduction.py), exactly as REDUCE_SCATTER is ALLGATHER's.
+REDUCING = ("reduce_scatterv",)
 
 
 def write_replay(path: str, requested) -> None:

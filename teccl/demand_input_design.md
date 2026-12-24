@@ -666,7 +666,7 @@ Decided 2026-12-24:
 | **P3** | v-input: enum, `DemandInput`, generators incl. `moe_expected`, root `ceil`, `12-Demand`, reporting, replay file, MILP dead-slot `ub=0` | T3, T7; flat LP and MILP solve suite patterns 1-10 on mini / star |
 | **P4** | ncclize layout mode, `from_layout`, `coll` fix, `chunkbytes` + sidecar, verify postcondition | T8; the simulator reads `chunkbytes` |
 | **P5** | Levels: `ceil` + gcd-multiple (MILP per-column fill, LP slack check), `level_chunking` input | T9, T10; §11 policy sweep on HeteroTaperedCluster |
-| **P6** | ALLGATHERV, REDUCE_SCATTERV | T11 |
+| **P6** | ALLGATHERV, REDUCE_SCATTERV (built 2026-12-24, §20; ncclize lowering waits for P4) | T11 |
 | **P7** | `source: "identities"` (MoE dedup dispatch = sparse multicast, combine = sparse reduction), explicit buffer index maps in `taccl_ncclize` | a dedup-dispatch example lowers and verifies |
 | **P8** | §17 union demand: `UNION` enum, component parsing, chunk-axis offsets, union layout, per-component report. Needs P2-P4 (P6 for reducing components); independent of P7 | T12-T16 |
 
@@ -977,7 +977,7 @@ label arithmetically any more, so the naming costs nothing.
 
 ## 19. As built: P3 (2026-12-24)
 
-**Input.** `Collective.ALLTOALLV = 7` only; AllGatherV / ReduceScatterV stay P6. `InstanceParams.demand`
+**Input.** `Collective.ALLTOALLV = 7` only; AllGatherV / ReduceScatterV are P6 (§20). `InstanceParams.demand`
 is parsed by `DemandInput.from_json` (`teccl/solvers/demand_input.py`, unknown keys refused) inside
 `requested_demand`, not in `cli/solve.py`, so a programmatic caller is validated the same way. The
 five sources of §4.2 are built; `scale` is rounded half up. `moe_expected`'s `hot_order` deals zipf
@@ -1049,3 +1049,54 @@ bounded by srv1's NIC, shared by two active GPUs behind a non-GPU node; per-GPU 
 (a GPU's 900 GB/s NVSwitch port), so the floor is trivial and the solve proves optimality by search.
 The fix is the report's cut bound in the model's own units: count over node SETS (cells / hosts, or
 every subset on a small graph) with link_arrival_bound on each boundary link. Not built.
+
+## 20. As built: P6 (2026-12-24)
+
+**AllGatherV shares the AllToAllV root path.** `Collective.ALLGATHERV = 8`; sources `counts` (inline)
+and `counts_file` (whitespace-separated integers, one per line as the replay writes them), checked
+against the collective's layout kind (`SOURCE_KIND`; a matrix source for AllGatherV, or counts for
+AllToAllV, is refused by name). `_quantize_bytes` is one function for both kinds: AllToAll's classes
+are its off-diagonal blocks, AllGather's are one block per source (every other rank wants it); the
+unit choice, `exact` / `ceil`, and the `max_identities` guard are shared. A rank may contribute 0
+bytes: it has no labels and is no source, and still receives. Padding counts each padded chunk once
+(not once per receiver). No new layout code: the vector kinds have taken per-source counts since P2.
+
+**Report.** The cut bound counts an AllGather block once per cut -- its rank inside, some rank
+outside -- because a copy beyond the cut can fan it out; it is the bound with copying allowed, so
+an LP (no copy) or a switch_copy=false MILP can sit above it. algbw is nccl-tests' AllGather: the
+receive buffer, i.e. the sum of the contributions, over the time; busbw x (P-1)/P. `network_chunks`
+counts chunks that leave their rank, the new `delivered_chunks` counts each once per receiver. The
+replay file is `<stem>_agv_counts.txt` (nccl-tests has no AllGatherV).
+
+**ReduceScatterV is the existing reduction path.** `Collective.REDUCE_SCATTERV = 9`, the same counts
+sources (rank s's count is the shard it owns); `v_demand` returns the AllGatherV tensor with
+`combining`, so the scheduler enters the reduction dual exactly as for REDUCE_SCATTER -- solved, or
+mirrored from a saved AllGatherV through `dual_schedule_file` (merged from `reuse-dual-schedule` in
+this phase; `DUAL_NAME["reduce_scatterv"] = "allgatherv"`). What is new is only the report:
+`ReductionContext.request` carries the RootUnits, and `reduction_info` rewrites `12-Demand` in the
+reduction's terms -- its name, the mirrored (left-shifted) finish time, send and receive swapped,
+the dual's cut bound on the transposed topology (reversing every link maps cuts onto cuts of equal
+capacity), and the sub-chunk refinement. `load_dual` refuses a saved schedule whose `12-Demand`
+holds other requested bytes; one with no `12-Demand` (a fixed AllGather) is left to the reduction
+checker, which compares the records with this input's contributors either way. Replay file
+`<stem>_rsv_counts.txt`, also written by a reuse run.
+
+**Tests** (`teccl/solvers/demand_input_test.py`): [8] AllGatherV input and rounding; [9] uniform
+AllGatherV = ALLGATHER on the LP and the MILP; [10] a skewed AllGatherV (3, 1, 0, 1 GB on case 2B's
+ranks) on the MILP meets all 15 deliveries, builds no variable for its 4 dead labels, 0.40 s vs
+bound 0.32 s; [11] uniform ReduceScatterV = REDUCE_SCATTER; [12] the skewed ReduceScatterV solved:
+15 reduce records pass the checker, 0.40 s; [13] the same from [10]'s saved AllGatherV with no
+solve, 0.40 s, and a saved schedule for other bytes is refused. `teccl/dual_reuse_test.py` passes on
+the merge.
+
+**Suite** (`gen_inputs.py`, 5 AllGatherV patterns: uniform, hot (rank 0 x 8), zero (the last rank
+contributes nothing), ramp ((r + 1) S / 2), one_host): 22 of 23 runs finish within 180 s
+(mini4_agv_hot_milp, 22 chunks, times out). The MILP is at the copy-allowed bound on star (all four
+patterns) and on mini4 uniform / zero; mini4 ramp is 1.11x, one_host 1.50x. The LP is 1.0-1.8x on
+star and 1.3-6x on mini: without copies every receiver costs its own transfer, which the bound does
+not charge.
+
+**Not built.** ncclize lowering of either collective (P4: the layout mode, `parse_reduces` from
+owner x factor to per-owner shard sizes, a reduce-scatter builder for uneven shards); hierarchical
+v-collectives (P5).
+
