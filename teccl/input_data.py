@@ -397,6 +397,13 @@ class InstanceParams:
     # theta in (0, 1]: the fraction of an epoch by which streams merging at a reducing switch may
     # be skewed; scales the state a merge holds (section 5.2). 1.0 is the worst case.
     reduce_skew: float = 1.0
+    # A saved schedule of the DUAL collective (ReduceScatter: an AllGather; Reduce: a Broadcast from
+    # the same root) on this same topology. When set, nothing is solved: that schedule is mirrored,
+    # checked and written as the reduction (teccl/reduction.py, load_dual). An error, never a
+    # silent solve, when it cannot be: the topology is not the same in both directions, or the
+    # schedule copies at a switch that is not in reducing_switch_indices. The solve settings
+    # (formulation, epochs, switch_copy, hierarchical, GurobiParams) are then not read.
+    dual_schedule_file: str = ""
     # How a hierarchy level solved by the MILP groups fine identities into its chunks (scalar or a
     # per-level list). One MILP chunk is a BUNDLE of b identities that rides one path:
     #   "fine"    b = 1, one chunk per identity. No rescale; the largest model.

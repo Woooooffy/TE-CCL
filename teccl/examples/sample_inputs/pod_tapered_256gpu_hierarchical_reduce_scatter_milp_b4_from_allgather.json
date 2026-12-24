@@ -1,0 +1,17 @@
+{
+    "_comment": "ReduceScatter WITHOUT a solve: the saved schedule of pod_tapered_256gpu_hierarchical_allgather_milp_b4_nocopy_e8.json, mirrored in time, left-shifted and checked (InstanceParams.dual_schedule_file; teccl/reduction_design.md 12.4). That AllGather copies at no switch, so no switch has to reduce. Solve that input first if its schedule file is missing. No solve setting is read here.",
+    "_expected": "About 10 s. 0.656667 s, the same as the separately solved pod_tapered_256gpu_hierarchical_reduce_scatter_milp_b4_noreduce.json (1005 s of solving).",
+    "TopologyParams": {
+        "topo_file": "teccl/topologies/pod_tapered_256gpu.topo",
+        "name": "PodTapered256",
+        "chassis": 1,
+        "chunk_size": 1
+    },
+    "GurobiParams": {},
+    "InstanceParams": {
+        "collective": 5,
+        "num_chunks": 1,
+        "dual_schedule_file": "Schedules/pod_tapered_256gpu_hierarchical_allgather_milp_b4_nocopy_e8_flat.json",
+        "schedule_output_file": "Schedules/pod_tapered_256gpu_hierarchical_reduce_scatter_milp_b4_from_allgather_flat.json"
+    }
+}
