@@ -36,8 +36,11 @@ THIS MODULE OWNS ITS OWN FINE SCHEDULE, COMPLETELY. That is the recursion contra
 is responsible for scheduling the flows it produces, and the stitch above it only flattens. Here the
 schedule is (band, local_round), where `band` is the coarse epoch a transfer runs concurrently with
 and `local_round` is its fine-epoch offset inside that band -- and no rescaling is needed between
-the two, because a round IS a fine epoch: a round is "one chunk across one NVSwitch port", which
-takes bytes_per_chunk / nvlink_bw, and that is precisely how delta is defined.
+the two, because a round IS a fine epoch: one chunk at the topology's round rate
+(`flatten.round_rate`), and that is precisely how delta is defined. On hosts of one generation the
+round rate is the NVLink rate, so a round is "one chunk across one NVSwitch port". When hosts
+differ it is the common multiple of their NVLink rates, and a host k times slower runs at
+`port_cap = 1/k` (`flatten.cell_port_cap`), so each chunk holds its ports for k rounds.
 
 Two pieces do all the placement work:
   * `_assign_bands` picks the band from READINESS (as early as the data exists), with the prologue
@@ -83,8 +86,9 @@ class IntraFlow:
 
     (band, local_round) IS this level's fine schedule, and it is complete: `band` is the coarse
     epoch this transfer runs concurrently with, and `local_round` is its offset within that band.
-    One round is exactly one fine epoch -- a round is defined as "one chunk across one NVSwitch
-    port", which takes bytes_per_chunk / nvlink_bw, and that is the definition of delta. So the
+    One round is exactly one fine epoch -- one chunk at the topology's round rate, which is the
+    NVLink rate on hosts of one generation (see the module docstring for mixed hosts, where a
+    slower host's chunk spans several rounds) -- and that is the definition of delta. So the
     stitch needs no rescaling: absolute fine epoch = (where band starts) + local_round.
 
     band == PROLOGUE_BAND (-1) is the work that must precede coarse epoch 0's network sends. It is
@@ -741,8 +745,37 @@ def is_crossbar(topology: "Topology") -> bool:
     return True
 
 
+@dataclass(frozen=True)
+class LevelTiming:
+    """What a closed-form LEVEL needs to know to size its epochs, which its graph alone does not say.
+
+    The level's coarse capacities are in LEVEL chunks/s (quantize.apply_unit divides them by the
+    unit), while every piece the row emits carries ONE identity (volume 1.0, in the units
+    `reconstruct._ingress_epoch_capacity` and the fine link ledger read). So "how many pieces fit a
+    port in one epoch" is capacity x epoch x unit, and the row cannot know it without these.
+
+      epoch_duration  this level's epoch (`solve_flat` chose it, `level_epoch_duration`)
+      unit            identities per level chunk, i.e. quantize's `g` for this level
+      fine_topology   the level's fine graph, for the per-GPU egress and ingress budgets
+      holder          identity -> the GPU holding it at this level (None = identity[0], the root)
+      targets         (identity, destination cell) -> the fine GPUs there that want it, as
+                      `reconstruct.identity_sets` returns it
+    """
+    epoch_duration: float
+    unit: int = 1
+    fine_topology: Optional[object] = None
+    holder: Optional[Dict[Identity, int]] = None
+    targets: Optional[Dict[Tuple[Identity, int], Tuple[int, ...]]] = None
+
+
+def _per_epoch(capacity: float, epoch: float, unit: int = 1) -> int:
+    """Whole identities a link of `capacity` carries in one epoch (floored, with float slack)."""
+    return int(math.floor(capacity * epoch * unit + 1e-6))
+
+
 def crossbar_routing(coarse, mapping,
-                     id_sets: Dict[Tuple[int, int], List[Identity]]
+                     id_sets: Dict[Tuple[int, int], List[Identity]],
+                     timing: Optional[LevelTiming] = None,
                      ) -> List[Tuple[object, Identity]]:
     """This level's ROUTING decision, as (coarse piece, identity) pairs for step A.
 
@@ -765,6 +798,28 @@ def crossbar_routing(coarse, mapping,
     node can transmit its entire payload in one epoch, which immediately trips the level's own
     capacity check (`_assert_rate_within_capacity`) because each flow is paced to fill exactly one
     epoch.
+
+    HOW MANY identities fit a port in one epoch comes from `timing`. The level's epoch is one LEVEL
+    chunk on its fastest link, and a level chunk holds `timing.unit` identities, so a port of
+    capacity c carries floor(c x epoch x unit) of them. Packing only one per port per epoch (what
+    this did before `timing` existed) is right only when the unit is one identity and every port
+    has the same speed. Elsewhere it is slow by the unit: 64x on a 4-host single-switch root with
+    64 identities per host pair (8 x 8 GPUs, AllToAll), 3x and 9x on NestedCluster's rack and top
+    levels. A slower port gets a smaller budget, so ports of different speeds are scheduled at
+    their own rates.
+
+    Two per-GPU LANES are budgeted as well, because a coarse port is several fine links and the
+    landing step downstream works one fine link at a time. An identity sent by a GPU that owns an
+    uplink to the switch is held to that GPU's link (the egress `assign_identities_preserving`
+    picks for it), and an identity with exactly ONE target GPU in the destination cell, reachable
+    from the switch, is held to that GPU's downlink, so it can land where it is wanted. Without the
+    ingress lane a fast host sending to a slow one fills the slow cell's port budget but overloads
+    some of its GPUs, and the overflow lands on other GPUs and costs an NVLink hop after the last
+    network epoch (1c, an A100 + H100 single-switch root: 105 of 768 AllToAll landings). An
+    identity with several targets in one cell (a replicating collective) has no single lane to
+    hold and lands on whichever target has room.
+
+    Without `timing` the budget is one per port, the old behaviour.
     """
     from teccl.hierarchy.reconstruct import make_piece
     switches = list(coarse.switch_indices)
@@ -773,14 +828,66 @@ def crossbar_routing(coarse, mapping,
     coarse_sw = switches[0]
     fine_sw = mapping.coarse_passthrough[coarse_sw]
 
+    # Visit pairs by RING OFFSET, (v - u) mod n over the level's nodes, then sender: each offset
+    # class is a permutation, so on a regular demand first-fit fills one epoch per offset with no
+    # collisions -- the Birkhoff-von Neumann decomposition `_colour_epochs` promises. Plain sorted
+    # order collides already on 3 nodes (0->1, 0->2, then 1->2 finds node 2 busy) and spends 3
+    # epochs where 2 suffice.
+    nodes = sorted({n for pair in id_sets for n in pair})
+    pos = {n: i for i, n in enumerate(nodes)}
+
+    def _offset(pair):
+        u, v = pair
+        return ((pos[v] - pos[u]) % len(nodes), pos[u], pos[v])
+
     pairs: List[Tuple[int, int]] = []
     carried: List[Identity] = []
-    for (u, v), identities in sorted(id_sets.items()):
-        for ident in identities:
+    for (u, v) in sorted(id_sets, key=_offset):
+        for ident in id_sets[(u, v)]:
             pairs.append((u, v))
             carried.append(ident)
 
-    epochs = _colour_epochs(pairs)
+    send_budget = recv_budget = lanes = lane_budget = None
+    if timing is not None:
+        epoch, unit = timing.epoch_duration, timing.unit
+        send_budget = {u: _per_epoch(coarse.capacity[u][coarse_sw], epoch, unit) for u in nodes}
+        recv_budget = {v: _per_epoch(coarse.capacity[coarse_sw][v], epoch, unit) for v in nodes}
+        starved = sorted({n for n in nodes if send_budget[n] < 1 or recv_budget[n] < 1})
+        if starved:
+            raise ValueError(
+                f"crossbar level: coarse node(s) {starved} cannot carry one whole identity per "
+                f"epoch ({epoch:g} s, {unit} identities per level chunk; send budgets "
+                f"{send_budget}, receive budgets {recv_budget}). The ports differ in speed by "
+                f"more than the level's unit, and this row has no multi-epoch piece. Lengthen "
+                f"the epoch at this depth (a pinned epoch_duration, or SLOWEST_LINK).")
+        fine = timing.fine_topology
+        if fine is not None:
+            holder = timing.holder or {}
+            targets = timing.targets or {}
+            lanes, lane_budget = [], {}
+            for (u, v), ident in zip(pairs, carried):
+                mine = []
+                native = holder.get(ident, ident[0])
+                if fine.capacity[native][fine_sw] > 0:
+                    mine.append(("out", native))
+                    lane_budget.setdefault(("out", native),
+                                           _per_epoch(fine.capacity[native][fine_sw], epoch))
+                wanted = targets.get((ident, v), ())
+                if len(wanted) == 1 and fine.capacity[fine_sw][wanted[0]] > 0:
+                    t = wanted[0]
+                    mine.append(("in", t))
+                    lane_budget.setdefault(("in", t), _per_epoch(fine.capacity[fine_sw][t], epoch))
+                lanes.append(tuple(mine))
+            short = sorted(lane for lane, b in lane_budget.items() if b < 1)
+            if short:
+                # A lane that cannot carry one identity per epoch would stall first-fit forever.
+                # Drop its budget: the identity still lands (the landing step splits or moves it),
+                # it just is not steered by that one link.
+                for lane in short:
+                    del lane_budget[lane]
+                lanes = [tuple(l for l in mine if l in lane_budget) for mine in lanes]
+
+    epochs = _colour_epochs(pairs, send_budget, recv_budget, lanes, lane_budget)
     return [(make_piece(src_cell=u, dst_cell=v,
                         egress_neighbor=coarse_sw, ingress_neighbor=coarse_sw,
                         via_switches=(fine_sw,), volume=1.0,
@@ -788,27 +895,43 @@ def crossbar_routing(coarse, mapping,
             for (u, v), ident, k in zip(pairs, carried, epochs)]
 
 
-def _colour_epochs(pairs: Sequence[Tuple[int, int]]) -> List[int]:
-    """Assign each (sender, receiver) transfer an epoch, one transfer per port per epoch.
+def _colour_epochs(pairs: Sequence[Tuple[int, int]],
+                   send_budget: Optional[Dict[int, int]] = None,
+                   recv_budget: Optional[Dict[int, int]] = None,
+                   lanes: Optional[Sequence[Tuple[object, ...]]] = None,
+                   lane_budget: Optional[Dict[object, int]] = None) -> List[int]:
+    """Assign each (sender, receiver) transfer an epoch, at most a port's budget per epoch.
 
     This is the SAME Birkhoff-von Neumann edge-colouring the round scheduler does, applied one
-    granularity up: on a crossbar the only contention is each node's single egress port and single
-    ingress port, so a set of transfers is schedulable in epoch k exactly when it is a matching.
-    First-fit on the smallest epoch free at BOTH endpoints is the standard greedy; on the symmetric
-    all-to-all demand this level actually sees, it recovers the optimal max-port-load makespan, the
-    same way the round scheduler recovers the ring.
+    granularity up: on a crossbar the only contention is each node's egress port and ingress port,
+    so a set of transfers is schedulable in epoch k exactly when no port is over its budget (a
+    b-matching; with every budget 1, a matching). First-fit on the smallest epoch with room at BOTH
+    endpoints is the standard greedy; on the symmetric all-to-all demand this level actually sees,
+    it recovers the optimal max-port-load makespan, the same way the round scheduler recovers the
+    ring.
+
+    `send_budget` / `recv_budget` give each node's transfers per epoch (default 1). `lanes[i]`,
+    when given, names further links transfer i occupies (a GPU's own uplink or downlink), each held
+    to `lane_budget[lane]` transfers per epoch.
 
     A crossbar level has no reason to reach for anything cleverer: the optimum here is the busiest
     port, and the greedy meets it whenever the demand is regular.
     """
-    send_used: Dict[int, set] = defaultdict(set)
-    recv_used: Dict[int, set] = defaultdict(set)
+    send_used: Dict[int, Dict[int, int]] = defaultdict(lambda: defaultdict(int))
+    recv_used: Dict[int, Dict[int, int]] = defaultdict(lambda: defaultdict(int))
+    lane_used: Dict[object, Dict[int, int]] = defaultdict(lambda: defaultdict(int))
     out: List[int] = []
-    for (u, v) in pairs:
+    for i, (u, v) in enumerate(pairs):
+        bu = send_budget.get(u, 1) if send_budget else 1
+        bv = recv_budget.get(v, 1) if recv_budget else 1
+        mine = lanes[i] if lanes is not None else ()
         k = 0
-        while k in send_used[u] or k in recv_used[v]:
+        while (send_used[u][k] >= bu or recv_used[v][k] >= bv
+               or any(lane_used[lane][k] >= lane_budget[lane] for lane in mine)):
             k += 1
-        send_used[u].add(k)
-        recv_used[v].add(k)
+        send_used[u][k] += 1
+        recv_used[v][k] += 1
+        for lane in mine:
+            lane_used[lane][k] += 1
         out.append(k)
     return out

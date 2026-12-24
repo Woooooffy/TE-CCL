@@ -1727,8 +1727,10 @@ def assign_identities_preserving(carried: Sequence[Tuple["_CoarsePiece", Identit
                                       epoch_duration)
         # Single-leg by construction (see the route built above), so no forward pass is involved:
         # place the one landing directly, exactly as this path always has.
+        # `targets` is keyed (identity, destination cell), as identity_sets builds it. Looking it
+        # up by the identity alone always missed, so no landing ever preferred a target GPU.
         for h, v in _pick_ingress(piece, slot.ingress_candidates, identity, piece.volume,
-                                  set(targets.get(identity, ())), cap, ingress_ledger,
+                                  set(targets.get((identity, V), ())), cap, ingress_ledger,
                                   tol=ingress_tol):
             assignments.append(_Assignment(
                 src_cell=U, dst_cell=V, identity=identity, route=slot.route,

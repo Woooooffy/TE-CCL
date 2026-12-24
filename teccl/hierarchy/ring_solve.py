@@ -892,9 +892,15 @@ def schedule_cell(cell_id: int, cell: Cell, demands: Sequence[IntraCellDemand],
 # Dispatch: this level's ROUTING decision, when the level's own graph is a ring
 # --------------------------------------------------------------------------------------------
 def ring_routing(coarse, mapping,
-                 id_sets: Dict[Tuple[int, int], List[Identity]]
+                 id_sets: Dict[Tuple[int, int], List[Identity]],
+                 timing=None,
                  ) -> List[Tuple[object, Identity]]:
     """This level's ROUTING decision, as (coarse piece, identity) pairs for step A.
+
+    `timing` (crossbar_solve.LevelTiming) is accepted for the shared row signature and NOT used
+    yet: this row still moves one identity per ring edge per epoch, which is exact only when the
+    level's unit is one identity. The crossbar row packs capacity x epoch x unit identities per
+    port; the ring row needs the same change before it serves a level whose unit is larger.
 
     The exact peer of `crossbar_solve.crossbar_routing`, and it has the same job: a memoized row
     knows its own routing, so instead of walking paths back out of a solved formulation it restates

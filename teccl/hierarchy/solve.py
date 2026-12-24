@@ -60,7 +60,8 @@ from teccl.hierarchy.reconstruct import (IdentityResolution, IntraCellDemand,
                                          snap_tolerance)
 from teccl.hierarchy.scale import ChunkScale
 from teccl.hierarchy.flat_schedule import build_flat_schedule
-from teccl.hierarchy.flatten import assert_bands_fit, derive_grid, rebase
+from teccl.hierarchy.flatten import (assert_bands_fit, cell_port_cap, derive_grid, rebase,
+                                     round_rate)
 from teccl.hierarchy.subtopology import induce
 from teccl.input_data import Formulation
 from teccl.solvers.demand import build_demand
@@ -95,6 +96,10 @@ class LevelContext:
         self.memo: Dict[Tuple, List[IntraFlow]] = {}
         self.memo_hits = 0
         self.warned_deadlines = False
+        # One fine round = one chunk at this rate (bytes/s), for the WHOLE topology: every level's
+        # derive_grid and every bottom cell's port_cap read it (flatten.round_rate). Set from the
+        # root topology by the first solve_level call.
+        self.round_rate: Optional[float] = None
 
     def warn_unmodelled_deadlines(self, problem: Subproblem, hard: int) -> None:
         """Say once, loudly, that a general level is being handed deadlines it will not honour."""
@@ -410,6 +415,9 @@ def solve_level(problem: Subproblem, ctx: LevelContext) -> LevelSolution:
             f"of the parent's members)")
     if problem.is_degenerate():
         return LevelSolution(scale=problem.scale)
+    if ctx.round_rate is None:
+        # The first call is the root, whose topology holds every bottom cell.
+        ctx.round_rate = round_rate(problem.topology)
 
     if not problem.topology.cells:
         return _solve_base(problem, ctx)
@@ -455,10 +463,14 @@ def _solve_base(problem: Subproblem, ctx: LevelContext) -> LevelSolution:
     if hard and problem.depth > 1:
         ctx.warn_unmodelled_deadlines(problem, hard)
 
+    # A round is one chunk at the topology's round rate; a host whose NVLink is k times slower
+    # carries 1/k of a chunk per port per round, so its transfers hold a port for k rounds.
+    port_cap = (cell_port_cap(problem.topology, cell, ctx.round_rate)
+                if ctx.round_rate is not None else 1.0)
     flows = row.schedule_cell(problem.cell_id, cell, problem.demands,
                               switch_copy=cell_switch_copy(ctx, problem), debug=ctx.debug,
                               subdivision=_subdivision_of(problem.scale),
-                              topology=problem.topology)
+                              topology=problem.topology, port_cap=port_cap)
     ctx.memo[key] = flows
     return LevelSolution(flows=flows, scale=problem.scale)
 
@@ -511,7 +523,7 @@ def _solve_recursive(problem: Subproblem, ctx: LevelContext) -> LevelSolution:
     # band folded into this level must respect, and on the returned LevelSolution it is the STRIDE
     # this level's own caller folds us with. Deriving it once, from this level's topology and epoch,
     # is what keeps those two readings the same number -- see teccl/hierarchy/flatten.py.
-    delta, m = derive_grid(res.scale, topo, solution.epoch_duration)
+    delta, m = derive_grid(res.scale, topo, solution.epoch_duration, rate=ctx.round_rate)
     flows: List[IntraFlow] = []
     net_scale = res.scale
 
@@ -593,7 +605,12 @@ def _lower(solution: CoarseSolution, problem: Subproblem, coarse, mapping, fine_
             "a closed_form solution came from a graph that matches no closed-form row; only a "
             "memoized row sets that step A")
         id_sets, targets = identity_sets(fine_tensor, mapping, relabel=relabel)
-        carried = row.routing(coarse, mapping, id_sets)
+        # The row packs as many identities into a port's epoch as the port carries, which it can
+        # only work out from the epoch and the level's unit (a level chunk is g identities).
+        timing = crossbar_solve.LevelTiming(epoch_duration=solution.epoch_duration, unit=g,
+                                            fine_topology=problem.topology, holder=holder,
+                                            targets=targets)
+        carried = row.routing(coarse, mapping, id_sets, timing=timing)
         assignments = assign_identities_preserving(
             carried, holder or {}, targets, mapping, problem.topology, solution.epoch_duration)
         epoch = solution.epoch_duration

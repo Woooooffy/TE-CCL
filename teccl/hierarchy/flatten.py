@@ -10,7 +10,9 @@ is what makes the depth of the recursion invisible to everything downstream.
 THE GRID IS PER LEVEL, AND ITS TWO NUMBERS DO DIFFERENT JOBS.
 
 `derive_grid` gives a level `(delta, m)`: `delta` is the duration of one ROUND -- the finest thing
-that level's children can do, one chunk across the fastest link inside one of its cells -- and
+that level's children can do, one chunk at the topology's round rate (`round_rate`: the cells'
+internal link rate, or the common multiple of their rates when hosts differ, in which case a slower
+host's chunk takes several rounds) -- and
 `m = level_epoch / delta` is how many of those rounds one of THIS level's epochs is worth. So `m` is
 a unit conversion between adjacent levels, and every level owns exactly one.
 
@@ -45,43 +47,91 @@ from teccl.topologies.topology import Topology
 # ----------------------------------------------------------------------------------------------
 # The level's time grid
 # ----------------------------------------------------------------------------------------------
-def intra_link_bandwidth(fine_topology: Topology, cells=None) -> float:
-    """The bandwidth the INTRA level's epoch is measured against: its own link set.
+# The fine grid may be at most this many times finer than one chunk on the fastest bottom-cell link.
+# 300 / 450 / 900 GB/s (A100 / H100 / B200 NVSwitch) need 1x; 300 + 450 alone needs 2x. A mix whose
+# exact common multiple is finer than this falls back to the fastest link, and slower cells round
+# their per-chunk time up to whole rounds.
+MAX_ROUND_SPLIT = 8
 
-    A level's epoch is "one chunk (at that level's size) on a link of that level's graph", and the
-    intra level's graph is a cell's internal fabric -- not the whole fine topology. For a
-    single-NVSwitch cell every internal link is identical, so fastest and slowest coincide and the
-    user's EpochType has nothing to choose between; that is why this returns one number rather than
-    taking a selector. Restricting to the cell's own links is what makes that true by construction
-    instead of by coincidence: `max` over the whole fine topology happens to land on the NVSwitch
-    in both current topologies, and would silently pick an unrelated link in one where it does not.
 
-    Falls back to the whole-topology max when the topology declares no cells (a flat schedule being
-    replayed through the stitch), which is the historical behaviour.
-    """
-    cells = cells if cells is not None else getattr(fine_topology, "cells", None)
-    caps = set()
+def bottom_cells(cells) -> List:
+    """Every cell that declares no subcells, found by recursing through those that do. These are
+    the cells whose fabric the closed-form rows schedule in ROUNDS; a cell with subcells is a level
+    of its own and schedules its own traffic in that level's epochs."""
+    out = []
     for cell in cells or []:
-        members = set(cell.members)
-        for i in members:
-            for j in members:
-                c = fine_topology.capacity[i][j]
-                if c > 0:
-                    caps.add(c)
-    if not caps:
-        return max(max(row) for row in fine_topology.capacity)
-    if len(caps) > 1:
-        # Not fatal -- pick the fastest, matching the historical reading -- but say so, because the
-        # "a round is one chunk on a port" identity the whole band arithmetic rests on assumes the
-        # ports are interchangeable.
-        logging.warning(
-            "intra-cell links are not uniform (%s); the fine epoch is sized to the fastest, so a "
-            "round on a slower internal link takes more than one fine epoch", sorted(caps))
-    return max(caps)
+        subs = getattr(cell, "subcells", None)
+        out.extend(bottom_cells(subs) if subs else [cell])
+    return out
+
+
+def cell_link_rates(fine_topology: Topology, cell) -> List[float]:
+    """The cell's internal link rates in BYTES/s (capacity is chunks/s at the topology's
+    chunk_size). On a single-NVSwitch host there is one rate, its NVLink."""
+    members = set(cell.members)
+    return sorted({fine_topology.capacity[i][j] * fine_topology.chunk_size
+                   for i in members for j in members if fine_topology.capacity[i][j] > 0})
+
+
+def round_rate(fine_topology: Topology, cells=None) -> float:
+    """The rate one fine ROUND is measured against, in bytes/s: one chunk at this rate is one round.
+
+    Every bottom cell's internal links must take a WHOLE number of rounds per chunk, because the
+    closed-form rows hold a transfer for `ceil(volume / port_cap)` rounds and port_cap on a cell is
+    its link rate over this one (see `cell_port_cap`). So this is the least common multiple of
+    those rates: 900 GB/s for hosts at 300 / 450 / 900 GB/s, which makes a round 3, 2 and 1 fine
+    epochs on the three; the link rate itself when every cell is alike, which is every topology
+    built before mixed GPU generations, so their grid is unchanged.
+
+    One rate for the WHOLE topology, never per level: `rebase` adds a child's rounds straight onto
+    its parent's axis, so a rack holding only slow hosts must not get a coarser round of its own.
+    The solver computes it once at the root (LevelContext.round_rate) and every level reads that.
+
+    If the exact multiple would make the grid more than MAX_ROUND_SPLIT times finer than one chunk
+    on the fastest link, the fastest link is used instead and a slower cell's chunk time rounds up
+    to whole rounds (conservative, it never overloads a link). Falls back to the whole-topology max
+    when the topology declares no cells (a flat schedule replayed through the stitch).
+    """
+    from fractions import Fraction
+    cells = cells if cells is not None else getattr(fine_topology, "cells", None)
+    rates = sorted({r for cell in bottom_cells(cells) for r in cell_link_rates(fine_topology, cell)})
+    if not rates:
+        return max(max(row) for row in fine_topology.capacity) * fine_topology.chunk_size
+    fast = rates[-1]
+    exact = [Fraction(r).limit_denominator(10 ** 6) for r in rates]
+    num = 1
+    den = 0
+    for f in exact:
+        num = num * f.numerator // math.gcd(num, f.numerator)
+        den = math.gcd(den, f.denominator)
+    lcm = float(Fraction(num, den))
+    if lcm <= fast * MAX_ROUND_SPLIT * (1 + 1e-12):
+        if len(rates) > 1:
+            logging.info("bottom cells have links at %s B/s; one fine round = one chunk at %g B/s, "
+                         "so a chunk takes %s rounds on them", rates, lcm,
+                         [round(lcm / r, 6) for r in rates])
+        return lcm
+    logging.warning(
+        "bottom cells have links at %s B/s, whose common multiple %g is more than %dx the fastest; "
+        "one fine round = one chunk on the fastest link, and slower cells round a chunk's time up "
+        "to whole rounds", rates, lcm, MAX_ROUND_SPLIT)
+    return fast
+
+
+def cell_port_cap(fine_topology: Topology, cell, rate: float) -> float:
+    """Chunks one of this cell's internal ports carries per round, at round rate `rate` (bytes/s).
+
+    1.0 when the cell's links run at the round rate; 1/k when they are k times slower, so a chunk
+    holds the port for k rounds. The slowest internal link is used if a cell has several (an
+    NVSwitch cell has one), which can only under-use a faster one."""
+    rates = cell_link_rates(fine_topology, cell)
+    if not rates:
+        return 1.0
+    return rates[0] / rate
 
 
 def derive_grid(scale: ChunkScale, fine_topology: Topology, coarse_epoch: float,
-                max_refinement: int = 128) -> Tuple[float, int]:
+                max_refinement: int = 128, rate: Optional[float] = None) -> Tuple[float, int]:
     """The fine epoch duration and how many of them a coarse epoch holds.
 
     Both are DERIVED from the live ChunkScale, never written down: refinement changes the chunk
@@ -105,7 +155,9 @@ def derive_grid(scale: ChunkScale, fine_topology: Topology, coarse_epoch: float,
     # Topology capacity is in chunks/s at the topology's own chunk_size; bytes_per_chunk is in bytes,
     # so the bandwidth goes back to bytes/s first. The two agree only when chunk_size == 1, which hid
     # this: at chunk_size 0.5 the fine epoch came out half the real NVLink crossing time.
-    natural = scale.epoch_duration(intra_link_bandwidth(fine_topology) * fine_topology.chunk_size)
+    # `rate` is the topology-wide round rate (LevelContext.round_rate); without it, it is derived
+    # from this topology, which agrees whenever `fine_topology` is the root.
+    natural = scale.epoch_duration(rate if rate is not None else round_rate(fine_topology))
     m = int(math.floor(coarse_epoch / natural + 1e-9))
     if m < 1:
         raise AssertionError(
