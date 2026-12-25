@@ -506,6 +506,8 @@ def _reduction_demand(ctx: ReductionContext, dual_info: Mapping, dual_topology,
                                                           report["max_send_bytes"])
     section = demand_section(ctx.request, report, ctx.collective)
     section["refinement"] = subdivision
+    if "levels" in (dual_info.get("12-Demand") or {}):
+        section["levels"] = dual_info["12-Demand"]["levels"]
     return section
 
 

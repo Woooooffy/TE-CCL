@@ -62,25 +62,36 @@ class MilpGroup:
     identities: List[Identity]
     holders: Dict[Identity, int]          # identity -> node holding it, in this level's indices
     columns: List[int] = field(default_factory=list)
+    # The identity count of each column, as a multiset: b for every column but, under ceil
+    # rounding, one remainder. WHICH column holds the remainder is decided after the solve
+    # (`column_fills`), as the MILP treats a group's columns alike.
+    fills: List[int] = field(default_factory=list)
 
 
 @dataclass
 class PreservingDemand:
     """A MILP level's demand: the {0,1} count tensor the formulation solves, plus what each
     column stands for. `b` is the bundle size -- identities per column -- and the factor the level
-    is rescaled by (abstract.rescale_level)."""
+    is rescaled by (abstract.rescale_level). Under ceil a group's last column holds fewer than b
+    (MilpGroup.fills); the formulation still reserves b for it, and `padding` sums the shortfall."""
     tensor: List[List[List[int]]]
     groups: List[MilpGroup]
     b: int
-    policy: Union[str, int]
+    policy: Union[str, int, Dict]
+    rounding: str = "exact"
 
     def total_identity_crossings(self) -> int:
         return sum(len(g.identities) * len(g.dest_cells) for g in self.groups)
 
+    @property
+    def padding(self) -> int:
+        """Empty identity slots over every column: sum of b - fill."""
+        return sum(self.b - f for g in self.groups for f in g.fills)
+
 
 def coarsify_demand_preserving(fine_demand, mapping: HierarchyMapping,
-                               policy: Union[str, int] = "holder",
-                               relabel=None) -> PreservingDemand:
+                               policy: Union[str, int, Dict] = "holder",
+                               relabel=None, rounding: str = "exact") -> PreservingDemand:
     """The MILP's coarse demand: identities bundled `b` to a column, `b` set by `policy`.
 
     Every policy is one mechanism, `(class key, b)`:
@@ -90,6 +101,11 @@ def coarsify_demand_preserving(fine_demand, mapping: HierarchyMapping,
         "cell"    key (holder cell, dest-cell set); b likewise
         int       key (holder node, dest-cell set); b as given, which must divide every class --
                   or, between "holder" and "cell", every (cell, dest-cell set) class instead
+        {"gcd_multiple": k, "key": K}   b = k x the gcd of the K classes (K "holder" by default),
+                  which must divide them as an int b must
+
+    `rounding` "ceil" lifts the must-divide rule: a group of m identities gets ceil(m / b) columns,
+    b identities each but one holding the remainder (MilpGroup.fills).
 
     The key only decides `b`. Columns are counted per (cell, dest-cell set) GROUP, because that is
     all the coarse level can tell apart; bundle composition is left to the resolution, whose egress
@@ -98,8 +114,17 @@ def coarsify_demand_preserving(fine_demand, mapping: HierarchyMapping,
     """
     from teccl.hierarchy.abstract import coarsify_demand
 
-    if policy not in ("fine", "holder", "cell") and not (isinstance(policy, int) and policy > 0):
+    multiple = policy.get("gcd_multiple") if isinstance(policy, dict) else None
+    if multiple is not None:
+        if not (isinstance(multiple, int) and multiple > 0) or \
+                policy.get("key", "holder") not in ("holder", "cell"):
+            raise ValueError(f"unknown milp_chunking policy {policy!r}")
+    elif policy not in ("fine", "holder", "cell") and not (isinstance(policy, int)
+                                                          and policy > 0):
         raise ValueError(f"unknown milp_chunking policy {policy!r}")
+    if rounding not in ("exact", "ceil"):
+        raise ValueError(f"rounding must be 'exact' or 'ceil', got {rounding!r}")
+    cell_key = policy == "cell" or (multiple is not None and policy.get("key") == "cell")
 
     groups: Dict[Tuple[int, Tuple[int, ...]], MilpGroup] = {}
     class_sizes: Dict[Tuple, int] = defaultdict(int)
@@ -111,15 +136,21 @@ def coarsify_demand_preserving(fine_demand, mapping: HierarchyMapping,
                                                      holders={}))
         g.identities.append(identity)
         g.holders[identity] = holder
-        class_sizes[(cs, dests) if policy == "cell" else (holder, dests)] += 1
+        class_sizes[(cs, dests) if cell_key else (holder, dests)] += 1
 
     sizes = sorted(set(class_sizes.values()))
     if policy == "fine":
         b = 1
-    elif isinstance(policy, int):
-        b = policy
+    elif multiple is not None or isinstance(policy, int):
+        if multiple is not None:
+            b = 0
+            for n in sizes:
+                b = gcd(b, n)
+            b = multiple * (b or 1)
+        else:
+            b = policy
         bad = {k: n for k, n in class_sizes.items() if n % b}
-        if bad:
+        if bad and rounding == "exact":
             # Past a holder's class, b can still divide every CELL class -- the range between
             # "holder" and "cell". Bundles then span holders, exactly as under "cell", which the
             # resolution already handles: columns are per group either way, only b changes.
@@ -129,7 +160,7 @@ def coarsify_demand_preserving(fine_demand, mapping: HierarchyMapping,
                     f"milp_chunking={b} divides neither every holder's class size nor every "
                     f"cell's; classes (holder, dest cells) -> size: {dict(list(bad.items())[:6])}, "
                     f"(cell, dest cells) -> size: {dict(list(cell_bad.items())[:6])}. Pick a "
-                    f"common divisor of either, or a named policy.")
+                    f"common divisor of either, a named policy, or rounding 'ceil'.")
             logger.warning(
                 "milp_chunking=%d exceeds a holder's class (sizes %s), so bundles span holders "
                 "within a cell, as under 'cell'", b, sizes)
@@ -148,8 +179,10 @@ def coarsify_demand_preserving(fine_demand, mapping: HierarchyMapping,
     per_cell: Dict[int, int] = defaultdict(int)
     for (cs, _d), g in sorted(groups.items()):
         g.identities.sort()
-        n = len(g.identities) // b
+        m = len(g.identities)
+        n = -(-m // b)
         g.columns = list(range(per_cell[cs], per_cell[cs] + n))
+        g.fills = [b] * (n - 1) + [m - (n - 1) * b]
         per_cell[cs] += n
         width = max(width, per_cell[cs])
 
@@ -161,7 +194,7 @@ def coarsify_demand_preserving(fine_demand, mapping: HierarchyMapping,
                 tensor[g.cell][v][c] = 1
 
     demand = PreservingDemand(tensor=tensor, groups=[groups[k] for k in sorted(groups)], b=b,
-                              policy=policy)
+                              policy=policy, rounding=rounding)
     lp_total = sum(v[0] for row in coarsify_demand(fine_demand, mapping) for v in row)
     assert demand.total_identity_crossings() == lp_total, (
         f"preserving demand covers {demand.total_identity_crossings()} identity crossings but the "
@@ -219,6 +252,31 @@ def _leg(send: Send, branch: Branch, mapping: HierarchyMapping) -> _CoarsePiece:
 def _window(send: Send) -> range:
     """The epochs a send holds its links."""
     return range(send.epoch, send.epoch + send.span)
+
+
+def column_fills(demand: PreservingDemand, columns: Columns) -> Dict[Tuple[int, int], int]:
+    """Each column's identity count, (cell, column) -> fill: b for every column of an exactly
+    divided group; under ceil, a group's one remainder goes to its column whose deliveries finish
+    LAST (latest last-branch arrival, then the highest index).
+
+    The MILP sees a group's columns as interchangeable, so before the solve nothing tells them
+    apart; after it, they have routes. Which column is partly full does not change whether the
+    placement fits (a partly full column never does, see _solve_cell_placement), only which
+    identities pay for relays: the fill is fixed here, before any cell is placed, because a column's
+    fill must be the same in every cell it reaches and the cells are placed independently."""
+    def finish(key):
+        return max((br.ready for S in columns.get(key, ()) for br in S.fanout), default=-1)
+
+    out: Dict[Tuple[int, int], int] = {}
+    for g in demand.groups:
+        order = sorted(g.columns, key=lambda c: (finish((g.cell, c)), c))
+        fills = g.fills or [demand.b] * len(g.columns)            # a group built by hand: full
+        if len(order) != len(fills):
+            raise AssertionError(f"group {(g.cell, g.dest_cells)}: {len(order)} columns but "
+                                 f"{len(fills)} fills")
+        for c, f in zip(order, sorted(fills, reverse=True)):      # the remainder goes last
+            out[(g.cell, c)] = f
+    return out
 
 
 # ------------------------------------------------------------------------------------------------
@@ -282,7 +340,8 @@ class _CellPlacement:
 
 
 def _solve_cell_placement(cell: int, groups: Sequence[MilpGroup], transits: Sequence[_Transit],
-                          columns: Columns, b: int, targets, mapping: HierarchyMapping,
+                          columns: Columns, fill: Dict[Tuple[int, int], int], targets,
+                          mapping: HierarchyMapping,
                           fine_topology: Topology, epoch_duration: float,
                           group_of: Optional[Dict[Tuple[int, int], MilpGroup]] = None
                           ) -> _CellPlacement:
@@ -292,16 +351,23 @@ def _solve_cell_placement(cell: int, groups: Sequence[MilpGroup], transits: Sequ
 
         y[d, c]       in {0,1}  own identity d rides column c                  (c in d's group)
         z[d, c, S, g] in {0,1}  ...and its first send S leaves through gateway GPU g
-        n[K, g]       in 0..b   identities of arriving column K that land on GPU g
-        f[K, T, g]    in 0..b   identities of K that forward send T sends from GPU g
+        n[K, g]       in 0..φK  identities of arriving column K that land on GPU g
+        f[K, T, g]    in 0..φK  identities of K that forward send T sends from GPU g
         r[K, T, g]    >= 0      ...of those, how many did not land on g (an intra-cell relay)
 
-        sum_c y[d, c] = 1, sum_d y[d, c] = b, sum_g z[d, c, S, g] = y[d, c]   (as before)
-        sum_g n[K, g] = b, sum_g f[K, T, g] = b, r >= f - n
+        sum_c y[d, c] = 1, sum_d y[d, c] = φc, sum_g z[d, c, S, g] = y[d, c]   (as before)
+        sum_g n[K, g] = φK, sum_g f[K, T, g] = φK, r >= f - n
         f[K, T, g] = n[K, g]   for a forward T that leaves in K's arrival epoch: the chunk is still
                                on the GPU it landed on, so each identity re-sends from there
         per (GPU, out-link, epoch):  sum z / span + sum f / span <= the fine uplink's capacity
         per (GPU, in-link, epoch):   sum n / occupancy           <= the fine downlink's capacity
+
+    φ is a column's FILL, `fill[(first cell, column)]`: the identities it carries, b under exact
+    rounding and, under ceil, b except one remainder per group (column_fills). Only the
+    per-column totals and bounds read it; the capacity rows count identities, so a partly full
+    column loads its GPUs less with no other change. A partly full column is never harder to place
+    than a full one: the MILP reserved b for it, and deleting identities from a placement that fits
+    b keeps every row.
 
     Every one of the cell's uplinks and downlinks is in this MIP and in no other, so cells are
     placed independently and none of them sees another's leftovers. The landing and forward
@@ -363,13 +429,14 @@ def _solve_cell_placement(cell: int, groups: Sequence[MilpGroup], transits: Sequ
     landing_gpus: Dict[Tuple[int, int], Tuple[int, ...]] = {}
     for t in transits:
         landing_gpus[t.key] = _leg_ingress_candidates(t.leg, mapping)
+        phi = float(fill[t.key])
         for h in landing_gpus[t.key]:
-            var(("n", t.key, h), ub=float(b))
+            var(("n", t.key, h), ub=phi)
         for T in t.forwards:
             for gw, _cap in send_gateways(T):
-                var(("f", t.key, T, gw), ub=float(b))
+                var(("f", t.key, T, gw), ub=phi)
                 if not t.tight(T):
-                    var(("r", t.key, T, gw), ub=float(b), is_int=False)
+                    var(("r", t.key, T, gw), ub=phi, is_int=False)
     n = len(index)
 
     horizon = 1 + max([S.epoch for sends in first.values() for S in sends]
@@ -377,7 +444,7 @@ def _solve_cell_placement(cell: int, groups: Sequence[MilpGroup], transits: Sequ
     n_ids = max(1, len(ids))
     max_dests = max([len(g.dest_cells) for g in groups], default=0)
     max_first = max([len(v) for v in first.values()], default=1)
-    ingress_terms = n_ids * max_dests + b * len(transits)
+    ingress_terms = n_ids * max_dests + sum(fill[t.key] for t in transits)
     w = _TierWeights(egress=float(ingress_terms + 1), ingress=1.0,
                      epoch=1.0 / (2.0 * n_ids * max(1, max_first) * horizon + 1.0),
                      horizon=horizon)
@@ -412,7 +479,8 @@ def _solve_cell_placement(cell: int, groups: Sequence[MilpGroup], transits: Sequ
         rows.append(({index[("y", d, c)]: 1.0 for c in g.columns}, 1.0, 1.0))
     for g in groups:
         for c in g.columns:
-            rows.append(({index[("y", d, c)]: 1.0 for d in g.identities}, float(b), float(b)))
+            phi = float(fill[(cell, c)])
+            rows.append(({index[("y", d, c)]: 1.0 for d in g.identities}, phi, phi))
     for g, d in ids:
         for c in g.columns:
             for S in first[c]:
@@ -420,11 +488,11 @@ def _solve_cell_placement(cell: int, groups: Sequence[MilpGroup], transits: Sequ
                 row[index[("y", d, c)]] = -1.0
                 rows.append((row, 0.0, 0.0))
     for t in transits:
-        rows.append(({index[("n", t.key, h)]: 1.0 for h in landing_gpus[t.key]}, float(b),
-                     float(b)))
+        phi = float(fill[t.key])
+        rows.append(({index[("n", t.key, h)]: 1.0 for h in landing_gpus[t.key]}, phi, phi))
         for T in t.forwards:
             gws = [gw for gw, _cap in send_gateways(T)]
-            rows.append(({index[("f", t.key, T, gw)]: 1.0 for gw in gws}, float(b), float(b)))
+            rows.append(({index[("f", t.key, T, gw)]: 1.0 for gw in gws}, phi, phi))
             if t.tight(T):
                 for h in sorted(set(gws) | set(landing_gpus[t.key])):
                     row = {}
@@ -827,8 +895,9 @@ def lower_integral(columns: Columns, demand: PreservingDemand, mapping: Hierarch
         by_cell[g.cell].append(g)
     transits = _transits(columns, mapping)
     group_of = {(g.cell, c): g for g in demand.groups for c in g.columns}
+    fill = column_fills(demand, columns)
     placements = {cell: _solve_cell_placement(cell, by_cell.get(cell, []), transits.get(cell, []),
-                                              columns, demand.b, targets, mapping, fine_topology,
+                                              columns, fill, targets, mapping, fine_topology,
                                               epoch_duration, group_of)
                   for cell in sorted(set(by_cell) | set(transits))}
     chosen: Dict[Identity, Tuple[MilpGroup, int, Dict]] = {}

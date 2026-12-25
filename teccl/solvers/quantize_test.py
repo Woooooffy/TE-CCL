@@ -13,7 +13,11 @@ produced, so a later change cannot silently move a level's unit:
   [3] a forced root unit (InstanceParams.level_chunk) behaves as set_level_chunk(g=...) did:
       accepted when it divides every volume, refused (naming the volume) when it does not
   [4] the user's own demand: unit 1, the demand unchanged; any other unit is refused for now
-  [5] the policy is validated where it is built
+  [5] the policy is validated where it is built; a level refuses a byte unit, an LP level a holder
+      key
+  [6] level ceil (P5) on a skewed AllToAllV: an LP level's volumes become ceil(V / g) units, a MILP
+      level's groups ceil(m / b) columns whose fills sum to the group; padding is the shortfall,
+      exact refuses the same unit, and exact defaults pad nothing
 
 Gurobi-free. Run from the repo root:
     PYTHONPATH=. python -m teccl.solvers.quantize_test
@@ -146,17 +150,86 @@ def test_policy_validation():
         pass
     else:
         raise AssertionError("rounding='floor' was accepted")
-    # ceil and the dict units are the root's (demand_input_test); a level refuses them until P5.
+    for bad in ({"gcd_multiple": 2, "key": "gpu"}, {"gcd_multiple": 2, "size": 1}):
+        try:
+            ChunkPolicy(bad)
+        except ValueError:
+            continue
+        raise AssertionError(f"ChunkPolicy({bad!r}) was accepted")
     fine, tensor = _fine(HeteroTaperedCluster, Collective.ALLGATHER)
     _coarse, mapping = abstract(fine)
-    for policy in (ChunkPolicy("cell", "ceil"), ChunkPolicy({"gcd_multiple": 2})):
-        for formulation in (Formulation.LP, Formulation.MILP):
-            try:
-                quantize(CollapsedDemand(tensor, mapping), policy, formulation)
-            except NotImplementedError:
-                continue
-            raise AssertionError(f"a level accepted {policy}")
-    print("  [5] a ChunkPolicy is validated where it is built; a level refuses ceil / dict units")
+    for policy, formulation, needle in [
+            (ChunkPolicy({"bytes": 4}), Formulation.LP, "byte size"),
+            (ChunkPolicy({"bytes": 4}), Formulation.MILP, "byte size"),
+            (ChunkPolicy({"gcd_multiple": 2, "key": "holder"}), Formulation.LP, "no holder"),
+            (ChunkPolicy("holder"), Formulation.LP, "no holder")]:
+        try:
+            quantize(CollapsedDemand(tensor, mapping), policy, formulation)
+        except ValueError as e:
+            assert needle in str(e), (policy, e)
+            continue
+        raise AssertionError(f"a {formulation.name} level accepted {policy}")
+    print("  [5] a ChunkPolicy is validated where it is built; a level refuses a byte unit, an LP "
+          "level a holder key")
+
+
+def _skewed_a2av():
+    """HeteroTaperedCluster with a seeded AllToAllV layout: every (s, t) block 1..6 chunks."""
+    from teccl.solvers.demand import participants
+    from teccl.solvers.demand_layout import ALLTOALL, DemandLayout
+
+    topo = HeteroTaperedCluster(TopologyParams(name="HeteroTaperedCluster", chunk_size=1))
+    ranks = participants(topo)
+    rng = np.random.default_rng(7)
+    counts = rng.integers(1, 7, size=(len(ranks), len(ranks)))
+    return topo, DemandLayout(ALLTOALL, tuple(ranks), counts.tolist()).tensor(len(topo.capacity))
+
+
+def test_level_ceil():
+    from teccl.hierarchy.abstract import level_chunk_units
+
+    fine, tensor = _skewed_a2av()
+    _coarse, mapping = abstract(fine)
+    collapsed = CollapsedDemand(tensor, mapping)
+    volumes = coarsify_demand(tensor, mapping)
+    V = [int(round(c[0])) for row in volumes for c in row if c[0]]
+    g0 = level_chunk_units(volumes)
+    exact = quantize(collapsed, ChunkPolicy("cell"), Formulation.LP)
+    assert exact.unit == g0 and exact.padding == 0 and exact.rounding == "exact"
+    for k in (2, 4):
+        g = k * g0
+        q = quantize(collapsed, ChunkPolicy({"gcd_multiple": k}, "ceil"), Formulation.LP)
+        units = [int(c[0]) for row in q.demand.tensor for c in row if c[0]]
+        assert q.unit == g and units == [-(-v // g) for v in V], (units, V)
+        assert q.padding == sum(-(-v // g) * g - v for v in V) > 0
+        try:
+            quantize(collapsed, ChunkPolicy({"gcd_multiple": k}), Formulation.LP)
+        except ValueError as e:
+            assert "not divisible" in str(e), e
+        else:
+            raise AssertionError(f"exact accepted a level unit {g} that divides no volume")
+
+    held = quantize(collapsed, ChunkPolicy("holder"), Formulation.MILP)
+    assert held.padding == 0 and all(f == held.unit for gr in held.milp_demand.groups
+                                     for f in gr.fills)
+    for policy in ({"gcd_multiple": 3}, {"gcd_multiple": 2, "key": "cell"}, 5):
+        q = quantize(collapsed, ChunkPolicy(policy, "ceil"), Formulation.MILP)
+        pd, b = q.milp_demand, q.unit
+        for gr in pd.groups:
+            m = len(gr.identities)
+            assert len(gr.columns) == len(gr.fills) == -(-m // b), (gr, b)
+            assert sum(gr.fills) == m and all(0 < f <= b for f in gr.fills)
+            assert sorted(gr.fills)[1:] == [b] * (len(gr.fills) - 1)    # one remainder at most
+        assert q.padding == pd.padding == sum(b - f for gr in pd.groups for f in gr.fills) > 0
+        assert np.asarray(q.demand.tensor).max() == 1
+        try:
+            quantize(collapsed, ChunkPolicy(policy), Formulation.MILP)
+        except ValueError as e:
+            assert "rounding 'ceil'" in str(e), e
+        else:
+            raise AssertionError(f"exact accepted MILP bundle {b} on uneven classes")
+    print(f"  [6] level ceil on a skewed AllToAllV: LP units ceil(V / g) (g0 = {g0}, x2 / x4), "
+          f"MILP fills sum to each group with one remainder; exact refuses, defaults pad nothing")
 
 
 if __name__ == "__main__":
@@ -166,4 +239,5 @@ if __name__ == "__main__":
     test_forced_root_unit()
     test_fine_demand()
     test_policy_validation()
+    test_level_ceil()
     print("quantize tests OK")

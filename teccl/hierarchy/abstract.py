@@ -465,14 +465,18 @@ def level_chunk_units(coarse_demand) -> int:
     return g or 1
 
 
-def rescale_demand(coarse_demand, g: int):
+def rescale_demand(coarse_demand, g: int, rounding: str = "exact"):
     """Divide every demand volume by `g`, the counterpart of CoarseTopology.rescale_to_chunk.
 
-    Exactness is asserted rather than rounded: `g` comes from level_chunk_units, so a remainder
-    here means the demand changed between the two calls, and silently rounding it would move bytes.
+    Under "exact", exactness is asserted rather than rounded: `g` comes from level_chunk_units (or
+    a unit the user named), so a remainder here means the unit does not keep the volume whole, and
+    silently rounding it would move bytes. Under "ceil" a volume V becomes ceil(V / g) units: the
+    last is partly empty, which the lowering's identity assignment leaves unused (padding).
     """
     if g < 1 or int(g) != g:
         raise ValueError(f"level chunk factor must be a positive integer, got {g!r}")
+    if rounding not in ("exact", "ceil"):
+        raise ValueError(f"rounding must be 'exact' or 'ceil', got {rounding!r}")
     g = int(g)
     if g == 1:
         return coarse_demand
@@ -483,10 +487,10 @@ def rescale_demand(coarse_demand, g: int):
             new_cell = []
             for v in cell:
                 iv = int(round(v))
-                if iv % g:
+                if iv % g and rounding == "exact":
                     raise ValueError(
                         f"demand volume {iv} is not divisible by the level chunk {g}")
-                new_cell.append(iv // g)
+                new_cell.append(-(-iv // g))
             new_row.append(new_cell)
         out.append(new_row)
     return out

@@ -441,6 +441,21 @@ def demand_report(units, topology, finish_time_s: float, orbit_size: Optional[in
     }
 
 
+def attach_demand_section(info: Dict, units, topology, collective: str,
+                          orbit_size: Optional[int] = None, refinement: int = 1,
+                          levels: Optional[Sequence[Dict]] = None) -> None:
+    """Write a v-schedule's "12-Demand" section into `info` (and make "5-Algo_Bandwidth" its
+    nccl-tests algbw), from its finish time. `refinement` is the sub-chunk refinement Q its labels
+    carry (a hierarchical schedule's); `levels` a hierarchical solve's per-level chunk units."""
+    report = demand_report(units, topology, info["4-Collective_Finish_Time"], orbit_size)
+    info["5-Algo_Bandwidth"] = report["algbw_GBps"]
+    section = demand_section(units, report, collective)
+    section["refinement"] = refinement
+    if levels is not None:
+        section["levels"] = [dict(lv) for lv in levels]
+    info["12-Demand"] = section
+
+
 def demand_section(units, report: Dict, collective: str = "alltoallv") -> Dict:
     """The schedule's "12-Demand" section: what the chunk labels mean, and how good the schedule
     is in the v-collective's own terms."""

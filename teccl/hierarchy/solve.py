@@ -93,6 +93,9 @@ class LevelContext:
         # Only a driver reproducing pre-coarsening behaviour should set it (the `nocoarsen` flag).
         self.root_level_chunk = root_level_chunk
         self.root_g = 1
+        # Every level's chunk unit, in solve order: depth, cell, formulation, policy, the unit
+        # (identities per chunk), its rounding, and the padding (empty identity slots) it costs.
+        self.level_units: List[Dict] = []
         self.memo: Dict[Tuple, List[IntraFlow]] = {}
         self.memo_hits = 0
         self.warned_deadlines = False
@@ -331,10 +334,17 @@ def level_milp_chunking(ctx: LevelContext, depth: int):
 def level_chunk_policy(ctx: LevelContext, depth: int, milp: bool) -> ChunkPolicy:
     """How the level at `depth` picks its chunk unit (teccl/solvers/quantize.py).
 
-    MILP: the user's milp_chunking at this depth. LP (and a closed-form row): the gcd of the
-    level's (cell, destination cell) volumes -- the coarsest unit keeping every demand whole --
-    unless a driver reproducing pre-coarsening behaviour forced the root's unit (`level_chunk`).
+    The user's InstanceParams.level_chunking at this depth when set. Otherwise, as always: MILP:
+    the user's milp_chunking at this depth. LP (and a closed-form row): the gcd of the level's
+    (cell, destination cell) volumes -- the coarsest unit keeping every demand whole -- unless a
+    driver reproducing pre-coarsening behaviour forced the root's unit (`level_chunk`).
     """
+    from teccl.input_data import resolve_level_chunking
+
+    instance = getattr(getattr(ctx, "user_input", None), "instance", None)
+    raw = resolve_level_chunking(instance, depth) if instance is not None else None
+    if raw is not None:
+        return ChunkPolicy.from_json(raw)
     if milp:
         return ChunkPolicy(level_milp_chunking(ctx, depth))
     if depth == 0 and ctx.root_level_chunk is not None:
@@ -497,12 +507,20 @@ def _solve_recursive(problem: Subproblem, ctx: LevelContext) -> LevelSolution:
     # columns, or the LP's (cell, destination cell) volumes -- the LP also serves a closed-form
     # row, which reads identities off the mapping and needs no tensor at all.
     milp = _uses_milp(ctx, problem.depth, coarse)
+    policy = level_chunk_policy(ctx, problem.depth, milp)
     quantized = quantize(
         CollapsedDemand(fine_tensor, mapping,
                         relabel=level_demand.relabel if level_demand is not None else None),
-        level_chunk_policy(ctx, problem.depth, milp),
-        Formulation.MILP if milp else Formulation.LP)
+        policy, Formulation.MILP if milp else Formulation.LP)
     g = quantized.unit
+    ctx.level_units.append({"depth": problem.depth, "cell": problem.cell_id,
+                            "formulation": "MILP" if milp else "LP", "policy": policy.unit,
+                            "unit": g, "rounding": quantized.rounding,
+                            "padding": quantized.padding})
+    if quantized.padding:
+        print(f"[hierarchy] level depth={problem.depth} cell={problem.cell_id}: unit {g} "
+              f"identities ({policy.unit!r}, {quantized.rounding}), {quantized.padding} empty "
+              f"identity slot(s) of padding")
     apply_unit(coarse, g, scale=problem.scale)
     if problem.depth == 0:
         ctx.root_g = g
@@ -512,7 +530,8 @@ def _solve_recursive(problem: Subproblem, ctx: LevelContext) -> LevelSolution:
                                      band=problem.band, cell_id=problem.cell_id),
                           ctx, mapping=mapping, quantized=quantized)
 
-    res = _lower(solution, problem, coarse, mapping, fine_tensor, g, level_demand)
+    res = _lower(solution, problem, coarse, mapping, fine_tensor, g, level_demand,
+                 padded=quantized.padding > 0)
     if solution.integral and res.subdivision != 1:
         raise AssertionError(
             f"an integral level ({solution.step_a}) refined by Q={res.subdivision}; it should "
@@ -571,7 +590,7 @@ def _solve_recursive(problem: Subproblem, ctx: LevelContext) -> LevelSolution:
 
 
 def _lower(solution: CoarseSolution, problem: Subproblem, coarse, mapping, fine_tensor,
-           g: int, level_demand) -> IdentityResolution:
+           g: int, level_demand, padded: bool = False) -> IdentityResolution:
     """Steps A and B for this level: recover identity, then build the child problems.
 
     Which step-A variant runs is the ONLY thing that depends on which solver produced the routing,
@@ -594,7 +613,7 @@ def _lower(solution: CoarseSolution, problem: Subproblem, coarse, mapping, fine_
     if solution.step_a == "free":
         assignments, targets, epoch = assign_identities_free(
             solution, mapping, fine_tensor, problem.topology, level_chunk=g,
-            relabel=relabel, holder_of=holder)
+            relabel=relabel, holder_of=holder, padded=padded)
     else:
         # The same row `solve_flat` picked, asked for the other half of what it owes. Re-deriving it
         # from `coarse` rather than threading it through keeps `_lower` a pure function of its
@@ -736,7 +755,7 @@ def solve_hierarchical(topology: Topology, user_input, collective, num_chunks: i
                        solve_flat_hook=None, debug: bool = False,
                        report=None, level_chunk: Optional[int] = None,
                        write_outputs: bool = False,
-                       left_shift: bool = False) -> Tuple[Dict, LevelSolution]:
+                       left_shift: bool = False, layout=None) -> Tuple[Dict, LevelSolution]:
     """Solve `topology` hierarchically and return `(flat schedule dict, LevelSolution)`.
 
     The returned schedule is an ORDINARY flat schedule on the fine topology -- ncclize consumes it
@@ -753,6 +772,11 @@ def solve_hierarchical(topology: Topology, user_input, collective, num_chunks: i
     left_shift:      re-time the stitched schedule before it is serialized (teccl/retime.py; see
                      flat_schedule.build_flat_schedule). Applies to the final schedule only -- the
                      levels' own timing is what the stitch lays out.
+    layout:          the fine demand's DemandLayout, which names its chunk labels; required for a
+                     variable-size demand, derived from the collective for a fixed one.
+
+    The returned LevelSolution carries `level_units` (LevelContext.level_units): every level's
+    chunk unit and padding.
     """
     assert topology.cells, (
         "topology declares no cells, so there is no hierarchy to solve. Override "
@@ -789,7 +813,7 @@ def solve_hierarchical(topology: Topology, user_input, collective, num_chunks: i
     info, _records = build_flat_schedule(
         res, solution.flows, topology, fine_demand, coarse_epoch,
         getattr(collective, "name", str(collective)).lower(),
-        grid=(solution.delta, solution.rounds_per_epoch), left_shift=left_shift)
+        grid=(solution.delta, solution.rounds_per_epoch), left_shift=left_shift, layout=layout)
     if write_outputs:
         from teccl.sends import schedule_json
         with open(f"Schedules/{prefix}_flat.json", "w") as f:
@@ -798,4 +822,5 @@ def solve_hierarchical(topology: Topology, user_input, collective, num_chunks: i
     if ctx.memo_hits:
         print(f"[hierarchy] {ctx.memo_hits} sub-problem(s) served from the memo table "
               f"({len(ctx.memo)} distinct shapes solved)")
+    solution.level_units = ctx.level_units
     return info, solution

@@ -242,6 +242,13 @@ def resolve_switch_copy(instance: "InstanceParams", depth: int = 0,
 MILP_CHUNKING_POLICIES = ("fine", "holder", "cell")
 
 
+def resolve_level_chunking(instance: "InstanceParams", depth: int = 0):
+    """The raw chunk policy at hierarchy level `depth` (InstanceParams.level_chunking, scalar or
+    per-level list), or None when unset. Parsed by quantize.ChunkPolicy.from_json."""
+    value = getattr(instance, "level_chunking", None)
+    return None if value is None else _at_depth(value, depth, "level_chunking")
+
+
 def resolve_milp_chunking(instance: "InstanceParams", depth: int = 0) -> Union[str, int]:
     """The MILP chunking policy at hierarchy level `depth` (scalar or per-level list): one of
     MILP_CHUNKING_POLICIES, or a positive int bundle size. See InstanceParams.milp_chunking."""
@@ -440,6 +447,14 @@ class InstanceParams:
     #             instead, and its bundles span the cell's holders as under "cell".
     # See teccl/hierarchy/milp_design.md §2.1 and hierarchy.milp_routing.
     milp_chunking: Union[str, int, List] = "holder"
+    # How every hierarchy level picks its chunk unit, as a ChunkPolicy (teccl/solvers/quantize.py):
+    # {"unit": U, "rounding": "exact" | "ceil"} or a bare unit U, scalar or a per-level list. U is
+    # "fine", "holder" (MILP levels), "cell", an int bundle, or {"gcd_multiple": k} -- k x the
+    # level's gcd (MILP: "key": "holder" (default) | "cell" picks the classes the gcd is over).
+    # "ceil" lets a unit leave the last chunk of a class partly full (its padding is reported);
+    # "exact" refuses a unit that does not divide every class. Unset: milp_chunking (exact) on a
+    # MILP level, "cell" (exact) on an LP level -- exactly what every level did before.
+    level_chunking: Union[None, str, int, dict, List] = None
     
 @dataclass
 class UserInputParams:

@@ -98,11 +98,6 @@ class TECCLSolver(object):
                     f"a reduction; only {', '.join(sorted(DUAL_NAME))} are mirrored from a dual")
             self.solver = None      # nothing to solve: see reuse_dual
         elif user_input.instance.hierarchical:
-            if demand.request is not None:
-                raise NotImplementedError(
-                    f"{user_input.instance.collective.name} is solved flat for now: a hierarchy "
-                    f"level needs ceil rounding of its coarse units, which is phase P5 "
-                    f"(teccl/demand_input_design.md §5.5). Unset hierarchical.")
             # No flat solver: each level builds its own (see solve_hierarchy). Building one here
             # would not just waste a model on the full fine topology -- get_solver's LP AllGather
             # check would reject a switch_copy=True run outright, even though it is the COARSE
@@ -329,12 +324,6 @@ class TECCLSolver(object):
         collective_time_estimate = num_epochs * max_time_chunk * \
             self.epoch_search_chunks * len(topology_obj.capacity) / 2
 
-        # binary search on the time estimate
-        lower_bound = 0
-
-        upper_bound = collective_time_estimate * factor
-        attempts = 0
-        feasible_time = upper_bound
 
         # Across this search only epoch_duration changes; num_epochs is fixed, so the
         # LP model (variables, objective, most constraints) is invariant. Build it
@@ -352,41 +341,58 @@ class TECCLSolver(object):
             base_input.instance.num_epochs = num_epochs
             reusable_lp_solver = self.get_solver(base_input, topology_obj)
 
-        while lower_bound <= upper_bound:
-            mid = (upper_bound + lower_bound) / 2
-            epoch_duration = mid / num_epochs
-            if epoch_duration <= final_epoch_duration and feasible_time != collective_time_estimate * factor:
-                break
-            # user_input.instance.debug = True
-            if is_lp:
-                # Reuse the built model; only rescale the epoch_duration-dependent
-                # capacity RHS (and rebuild only if the alpha structure changes).
-                reusable_lp_solver.update_epoch_duration(epoch_duration)
-                solver_inst = reusable_lp_solver
-                result = solver_inst.solve_model()
-            else:
-                new_user_input = copy.deepcopy(user_input)
-                new_user_input.gurobi = copy.deepcopy(user_input.gurobi)
-                new_user_input.instance = copy.deepcopy(user_input.instance)
-                # find some feasible solution
-                new_user_input.gurobi.solution_limit = 1
-                new_user_input.instance.num_epochs = num_epochs
-                new_user_input.instance.epoch_duration = epoch_duration
-                solver_inst = self.get_solver(new_user_input, topology_obj)
-                result = solver_inst.encode_problem()
-            if result != GRB.INFEASIBLE:
-                epochs_taken = solver_inst.find_demand_satisfied_k() + 1
-                time_taken = epochs_taken * solver_inst.epoch_duration
-                upper_bound = time_taken
-                feasible_time = min(feasible_time, time_taken)
-            else:
-                lower_bound = mid
-            attempts += 1
-            if attempts > 10:
-                # Avoids trying too many times and spending time in the initial search.
-                break
-        if feasible_time != collective_time_estimate * factor:
-            return feasible_time, num_epochs
+        # The estimate is a heuristic: num_chunks (or a level's 1) chunks per pair. A demand far
+        # above it -- a hierarchy level whose MILP columns run to dozens per cell pair -- is
+        # infeasible at the whole range searched, so the range grows 4x and the search reruns, at
+        # most MAX_GROWTH times. A search that finds a schedule in its first range runs exactly as
+        # it always has.
+        MAX_GROWTH = 6
+        for growth in range(MAX_GROWTH + 1):
+            estimate = collective_time_estimate * factor * 4 ** growth
+            # binary search on the time estimate
+            lower_bound = 0
+
+            upper_bound = estimate
+            attempts = 0
+            feasible_time = upper_bound
+            while lower_bound <= upper_bound:
+                mid = (upper_bound + lower_bound) / 2
+                epoch_duration = mid / num_epochs
+                if epoch_duration <= final_epoch_duration and feasible_time != estimate:
+                    break
+                # user_input.instance.debug = True
+                if is_lp:
+                    # Reuse the built model; only rescale the epoch_duration-dependent
+                    # capacity RHS (and rebuild only if the alpha structure changes).
+                    reusable_lp_solver.update_epoch_duration(epoch_duration)
+                    solver_inst = reusable_lp_solver
+                    result = solver_inst.solve_model()
+                else:
+                    new_user_input = copy.deepcopy(user_input)
+                    new_user_input.gurobi = copy.deepcopy(user_input.gurobi)
+                    new_user_input.instance = copy.deepcopy(user_input.instance)
+                    # find some feasible solution
+                    new_user_input.gurobi.solution_limit = 1
+                    new_user_input.instance.num_epochs = num_epochs
+                    new_user_input.instance.epoch_duration = epoch_duration
+                    solver_inst = self.get_solver(new_user_input, topology_obj)
+                    result = solver_inst.encode_problem()
+                if result != GRB.INFEASIBLE:
+                    epochs_taken = solver_inst.find_demand_satisfied_k() + 1
+                    time_taken = epochs_taken * solver_inst.epoch_duration
+                    upper_bound = time_taken
+                    feasible_time = min(feasible_time, time_taken)
+                else:
+                    lower_bound = mid
+                attempts += 1
+                if attempts > 10:
+                    # Avoids trying too many times and spending time in the initial search.
+                    break
+            if feasible_time != estimate:
+                return feasible_time, num_epochs
+            if growth < MAX_GROWTH:
+                logging.info("feasible search: nothing within %.6g s; growing the range 4x",
+                             estimate)
         raise ValueError(
             "Unable to find a solution in the initial feasible search algorithm (try with factor > 1)")
 
@@ -486,18 +492,27 @@ class TECCLSolver(object):
             topology, level_input, instance.collective, instance.num_chunks,
             fine_demand=self.demand.tensor,
             prefix=prefix, debug=instance.debug, level_chunk=instance.level_chunk,
-            left_shift=instance.left_shift)
+            left_shift=instance.left_shift, layout=self.demand.layout)
+        subdivision = solution.resolution.subdivision if solution.resolution is not None else 1
+        units = getattr(self.demand, "request", None)
+        if units is not None:
+            # The v-collective's report, as a flat solve's formulation writes it (its labels are
+            # the root layout refined by Q), plus every level's chunk unit and padding.
+            from teccl.solvers.demand_input import attach_demand_section
+            attach_demand_section(info, units, topology, instance.collective.name.lower(),
+                                  refinement=subdivision,
+                                  levels=getattr(solution, "level_units", None))
 
         if instance.hierarchy_side_outputs and solution.resolution is not None:
             write_side_outputs(solution.resolution, solution.flows, prefix)
         # A reduction is written as the mirror of its dual; the stitch labels sub-chunks by the
         # root resolution's refinement Q.
-        info = self._reduction_output(
-            info, solution.resolution.subdivision if solution.resolution is not None else 1)
+        info = self._reduction_output(info, subdivision)
 
         output_file = instance.schedule_output_file or f"Schedules/{prefix}_flat.json"
         info["Solver_Time"] = time() - start
         self._write_schedule(info, output_file)
+        self._write_replay(output_file)
         return info
 
     def solve(self):

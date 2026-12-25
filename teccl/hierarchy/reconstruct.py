@@ -1533,7 +1533,8 @@ def _place_decisions(decisions: Sequence[Tuple[int, int, Identity, "_Slot", floa
 
 def assign_identities_free(coarse_solver, mapping: HierarchyMapping,
                            fine_demand, fine_topology: Topology,
-                           level_chunk: int = 1, relabel=None, holder_of=None
+                           level_chunk: int = 1, relabel=None, holder_of=None,
+                           padded: bool = False
                            ) -> Tuple[List[_Assignment],
                                       Dict[Tuple[Identity, int], Tuple[int, ...]],
                                       float]:
@@ -1570,6 +1571,12 @@ def assign_identities_free(coarse_solver, mapping: HierarchyMapping,
                     in the fine chunk unit. It is needed ONLY to check the coarse volumes against
                     the identity count; the same rescale then converts everything to identity
                     units, so no other step here is unit-aware.
+    padded:         the level's volumes were rounded UP to whole units (ChunkPolicy rounding
+                    "ceil"): a pair's coarse volume is then ceil(|ID| / level_chunk) units, up to
+                    level_chunk - 1 identities more than it carries. The slots keep that room and
+                    the assignment leaves it unused (its capacity rows are upper bounds), rather
+                    than shrinking every slot by |ID| / volume -- which would split identities
+                    into fractions the sub-chunk refinement would then have to pay for.
     relabel:        tensor coordinate -> identity, required below the root (see identity_sets).
     holder_of:      identity -> the node HOLDING it in this level's index space, required below the
                     root for the same reason `_Assignment.holder` exists: `identity[0]` names the
@@ -1638,12 +1645,19 @@ def assign_identities_free(coarse_solver, mapping: HierarchyMapping,
         # whatever chunk the coarse level solved in. That is why coarsening needs no other change
         # here, and why the ChunkScale handed to the stitch stays the FINE root refined by q.
         total_cap = sum(s.capacity for s in slots) * level_chunk
-        assert abs(total_cap - len(identities)) < 1e-3, (
-            f"pair {(U, V)}: egress volume {total_cap} (level chunk {level_chunk}) != identity "
-            f"count {len(identities)}. "
+        room = (level_chunk - 1) if padded else 0          # a padded pair's empty identity slots
+        assert len(identities) - 1e-3 < total_cap < len(identities) + room + 1e-3, (
+            f"pair {(U, V)}: egress volume {total_cap} (level chunk {level_chunk}"
+            f"{', padded' if padded else ''}) does not carry the identity count "
+            f"{len(identities)}. "
             f"{_origin_diagnosis(routes_by_pair, U, V) or 'coarse volume disagrees with demand count'}")
         if total_cap:
-            f = len(identities) / total_cap * level_chunk
+            # Identity units; and where the volume is the count (up to float noise), exactly it.
+            # (Written as before for the exact case, so its floats are bit for bit the same.)
+            if abs(total_cap - len(identities)) < 1e-3 or total_cap < len(identities):
+                f = len(identities) / total_cap * level_chunk
+            else:
+                f = level_chunk
             slots = [replace(s, capacity=s.capacity * f) for s in slots]
 
         tgt = {d: targets[(d, V)] for d in identities}

@@ -30,14 +30,19 @@ Policies (`ChunkPolicy.unit`):
                      destination cell is its own commodity (this is abstract.level_chunk_units);
                root: the same as "holder" (a root holder is a GPU)
     int b      b identities per chunk; must divide every class (MILP: every holder class, else
-               every cell class, exactly as milp_chunking=int always has). Levels only.
-    {"gcd_multiple": k}   root: k x the "holder" gcd
+               every cell class, exactly as milp_chunking=int always has) unless rounding is
+               "ceil". Levels only.
+    {"gcd_multiple": k}   k x the gcd: root: of the block bytes; LP level: of the (cell,
+               destination cell) volumes; MILP level: of the classes named by "key" ("holder",
+               the default, or "cell")
     {"bytes": x}          root: x bytes per chunk
 
-Rounding: "exact" -- a unit that does not divide a class is an error naming it -- or, at the root,
-"ceil": a block of n bytes gets ceil(n / unit) chunks, the last partly filled, and the padding is
-recorded (RootUnits). At a level "ceil" and gcd_multiple are phase P5
-(teccl/demand_input_design.md §5.3, §5.5).
+Rounding: "exact" -- a unit that does not divide a class is an error naming it -- or "ceil": a
+class of n gets ceil(n / unit) chunks, the last partly filled, and the padding is recorded. At the
+root (RootUnits) n is bytes. At a level n is identities: an LP level's (cell, destination cell)
+volume becomes ceil(V / g) units, which step A fills with the V identities and leaves the rest of
+as slack; a MILP level's group becomes columns of b identities except its last, whose FILL is the
+remainder, and the placement MIP sizes that column by its fill (milp_routing; design §5.5).
 """
 import math
 from dataclasses import dataclass
@@ -67,13 +72,14 @@ class ChunkPolicy:
     def __post_init__(self) -> None:
         u = self.unit
         ok = u in POLICY_NAMES or _positive_int(u) or (
-            isinstance(u, dict) and len(u) == 1 and
-            (("bytes" in u and _positive_int(u["bytes"])) or
-             ("gcd_multiple" in u and _positive_int(u["gcd_multiple"]))))
+            isinstance(u, dict) and
+            ((set(u) == {"bytes"} and _positive_int(u["bytes"])) or
+             ("gcd_multiple" in u and set(u) <= {"gcd_multiple", "key"} and
+              _positive_int(u["gcd_multiple"]) and u.get("key", "holder") in ("holder", "cell"))))
         if not ok:
             raise ValueError(f"chunk unit must be one of {POLICY_NAMES}, a positive int, "
-                             f"{{'bytes': x}} or {{'gcd_multiple': k}} with positive ints, "
-                             f"got {u!r}")
+                             f"{{'bytes': x}} or {{'gcd_multiple': k[, 'key': 'holder'|'cell']}} "
+                             f"with positive ints, got {u!r}")
         if self.rounding not in ROUNDINGS:
             raise ValueError(f"chunk rounding must be one of {ROUNDINGS}, got {self.rounding!r}")
 
@@ -87,9 +93,10 @@ class ChunkPolicy:
             raise ValueError(f"unknown chunk policy field(s) {sorted(unknown)}")
         return cls(d.get("unit", "fine"), d.get("rounding", "exact"))
 
-    def is_level_policy(self) -> bool:
-        """What a hierarchy level accepts today: exact rounding of a named or int unit."""
-        return self.rounding == "exact" and not isinstance(self.unit, dict)
+    @property
+    def gcd_multiple(self) -> Optional[int]:
+        """k of a {"gcd_multiple": k} unit, else None."""
+        return self.unit.get("gcd_multiple") if isinstance(self.unit, dict) else None
 
 
 @dataclass(frozen=True)
@@ -145,10 +152,15 @@ class Quantized:
     demand       what the formulation solves, in that unit
     milp_demand  a MILP level's column bookkeeping (milp_routing.PreservingDemand), which the
                  integral lowering reads back; None everywhere else
+    rounding     the policy's rounding; "ceil" may leave chunks partly full
+    padding      a level's empty identity slots: units x unit - identities, summed over classes
+                 (LP: per (cell, destination cell) volume; MILP: per column group). 0 when exact.
     """
     unit: int
     demand: Demand
     milp_demand: Optional[Any] = None
+    rounding: str = "exact"
+    padding: int = 0
 
 
 def quantize(demand: Union[Demand, CollapsedDemand, ByteRequest], policy: ChunkPolicy,
@@ -160,11 +172,9 @@ def quantize(demand: Union[Demand, CollapsedDemand, ByteRequest], policy: ChunkP
         return _quantize_bytes(demand, policy)
     if isinstance(demand, Demand):
         return _quantize_fine(demand, policy)
-    if not policy.is_level_policy():
-        raise NotImplementedError(
-            f"chunk policy {policy} at a hierarchy level: ceil rounding and gcd_multiple / bytes "
-            f"units are phase P5 (teccl/demand_input_design.md §5.5); levels take exact named or "
-            f"int units")
+    if isinstance(policy.unit, dict) and "bytes" in policy.unit:
+        raise ValueError(f"chunk unit {policy.unit!r} is a byte size, which only the root's byte "
+                         f"request takes; a level's unit is in identities")
     if isinstance(demand, CollapsedDemand):
         if formulation == Formulation.MILP:
             return _quantize_collapsed_milp(demand, policy)
@@ -242,30 +252,41 @@ def _quantize_bytes(req: ByteRequest, policy: ChunkPolicy) -> Quantized:
 
 
 def _quantize_collapsed_lp(demand: CollapsedDemand, policy: ChunkPolicy) -> Quantized:
-    """An LP level: one weighted slot per (cell, destination cell), in units of g identities."""
+    """An LP level: one weighted slot per (cell, destination cell), in units of g identities. Under
+    ceil a volume V becomes ceil(V / g) units; step A places its V identities into slots of that
+    capacity and leaves the rest unused (reconstruct.assign_identities_free, `padded`)."""
     from teccl.hierarchy.abstract import coarsify_demand, level_chunk_units, rescale_demand
 
     volumes = coarsify_demand(demand.fine_tensor, demand.mapping)
-    if policy.unit == "fine":
+    u, k = policy.unit, policy.gcd_multiple
+    if u == "fine":
         g = 1
-    elif policy.unit == "cell":
+    elif u == "cell":
         g = level_chunk_units(volumes)
-    elif isinstance(policy.unit, int):
-        g = policy.unit          # rescale_demand refuses it, naming the volume, unless it divides
+    elif isinstance(u, int):
+        g = u                    # rescale_demand refuses it under exact, naming the volume
+    elif k is not None and u.get("key", "cell") == "cell":
+        g = k * level_chunk_units(volumes)
     else:
-        raise ValueError(f"chunk unit {policy.unit!r} does not apply to an LP level: the LP keeps "
-                         f"no holder, so its classes are (cell, destination cell) -- use 'cell'")
-    tensor = rescale_demand(volumes, g)
-    return Quantized(unit=g, demand=Demand(np.asarray(tensor), volumes=True))
+        raise ValueError(f"chunk unit {u!r} does not apply to an LP level: the LP keeps no holder, "
+                         f"so its classes are (cell, destination cell) -- use 'cell' or "
+                         f"{{'gcd_multiple': k}}")
+    tensor = rescale_demand(volumes, g, rounding=policy.rounding)
+    padding = sum(int(c[0]) * g - int(round(v[0]))
+                  for row_v, row_c in zip(volumes, tensor) for v, c in zip(row_v, row_c) if v[0])
+    return Quantized(unit=g, demand=Demand(np.asarray(tensor), volumes=True),
+                     rounding=policy.rounding, padding=padding)
 
 
 def _quantize_collapsed_milp(demand: CollapsedDemand, policy: ChunkPolicy) -> Quantized:
-    """A MILP level: {0,1} columns, each a bundle of b identities (milp_routing)."""
+    """A MILP level: {0,1} columns, each a bundle of b identities (milp_routing); under ceil the
+    last column of a group holds the remainder (its fill)."""
     from teccl.hierarchy.milp_routing import coarsify_demand_preserving
 
     pd = coarsify_demand_preserving(demand.fine_tensor, demand.mapping, policy.unit,
-                                    relabel=demand.relabel)
-    return Quantized(unit=pd.b, demand=Demand(np.asarray(pd.tensor)), milp_demand=pd)
+                                    relabel=demand.relabel, rounding=policy.rounding)
+    return Quantized(unit=pd.b, demand=Demand(np.asarray(pd.tensor)), milp_demand=pd,
+                     rounding=policy.rounding, padding=pd.padding)
 
 
 def apply_unit(topology, unit: int, scale=None):

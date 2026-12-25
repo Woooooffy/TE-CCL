@@ -63,6 +63,8 @@ from dataclasses import replace
 from types import SimpleNamespace
 from typing import Dict, List, Optional, Sequence, Tuple
 
+import numpy as np
+
 from teccl.hierarchy.crossbar_solve import PROLOGUE_BAND, IntraFlow, rounds_in
 from teccl.hierarchy.flatten import aligned_band, assert_bands_fit, derive_grid
 from teccl.hierarchy.reconstruct import Identity, IdentityResolution
@@ -522,7 +524,8 @@ def check_network_pacing(res: IdentityResolution, coarse_epoch: float,
 def build_flat_schedule(res: IdentityResolution, intra_flows: Sequence[IntraFlow],
                         fine_topology: Topology, fine_demand, coarse_epoch: float,
                         collective: str, grid: Optional[Tuple[float, int]] = None,
-                        left_shift: bool = False) -> Tuple[Dict, List[Send]]:
+                        left_shift: bool = False,
+                        layout: Optional[DemandLayout] = None) -> Tuple[Dict, List[Send]]:
     """The assembled hierarchical solution -> one flat schedule dict on the fine topology.
 
     Runs ONCE, at the end, on flows that `flatten.rebase` has already folded into the ROOT's
@@ -539,6 +542,9 @@ def build_flat_schedule(res: IdentityResolution, intra_flows: Sequence[IntraFlow
     the dependencies across every kind of record (staging -> network -> fan-out), and every link's
     load at once, and none of that exists until `build_records`. The re-timed records go through the
     same capacity check and back-trace as the laid-out ones, and are what `serialize` writes.
+
+    `layout` names the fine demand's chunk labels (a variable-size demand's own); None derives
+    the uniform layout of `collective`, which is all a fixed-size collective has.
 
     Returns (flow_str_info, records). The records keep every send's fan-out; the info dict is the
     per-branch projection ncclize reads today.
@@ -595,7 +601,12 @@ def build_flat_schedule(res: IdentityResolution, intra_flows: Sequence[IntraFlow
                       if any(fine_demand[s][t][ci]
                              for t in range(len(fine_demand))
                              for ci in range(len(fine_demand[s][t]))))
-    layout = uniform_layout_of(kind_of(collective), participants_of(fine_topology), fine_demand)
+    if layout is None:
+        layout = uniform_layout_of(kind_of(collective), participants_of(fine_topology),
+                                   fine_demand)
+    elif not np.array_equal(layout.tensor(len(fine_demand), len(fine_demand[0][0])),
+                            np.asarray(fine_demand) != 0):
+        raise AssertionError("the layout handed to the stitch does not build its fine demand")
     info = serialize(records, paths, res.scale, delta, collective, num_sources, layout,
                      subdivision=res.subdivision,
                      participants=getattr(fine_topology, "active_indices", None))

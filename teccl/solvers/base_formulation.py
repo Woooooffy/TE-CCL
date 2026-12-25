@@ -186,12 +186,10 @@ class BaseFormulation(ABC):
         units = getattr(self.demand_spec, "request", None)
         if units is None:
             return
-        from teccl.solvers.demand_input import demand_report, demand_section
-        report = demand_report(units, self.topology, info["4-Collective_Finish_Time"],
-                               getattr(self, "orbit_size", None))
-        info["5-Algo_Bandwidth"] = report["algbw_GBps"]
-        info["12-Demand"] = demand_section(units, report,
-                                           self.user_input.instance.collective.name.lower())
+        from teccl.solvers.demand_input import attach_demand_section
+        attach_demand_section(info, units, self.topology,
+                              self.user_input.instance.collective.name.lower(),
+                              getattr(self, "orbit_size", None))
 
     def write_participants(self, info: dict) -> None:
         """Record the GPUs taking part ("0-Participants"), whichever of active_node_indices /

@@ -665,7 +665,7 @@ Decided 2026-12-24:
 | **P2** | `DemandLayout`; ALLTOALL / ALLGATHER as uniform layouts (§5.6); delete `_scale_alltoall_num_chunks` and the dst-major branches | T4-T6: every ALLTOALL / ALLGATHER example's XML is byte-identical to before (they keep their own `coll`) |
 | **P3** | v-input: enum, `DemandInput`, generators incl. `moe_expected`, root `ceil`, `12-Demand`, reporting, replay file, MILP dead-slot `ub=0` | T3, T7; flat LP and MILP solve suite patterns 1-10 on mini / star |
 | **P4** | ncclize layout mode, `from_layout`, `coll` fix, `chunkbytes` + sidecar, verify postcondition | T8; the simulator reads `chunkbytes` |
-| **P5** | Levels: `ceil` + gcd-multiple (MILP per-column fill, LP slack check), `level_chunking` input | T9, T10; §11 policy sweep on HeteroTaperedCluster |
+| **P5** | Levels: `ceil` + gcd-multiple (MILP per-column fill, LP slack check), `level_chunking` input (built 2026-12-25, §21; the §11 policy sweep is still to run) | T9, T10; §11 policy sweep on HeteroTaperedCluster |
 | **P6** | ALLGATHERV, REDUCE_SCATTERV (built 2026-12-24, §20; ncclize lowering waits for P4) | T11 |
 | **P7** | `source: "identities"` (MoE dedup dispatch = sparse multicast, combine = sparse reduction), explicit buffer index maps in `taccl_ncclize` | a dedup-dispatch example lowers and verifies |
 | **P8** | §17 union demand: `UNION` enum, component parsing, chunk-axis offsets, union layout, per-component report. Needs P2-P4 (P6 for reducing components); independent of P7 | T12-T16 |
@@ -1007,7 +1007,7 @@ left as it was: its exact integer division keeps every hierarchical capacity bit
 **Feasible search (B5):** for a v-collective `epoch_search_chunks = 2 * max_rank_chunks / n`, so the
 estimate's `epoch_search_chunks * n / 2` is the busiest port's network chunk count.
 
-**Not yet:** hierarchical v-collectives (`NotImplementedError`, P5); ncclize does not read
+**Not yet:** hierarchical v-collectives (`NotImplementedError`, P5, built in §21); ncclize does not read
 `12-Demand`, so an AllToAllV schedule cannot be lowered to XML yet (P4).
 
 **MILP dead slots, everywhere** (decided 2026-12-24: also for existing work). The MILP keeps
@@ -1099,4 +1099,80 @@ not charge.
 **Not built.** ncclize lowering of either collective (P4: the layout mode, `parse_reduces` from
 owner x factor to per-owner shard sizes, a reduce-scatter builder for uneven shards); hierarchical
 v-collectives (P5).
+
+## 21. As built: P5 (2026-12-25)
+
+**Input.** `InstanceParams.level_chunking`: a `ChunkPolicy` JSON (`{"unit": U, "rounding": R}` or a
+bare unit), scalar or per-level list, read by `hierarchy.solve.level_chunk_policy` before anything
+else. Unset keeps every level as it was (`milp_chunking`, exact, on a MILP level; `"cell"`, exact,
+on an LP level). The level units: `"fine"`, `"holder"` (MILP), `"cell"`, an int bundle, and
+`{"gcd_multiple": k[, "key": "holder" | "cell"]}` (k x the level's gcd; MILP only takes the key, an LP
+level has no holder). A byte unit is the root's only; a level refuses it.
+
+**LP level.** `rescale_demand(volumes, g, rounding)`: under `ceil` a (cell, destination cell)
+volume V becomes ceil(V / g) units. Step A (`assign_identities_free`, new `padded` flag) used to
+rescale the slots so their capacity summed EXACTLY to the identity count. Under ceil the slots are
+only converted to identity units and keep their extra room, which the assignment leaves unused (its
+capacity rows are upper bounds). Shrinking every slot by |ID| / volume would have split identities
+into fractions the sub-chunk refinement then pays for. The check is now |ID| <= capacity <
+|ID| + g - 1 + tol when padded, equality as before otherwise, and the exact case's arithmetic is
+unchanged to the bit.
+
+**MILP level.** `coarsify_demand_preserving(..., rounding)`: a group of m identities gets ceil(m /
+b) columns, and `MilpGroup.fills` holds their identity counts, b except one remainder.
+`PreservingDemand.padding` is the sum of b - fill. After the coarse solve, `column_fills` picks the
+remainder's column: the one whose deliveries finish last (then the highest index). The placement
+MIP (`_solve_cell_placement`) takes `fill` in place of b in exactly the per-column rows and bounds:
+`sum_d y[d,c] = φc`, `sum_g n[K,g] = φK`, `sum_g f[K,T,g] = φK`, `n, f, r <= φK`, and the ingress
+cost bound sums φ. The capacity, gateway and tight-forward rows count identities and are
+untouched, and so is `_label_identities` (it checks each column's slots against its members). Under
+exact every φ = b, so the model is the same. The coarse MILP still reserves b per column
+(conservative; O9).
+
+**Plumbing.** The scheduler no longer refuses a hierarchical v-collective. `solve_hierarchical(...,
+layout=)` hands the root layout to `build_flat_schedule`, which checks that it builds the fine
+demand. The hierarchical output gets `12-Demand` (`attach_demand_section`, shared with the flat
+formulation; `refinement` = the stitch's Q, `levels` = every level's formulation, policy, unit,
+rounding and padding from `LevelContext.level_units`), and the replay file.
+
+**Feasible-time search.** A MILP level is searched as one chunk per pair (`epoch_search_chunks=1`),
+and a skewed v-demand's level has dozens of columns per cell pair, so its first range was
+infeasible throughout and the search raised. `feasible_solution_search` now grows the range 4x and
+searches again, at most 6 times; a search that finds a schedule in its first range is unchanged.
+
+**Results** (HeteroTaperedCluster, a seeded AllToAllV with every block 1-6 chunks, 650 network
+identities, SLOWEST_LINK, cut bound 2.940 s):
+
+| level | unit (identities) | padding | finish | x bound |
+|---|---|---|---|---|
+| LP, `"cell"` exact (the gcd) | 1 | 0 | fails: band 0's intra-cell work needs 148-244 rounds of m = 72 | |
+| LP, gcd x 2, ceil | 2 | 4 | fails the same way (74-122 rounds) | |
+| LP, gcd x 4, ceil | 4 | 6 | 2.9617 s | 1.007 |
+| LP, gcd x 8, ceil | 8 | 14 | 3.0461 s | 1.036 |
+| MILP, `"holder"` exact | 1 | 0 | coarse MILP past 400 s | |
+| MILP, gcd x 2, ceil | 2 | 4 | coarse MILP past 400 s | |
+| MILP, gcd x 4, ceil | 4 | 6 | 2.9611 s (347 s) | 1.007 |
+| MILP, gcd x 8, ceil | 8 | 14 | 3.0467 s (66 s) | 1.036 |
+
+So on a skewed demand the exact gcd is not merely slow: at unit 1 the hierarchy cannot schedule it
+(the first band overruns, a limit of the stitch at a short coarse epoch), and fixed ALLTOALL on the
+same cluster at 1 or 3 chunks per pair is fine. A larger, padded unit is what makes it schedulable,
+and costs 0.7 % (unit 4) or 3.6 % (unit 8).
+
+**Tests.** `teccl/solvers/quantize_test.py` [5] (a level refuses a byte unit, an LP level a holder
+key) and [6] (ceil on a skewed AllToAllV: LP units ceil(V / g), MILP fills sum to each group with one
+remainder, exact refuses the same unit, the defaults pad nothing);
+`teccl/examples/hierarchy_level_ceil_test.py` [1] `column_fills`, [2] T9 (LP level, gcd x 4), [3]
+T10 (MILP level, gcd x 8), both through the stitch's checks.
+
+A skewed hierarchical AllGatherV (counts 1-6 chunks per rank, MILP level gcd x 4 / ceil, 7 empty
+slots) also schedules: 0.5733 s against the copy-allowed cut bound 0.48 s, with switch copy off.
+The regression A/B under the exact defaults (10 hierarchical sample inputs: hetero, mini, nested,
+dual-plane alltoall, forestcoll RS) is identical except dual_plane_clustered_hierarchical_alltoall,
+whose coarse LP picks a different optimal flow from run to run on the BASE checkout as well (same
+finish; its send count matches the base's own second run).
+
+**Not done.** The §11 policy sweep (patterns x policies on HeteroTaperedCluster); padding-aware
+coarse capacity (O9); hierarchical ReduceScatterV (the same path as AllGatherV, untested); ncclize
+lowering (P4).
 
