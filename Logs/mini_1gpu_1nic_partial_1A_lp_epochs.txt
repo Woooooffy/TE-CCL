@@ -1,0 +1,32 @@
+# Per-GPU epoch schedule (human-readable debug view)
+# Source: Schedules/mini_1gpu_1nic_alltoall_partial_1A_lp.json
+# GPUs: 4   Epochs: 0..0 (raw solver epoch numbers)
+# Epochs with no send and no recv arrival are shown as NONE.
+# cC is the internal chunk id; for an alltoall schedule each
+# logical chunk is subdivided into pieces, so C indexes a piece
+# (ids are not a small 0..N range).
+# Steps: "send cC -> gD" (this GPU sends chunk/piece C to GPU D),
+#        "recv cC <- gS" (chunk/piece C from GPU S *arrives* here;
+#        a relayed recv is shown at its arrival epoch, tagged
+#        "(sent epoch N)" when it arrives after the epoch it was
+#        sent; a cut-through relay can instead arrive in the same
+#        epoch, shown untagged).
+# [!] marks a send whose immediately-preceding epoch is NONE
+#     for this GPU: no same-GPU op (send or recv arrival) exists
+#     to gate it, so it cannot be held to its intended epoch on
+#     real hardware.
+
+GPU 0:
+  epoch 0: send c4 -> g2; send c5 -> g2; recv c2 <- g2; recv c3 <- g2
+
+GPU 1:
+  epoch 0: NONE
+
+GPU 2:
+  epoch 0: send c2 -> g0; send c3 -> g0; recv c4 <- g0; recv c5 <- g0
+
+GPU 3:
+  epoch 0: NONE
+
+## Feasibility check: 0 violation(s)
+  (schedule is realizable under the same-GPU pacing model)

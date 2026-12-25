@@ -1,0 +1,39 @@
+{
+    "_comment": "FLAT MILP AllGather on syccl_a100_32gpu.topo (55 nodes, 32 chunks): A/B partner of syccl_a100_32gpu_hierarchical_allgather_milp_holder.json, same SLOWEST_LINK epoch (1 GB / 23.593 GB/s NIC port = 0.0424 s). switch_copy true: only the programmable leaves/spine copy (programmable_switch_indices = 52-54); the pcie NICs and NVSwitches forward.",
+    "TopologyParams": {
+        "topo_file": "teccl/topologies/syccl_a100_32gpu.topo",
+        "name": "SyCCLA100Clos32",
+        "chassis": 1,
+        "chunk_size": 1
+    },
+    "GurobiParams": {
+        "time_limit": 2,
+        "output_flag": 1,
+        "log_to_console": 0,
+        "log_file": "_syccl_a100_32gpu_flat_allgather_milp",
+        "mip_gap": 0.0001,
+        "mip_focus": 1,
+        "feasibility_tol": 0.0001,
+        "intfeas_tol": 0.0001,
+        "optimality_tol": 0.0001
+    },
+    "InstanceParams": {
+        "collective": 1,
+        "formulation": 1,
+        "num_chunks": 1,
+        "epoch_type": 2,
+        "epoch_multiplier": 1,
+        "epoch_duration": -1,
+        "num_epochs": 8,
+        "alpha_threshold": 0.1,
+        "switch_copy": true,
+        "switch_pipeline": true,
+        "symmetry": false,
+        "switch_no_drop": true,
+        "objective_type": 6,
+        "solution_method": 1,
+        "hierarchical": false,
+        "schedule_output_file": "Schedules/syccl_a100_32gpu_flat_allgather_milp.json"
+    },
+    "_expected": "Measured locally 2026-11-26: 7 epochs = 0.2967 s, stopped at the 2 h time limit inside the makespan tier (Gurobi status 9, tier gap 150%, bound not closed; later tiers never ran). 7 is optimal at this epoch size by a counting argument: host ingress is 24 chunks over 4 NIC ports at 1 chunk/epoch = 6 epochs, a NIC does not copy, so most chunks reach a GPU by an NVLink relay from a host-mate, and a GPU relay is store-and-forward, so the last arrivals need one more epoch. The hierarchical solve beats it on both axes (0.2804 s in 356 s) because its NVLink fan-out runs on 3.3 ms fine rounds instead of 42 ms epochs."
+}

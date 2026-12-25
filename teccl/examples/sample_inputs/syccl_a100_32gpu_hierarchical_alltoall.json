@@ -1,0 +1,46 @@
+{
+    "_comment": "Hierarchical LP AllToAll on SyCCL's A100 testbed (SIGCOMM '25 Fig. 13(a)): 4 hosts x 8 GPUs, one NVSwitch per host (314.57 GB/s per GPU), 4 NICs per host each shared by GPUs 2k/2k+1 (23.59 GB/s per GPU link and per NIC port), hosts 0-1 on leaf0, 2-3 on leaf1, one 377.49 GB/s link per leaf to a single spine. 55 fine nodes -> 23 coarse (4 host cells + 16 NICs + 2 leaves + 1 spine; the NICs sit outside the cells). Topology copied from experiments/topologies/syccl_a100_32gpu.topo; the path is relative to the repo root. Same settings as rail_optimized_256gpu_dual_plane_hierarchical_alltoall.json except the root epoch pin, re-derived here.",
+    "_expected": "chunk_size = 1 GB per (src,dst) GPU pair. Each host ships 8 x 24 = 192 GB off-host (31 peers - 7 host-mates) through 4 NIC ports of 23.593 GB/s: 192 / 94.372 = 2.0345 s, and ingress is symmetric. Each NIC carries its two GPUs' 48 GB at 23.593 GB/s, the same 2.0345 s. The spine is not binding (256 GB cross-leaf per leaf over 377.49 GB/s = 0.68 s), nor are the GPU-NIC links (24 GB each). So T* >= 2.0345 s = exactly 12 pinned epochs. Measured locally 2026-11-26 (coarse LP + flatten, 1.7 s): 12 coarse epochs, flat finish 2.0441 s = bound + 0.47%, 1568 sends. The excess is the epilogue: the last coarse epoch's arrivals fan out over NVLink after the last network send.",
+    "_epoch_note": "epoch_duration pinned at the ROOT only ([USER_INPUT, FASTEST_LINK] / [0.16954182, -1]); deeper levels derive their own. 0.16954182 = 4 / 23.593 rounded UP in the 8th decimal: one NIC port carries exactly 4 GB per epoch (+1e-7 GB), so the bound is exactly 12 epochs and per-link-epoch capacity is a whole number of 1 GB identities (no odd fractions for MAX_DENOM). Why 12: the epilogue scales as 1/E. Measured: E=3 (0.67816726) 2.0727 s (+1.9%, 1520 sends), E=6 (0.33908363) 2.0569 s (+1.1%), E=12 2.0441 s (+0.47%, 1568 sends) -- finer coarse epochs cost ~3% more sends and no solve time. The epilogue is 2x what it could be because identity resolution lands all of a NIC's arrivals on its even GPU (0,2,4,6) and none on its partner: a code-side landing balance, not an input. feasibility_tol/optimality_tol 1e-6, not the 256 run's 1e-5: at 1e-5 the reconstruction warns that its snap tolerance (4x feasibility_tol) is thin against the MAX_DENOM=64 snap radius and recommends <= 7.6e-6. The LP's switch hops (NICs, leaves, spine) are cut-through under switch_pipeline, so the 3-6 hop paths cost no extra epochs.",
+    "TopologyParams": {
+        "topo_file": "teccl/topologies/syccl_a100_32gpu.topo",
+        "name": "SyCCLA100Clos32",
+        "chassis": 1,
+        "chunk_size": 1
+    },
+    "GurobiParams": {
+        "time_limit": 5,
+        "feasibility_tol": 1e-06,
+        "optimality_tol": 1e-06,
+        "output_flag": 1,
+        "log_file": "_syccl_a100_32gpu_alltoall",
+        "log_to_console": 0,
+        "method": -1,
+        "crossover": -1
+    },
+    "InstanceParams": {
+        "collective": 2,
+        "formulation": 2,
+        "switch_copy": false,
+        "num_chunks": 1,
+        "epoch_type": [
+            3,
+            1
+        ],
+        "epoch_duration": [
+            0.16954182,
+            -1
+        ],
+        "epoch_multiplier": 1,
+        "num_epochs": -1,
+        "alpha_threshold": 0.1,
+        "switch_pipeline": true,
+        "symmetry": true,
+        "objective_type": 6,
+        "solution_method": 1,
+        "hierarchical": true,
+        "hierarchy_prefix": "syccl_a100_32gpu_hierarchical_alltoall",
+        "hierarchy_side_outputs": true,
+        "schedule_output_file": "Schedules/syccl_a100_32gpu_hierarchical_alltoall_flat.json"
+    }
+}

@@ -1,0 +1,68 @@
+# Per-GPU epoch schedule (human-readable debug view)
+# Source: Schedules/mini_2gpu_1nic_alltoall_partial_2B_lp.json
+# GPUs: 8   Epochs: 0..3 (raw solver epoch numbers)
+# Epochs with no send and no recv arrival are shown as NONE.
+# cC is the internal chunk id; for an alltoall schedule each
+# logical chunk is subdivided into pieces, so C indexes a piece
+# (ids are not a small 0..N range).
+# Steps: "send cC -> gD" (this GPU sends chunk/piece C to GPU D),
+#        "recv cC <- gS" (chunk/piece C from GPU S *arrives* here;
+#        a relayed recv is shown at its arrival epoch, tagged
+#        "(sent epoch N)" when it arrives after the epoch it was
+#        sent; a cut-through relay can instead arrive in the same
+#        epoch, shown untagged).
+# [!] marks a send whose immediately-preceding epoch is NONE
+#     for this GPU: no same-GPU op (send or recv arrival) exists
+#     to gate it, so it cannot be held to its intended epoch on
+#     real hardware.
+
+GPU 0:
+  epoch 0: send c8 -> g2; send c9 -> g2; recv c6 <- g5; recv c7 <- g5
+  epoch 1: send c24 -> g5; send c25 -> g5; recv c2 <- g2; recv c3 <- g2
+  epoch 2: send c16 -> g3; send c17 -> g3; recv c4 <- g3; recv c5 <- g3
+  epoch 3: NONE
+
+GPU 1:
+  epoch 0: NONE
+  epoch 1: NONE
+  epoch 2: NONE
+  epoch 3: NONE
+
+GPU 2:
+  epoch 0: send c18 -> g3; send c19 -> g3; recv c8 <- g0; recv c9 <- g0; recv c12 <- g3; recv c13 <- g3
+  epoch 1: send c2 -> g0; send c3 -> g0
+  epoch 2: NONE
+  epoch 3: send c26 -> g5; send c27 -> g5; recv c14 <- g5; recv c15 <- g5
+
+GPU 3:
+  epoch 0: send c12 -> g2; send c13 -> g2; send c28 -> g5; send c29 -> g5; recv c18 <- g2; recv c19 <- g2
+  epoch 1: recv c22 <- g5; recv c23 <- g5
+  epoch 2: send c4 -> g0; send c5 -> g0; recv c16 <- g0; recv c17 <- g0
+  epoch 3: NONE
+
+GPU 4:
+  epoch 0: NONE
+  epoch 1: NONE
+  epoch 2: NONE
+  epoch 3: NONE
+
+GPU 5:
+  epoch 0: send c6 -> g0; send c7 -> g0; recv c28 <- g3; recv c29 <- g3
+  epoch 1: send c22 -> g3; send c23 -> g3; recv c24 <- g0; recv c25 <- g0
+  epoch 2: NONE
+  epoch 3: send c14 -> g2; send c15 -> g2; recv c26 <- g2; recv c27 <- g2
+
+GPU 6:
+  epoch 0: NONE
+  epoch 1: NONE
+  epoch 2: NONE
+  epoch 3: NONE
+
+GPU 7:
+  epoch 0: NONE
+  epoch 1: NONE
+  epoch 2: NONE
+  epoch 3: NONE
+
+## Feasibility check: 0 violation(s)
+  (schedule is realizable under the same-GPU pacing model)

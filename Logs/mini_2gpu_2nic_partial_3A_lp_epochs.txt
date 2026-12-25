@@ -1,0 +1,77 @@
+# Per-GPU epoch schedule (human-readable debug view)
+# Source: Schedules/mini_2gpu_2nic_alltoall_partial_3A_lp.json
+# GPUs: 8   Epochs: 0..4 (raw solver epoch numbers)
+# Epochs with no send and no recv arrival are shown as NONE.
+# cC is the internal chunk id; for an alltoall schedule each
+# logical chunk is subdivided into pieces, so C indexes a piece
+# (ids are not a small 0..N range).
+# Steps: "send cC -> gD" (this GPU sends chunk/piece C to GPU D),
+#        "recv cC <- gS" (chunk/piece C from GPU S *arrives* here;
+#        a relayed recv is shown at its arrival epoch, tagged
+#        "(sent epoch N)" when it arrives after the epoch it was
+#        sent; a cut-through relay can instead arrive in the same
+#        epoch, shown untagged).
+# [!] marks a send whose immediately-preceding epoch is NONE
+#     for this GPU: no same-GPU op (send or recv arrival) exists
+#     to gate it, so it cannot be held to its intended epoch on
+#     real hardware.
+
+GPU 0:
+  epoch 0: send c120 -> g1; send c121 -> g1; send c122 -> g1; send c123 -> g1; send c72 -> g4; send c73 -> g4; send c96 -> g5; send c97 -> g5; recv c4 <- g2; recv c5 <- g2; recv c6 <- g2; recv c7 <- g2
+  epoch 1: send c48 -> g3; send c49 -> g3; send c50 -> g3; send c51 -> g3; recv c20 <- g6; recv c21 <- g6; recv c22 <- g6; recv c23 <- g6
+  epoch 2: send c24 -> g2; send c25 -> g2; send c26 -> g2; send c27 -> g2; recv c8 <- g1; recv c9 <- g1; recv c10 <- g1; recv c11 <- g1; recv c12 <- g4; recv c13 <- g4; recv c14 <- g4; recv c15 <- g4
+  epoch 3: send c74 -> g4; send c75 -> g4; send c98 -> g5; send c99 -> g5
+  epoch 4: recv c16 <- g5; recv c17 <- g5; recv c18 <- g5; recv c19 <- g5
+
+GPU 1:
+  epoch 0: NONE
+  epoch 1: send c120 -> g6; send c121 -> g6; send c122 -> g6; send c123 -> g6; recv c120 <- g0 (sent epoch 0); recv c121 <- g0 (sent epoch 0); recv c122 <- g0 (sent epoch 0); recv c123 <- g0 (sent epoch 0)
+  epoch 2: send c8 -> g0; send c9 -> g0; send c10 -> g0; send c11 -> g0; recv c8 <- g3 (sent epoch 1); recv c9 <- g3 (sent epoch 1); recv c10 <- g3 (sent epoch 1); recv c11 <- g3 (sent epoch 1)
+  epoch 3: NONE
+  epoch 4: NONE
+
+GPU 2:
+  epoch 0: send c4 -> g0; send c5 -> g0; send c6 -> g0; send c7 -> g0; send c52 -> g3; send c53 -> g3; send c54 -> g3; send c55 -> g3; recv c32 <- g3; recv c33 <- g3; recv c34 <- g3; recv c35 <- g3; recv c36 <- g4; recv c37 <- g4; recv c38 <- g4; recv c39 <- g4
+  epoch 1: send c76 -> g4; send c77 -> g4; send c78 -> g4; send c79 -> g4; recv c40 <- g5; recv c41 <- g5; recv c42 <- g5; recv c43 <- g5
+  epoch 2: send c100 -> g5; send c101 -> g5; send c124 -> g6; send c125 -> g6; recv c24 <- g0; recv c25 <- g0; recv c26 <- g0; recv c27 <- g0
+  epoch 3: send c102 -> g5; send c103 -> g5; send c126 -> g6; send c127 -> g6; recv c44 <- g6; recv c45 <- g6; recv c46 <- g6; recv c47 <- g6
+  epoch 4: NONE
+
+GPU 3:
+  epoch 0: send c32 -> g2; send c33 -> g2; send c34 -> g2; send c35 -> g2; send c104 -> g5; send c105 -> g5; send c128 -> g6; send c129 -> g6; recv c52 <- g2; recv c53 <- g2; recv c54 <- g2; recv c55 <- g2
+  epoch 1: send c8 -> g1; send c9 -> g1; send c10 -> g1; send c11 -> g1; recv c48 <- g0; recv c49 <- g0; recv c50 <- g0; recv c51 <- g0
+  epoch 2: send c80 -> g4; send c81 -> g4; send c106 -> g5; send c107 -> g5; recv c64 <- g5 (sent epoch 0); recv c65 <- g5 (sent epoch 0); recv c66 <- g5; recv c67 <- g5; recv c68 <- g6 (sent epoch 0); recv c69 <- g6 (sent epoch 0); recv c70 <- g6; recv c71 <- g6
+  epoch 3: recv c60 <- g4; recv c61 <- g4; recv c62 <- g4; recv c63 <- g4
+  epoch 4: send c82 -> g4; send c83 -> g4; send c130 -> g6; send c131 -> g6   [!] no pacing predecessor (epoch 3 is NONE)
+
+GPU 4:
+  epoch 0: send c36 -> g2; send c37 -> g2; send c38 -> g2; send c39 -> g2; send c108 -> g5; send c109 -> g5; send c110 -> g5; send c111 -> g5; recv c88 <- g5; recv c89 <- g5; recv c90 <- g5; recv c91 <- g5
+  epoch 1: send c132 -> g7; send c133 -> g7; send c134 -> g7; send c135 -> g7; recv c76 <- g2; recv c77 <- g2; recv c78 <- g2; recv c79 <- g2
+  epoch 2: send c12 -> g0; send c13 -> g0; send c14 -> g0; send c15 -> g0; recv c92 <- g6 (sent epoch 0); recv c93 <- g6 (sent epoch 0); recv c94 <- g6; recv c95 <- g6
+  epoch 3: send c60 -> g3; send c61 -> g3; send c62 -> g3; send c63 -> g3; recv c72 <- g0 (sent epoch 0); recv c73 <- g0 (sent epoch 0); recv c74 <- g0; recv c75 <- g0
+  epoch 4: recv c80 <- g3 (sent epoch 2); recv c81 <- g3 (sent epoch 2); recv c82 <- g3; recv c83 <- g3
+
+GPU 5:
+  epoch 0: send c64 -> g3; send c65 -> g3; send c88 -> g4; send c89 -> g4; send c90 -> g4; send c91 -> g4; send c136 -> g6; send c137 -> g6; recv c108 <- g4; recv c109 <- g4; recv c110 <- g4; recv c111 <- g4
+  epoch 1: send c40 -> g2; send c41 -> g2; send c42 -> g2; send c43 -> g2; recv c116 <- g7; recv c117 <- g7; recv c118 <- g7; recv c119 <- g7
+  epoch 2: send c66 -> g3; send c67 -> g3; send c138 -> g6; send c139 -> g6; recv c104 <- g3 (sent epoch 0); recv c105 <- g3 (sent epoch 0); recv c106 <- g3; recv c107 <- g3
+  epoch 3: recv c96 <- g0 (sent epoch 0); recv c97 <- g0 (sent epoch 0); recv c98 <- g0; recv c99 <- g0; recv c100 <- g2 (sent epoch 2); recv c101 <- g2 (sent epoch 2); recv c102 <- g2; recv c103 <- g2
+  epoch 4: send c16 -> g0; send c17 -> g0; send c18 -> g0; send c19 -> g0   [!] no pacing predecessor (epoch 3 is NONE)
+
+GPU 6:
+  epoch 0: send c68 -> g3; send c69 -> g3; send c92 -> g4; send c93 -> g4; send c116 -> g7; send c117 -> g7; send c118 -> g7; send c119 -> g7
+  epoch 1: send c20 -> g0; send c21 -> g0; send c22 -> g0; send c23 -> g0; recv c120 <- g1; recv c121 <- g1; recv c122 <- g1; recv c123 <- g1
+  epoch 2: send c70 -> g3; send c71 -> g3; send c94 -> g4; send c95 -> g4; recv c136 <- g5 (sent epoch 0); recv c137 <- g5 (sent epoch 0); recv c138 <- g5; recv c139 <- g5; recv c132 <- g7; recv c133 <- g7; recv c134 <- g7; recv c135 <- g7
+  epoch 3: send c44 -> g2; send c45 -> g2; send c46 -> g2; send c47 -> g2; recv c124 <- g2 (sent epoch 2); recv c125 <- g2 (sent epoch 2); recv c126 <- g2; recv c127 <- g2
+  epoch 4: recv c128 <- g3 (sent epoch 0); recv c129 <- g3 (sent epoch 0); recv c130 <- g3; recv c131 <- g3
+
+GPU 7:
+  epoch 0: NONE
+  epoch 1: send c116 -> g5; send c117 -> g5; send c118 -> g5; send c119 -> g5; recv c116 <- g6 (sent epoch 0); recv c117 <- g6 (sent epoch 0); recv c118 <- g6 (sent epoch 0); recv c119 <- g6 (sent epoch 0)
+  epoch 2: send c132 -> g6; send c133 -> g6; send c134 -> g6; send c135 -> g6; recv c132 <- g4 (sent epoch 1); recv c133 <- g4 (sent epoch 1); recv c134 <- g4 (sent epoch 1); recv c135 <- g4 (sent epoch 1)
+  epoch 3: NONE
+  epoch 4: NONE
+
+## Feasibility check: 2 violation(s)
+  - GPU 3, epoch 4 [send c82 -> g4, send c83 -> g4, send c130 -> g6, send c131 -> g6] preceded by NONE at epoch 3
+  - GPU 5, epoch 4 [send c16 -> g0, send c17 -> g0, send c18 -> g0, send c19 -> g0] preceded by NONE at epoch 3

@@ -1,0 +1,37 @@
+{
+    "_comment": "FLAT LP AllToAll on syccl_a100_32gpu.topo (55 nodes, 164 directed links): A/B partner of syccl_a100_32gpu_hierarchical_alltoall.json, same root epoch (0.16954182 = 4 GB per NIC port per epoch, bound 2.0345 s = 12 epochs) so the two are comparable epoch for epoch.",
+    "TopologyParams": {
+        "topo_file": "teccl/topologies/syccl_a100_32gpu.topo",
+        "name": "SyCCLA100Clos32",
+        "chassis": 1,
+        "chunk_size": 1
+    },
+    "GurobiParams": {
+        "time_limit": 5,
+        "feasibility_tol": 1e-06,
+        "optimality_tol": 1e-06,
+        "output_flag": 1,
+        "log_file": "_syccl_a100_32gpu_flat_alltoall",
+        "log_to_console": 0,
+        "method": -1,
+        "crossover": -1
+    },
+    "InstanceParams": {
+        "collective": 2,
+        "formulation": 2,
+        "switch_copy": false,
+        "num_chunks": 1,
+        "epoch_type": 3,
+        "epoch_duration": 0.16954182,
+        "epoch_multiplier": 1,
+        "num_epochs": -1,
+        "alpha_threshold": 0.1,
+        "switch_pipeline": true,
+        "symmetry": true,
+        "objective_type": 6,
+        "solution_method": 1,
+        "hierarchical": false,
+        "schedule_output_file": "Schedules/syccl_a100_32gpu_flat_alltoall.json"
+    },
+    "_expected": "Measured locally 2026-11-26: 12 epochs = 2.0345 s (the bound exactly), 48 s total (final LP 7 s; the rest is the num_epochs=-1 feasible search). Hierarchical: 2.0441 s (+0.47%) in 1.7 s."
+}

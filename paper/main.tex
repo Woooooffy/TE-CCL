@@ -1,0 +1,722 @@
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+% Template for USENIX papers.
+%
+% History:
+%
+% - TEMPLATE for Usenix papers, specifically to meet requirements of
+%   USENIX '05. originally a template for producing IEEE-format
+%   articles using LaTeX. written by Matthew Ward, CS Department,
+%   Worcester Polytechnic Institute. adapted by David Beazley for his
+%   excellent SWIG paper in Proceedings, Tcl 96. turned into a
+%   smartass generic template by De Clarke, with thanks to both the
+%   above pioneers. Use at your own risk. Complaints to /dev/null.
+%   Make it two column with no page numbering, default is 10 point.
+%
+% - Munged by Fred Douglis <douglis@research.att.com> 10/97 to
+%   separate the .sty file from the LaTeX source template, so that
+%   people can more easily include the .sty file into an existing
+%   document. Also changed to more closely follow the style guidelines
+%   as represented by the Word sample file.
+%
+% - Note that since 2010, USENIX does not require endnotes. If you
+%   want foot of page notes, don't include the endnotes package in the
+%   usepackage command, below.
+% - This version uses the latex2e styles, not the very ancient 2.09
+%   stuff.
+%
+% - Updated July 2018: Text block size changed from 6.5" to 7"
+%
+% - Updated Dec 2018 for ATC'19:
+%
+%   * Revised text to pass HotCRP's auto-formatting check, with
+%     hotcrp.settings.submission_form.body_font_size=10pt, and
+%     hotcrp.settings.submission_form.line_height=12pt
+%
+%   * Switched from \endnote-s to \footnote-s to match Usenix's policy.
+%
+%   * \section* => \begin{abstract} ... \end{abstract}
+%
+%   * Make template self-contained in terms of bibtex entires, to allow
+%     this file to be compiled. (And changing refs style to 'plain'.)
+%
+%   * Make template self-contained in terms of figures, to
+%     allow this file to be compiled.
+%
+%   * Added packages for hyperref, embedding fonts, and improving
+%     appearance.
+%
+%   * Removed outdated text.
+%
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+
+\documentclass[letterpaper,twocolumn,10pt]{article}
+\usepackage{usenix2019_v3}
+
+% to be able to draw some self-contained figs
+\usepackage{tikz}
+\usepackage{amsmath}
+\usepackage{booktabs}
+\usepackage{xcolor}
+
+% inlined bib file
+\usepackage{filecontents}
+
+%-------------------------------------------------------------------------------
+% Drafting macros. Set \showoutlinetrue to \showoutlinefalse to hide every
+% outline note and see only the prose written so far.
+%-------------------------------------------------------------------------------
+\newif\ifshowoutline
+\showoutlinetrue
+\newcommand{\outline}[1]{\ifshowoutline{\color{blue!70!black}\footnotesize[#1]}\fi}
+\newcommand{\pages}[1]{\ifshowoutline\marginpar{\color{red!70!black}\footnotesize #1\,pp}\fi}
+\newcommand{\tbd}{{\color{red}\textbf{TBD}}}
+% Anonymized system name: it must differ from any name used on arXiv or in talks.
+\newcommand{\sys}{\textsc{Sys}}
+% A grey box standing in for a figure, so the page budget is visible early.
+\newcommand{\figbox}[2]{\fbox{\parbox[c][#2][c]{#1}{\centering\color{gray}\footnotesize placeholder}}}
+
+%-------------------------------------------------------------------------------
+\begin{filecontents}{\jobname.bib}
+%-------------------------------------------------------------------------------
+@InProceedings{teccl,
+  author =       {Liu, Xuting and Arzani, Behnaz and Kakarla, Siva Kesava Reddy and Zhao, Liangyu and Liu, Vincent and Castro, Miguel and Kandula, Srikanth and Marshall, Luke},
+  title =        {Rethinking Machine Learning Collective Communication as a Multi-Commodity Flow Problem},
+  booktitle =    {ACM SIGCOMM},
+  year =         2024
+}
+@Misc{nccl,
+  author =       {{NVIDIA}},
+  title =        {{NCCL}: {NVIDIA} Collective Communications Library},
+  note =         {\url{https://github.com/NVIDIA/nccl}}
+}
+@InProceedings{sccl,
+  author =       {Cai, Zixian and Liu, Zhengyang and Maleki, Saeed and Musuvathi, Madanlal and Mytkowicz, Todd and Nelson, Jacob and Saarikivi, Olli},
+  title =        {Synthesizing Optimal Collective Algorithms},
+  booktitle =    {ACM PPoPP},
+  year =         2021
+}
+@InProceedings{taccl,
+  author =       {Shah, Aashaka and Chidambaram, Vijay and Cowan, Meghan and Maleki, Saeed and Musuvathi, Madan and Mytkowicz, Todd and Nelson, Jacob and Saarikivi, Olli and Singh, Rachee},
+  title =        {{TACCL}: Guiding Collective Algorithm Synthesis using Communication Sketches},
+  booktitle =    {USENIX NSDI},
+  year =         2023
+}
+@InProceedings{mscclang,
+  author =       {Cowan, Meghan and Maleki, Saeed and Musuvathi, Madanlal and Saarikivi, Olli and Xiong, Yifan},
+  title =        {{MSCCLang}: {Microsoft} Collective Communication Language},
+  booktitle =    {ACM ASPLOS},
+  year =         2023
+}
+@InProceedings{optccl,
+  author =       {Shapley, Richard and Agarwal, Rachit and Shmoys, David},
+  title =        {{OptCCL}: Scalable Synthesis of Optimal Collective Communication Algorithms},
+  booktitle =    {ACM SIGCOMM},
+  year =         2026,
+  note =         {\url{https://doi.org/10.1145/3789240.3829207}. Code: \url{https://github.com/ml-collectives/optccl}}
+}
+% TODO: check the author list and venue.
+@Misc{forestcoll,
+  author =       {Zhao, Liangyu and others},
+  title =        {{ForestColl}: Throughput-Optimal Collective Communications on Heterogeneous Network Fabrics},
+  note =         {arXiv:2402.06787. Code: \url{https://github.com/liangyuRain/ForestColl}}
+}
+% TODO: check the author list and venue.
+@InProceedings{blink,
+  author =       {Wang, Guanhua and others},
+  title =        {Blink: Fast and Generic Collectives for Distributed {ML}},
+  booktitle =    {MLSys},
+  year =         2020,
+  note =         {arXiv:1910.04940}
+}
+@Misc{hiccl,
+  author =       {Hidayetoglu, Mert and Garcia de Gonzalo, Simon and Slaughter, Elliott and Surana, Pinku and Hwu, Wen-mei and Gropp, William and Aiken, Alex},
+  title =        {{HiCCL}: A Hierarchical Collective Communication Library},
+  year =         2024,
+  note =         {\url{https://arxiv.org/abs/2408.05962}}
+}
+@Misc{ns3alibaba,
+  author =       {{Alibaba Cloud}},
+  title =        {ns-3-alibabacloud: the ns-3 network backend of {SimAI}},
+  note =         {\url{https://github.com/aliyun/ns-3-alibabacloud}}
+}
+% ---- entries cited by the template's instructional sections (delete with them) ----
+@Book{arpaciDusseau18:osbook,
+  author =       {Arpaci-Dusseau, Remzi H. and Arpaci-Dusseau Andrea C.},
+  title =        {Operating Systems: Three Easy Pieces},
+  publisher =    {Arpaci-Dusseau Books, LLC},
+  year =         2015,
+  edition =      {1.00},
+  note =         {\url{http://pages.cs.wisc.edu/~remzi/OSTEP/}}
+}
+@InProceedings{waldspurger02,
+  author =       {Waldspurger, Carl A.},
+  title =        {Memory resource management in {VMware ESX} server},
+  booktitle =    {USENIX Symposium on Operating System Design and
+                  Implementation (OSDI)},
+  year =         2002,
+  pages =        {181--194},
+  note =         {\url{https://www.usenix.org/legacy/event/osdi02/tech/waldspurger/waldspurger.pdf}}}
+\end{filecontents}
+
+%-------------------------------------------------------------------------------
+\begin{document}
+%-------------------------------------------------------------------------------
+
+%don't want date printed
+\date{}
+
+% make title bold and 14 pt font (Latex default is non-bold, 16 pt)
+\title{\Large \bf \sys{}: \tbd}
+
+% Double-blind: no names or institutions in the submission.
+\author{Paper \#\tbd{} (anonymous submission)}
+
+\maketitle
+
+%-------------------------------------------------------------------------------
+\begin{abstract}
+%-------------------------------------------------------------------------------
+\outline{About 150 words, at most 200. Registered Dec 1, so this has to be real. Five moves:
+(1) collective communication matters; synthesizers produce schedules that are global plans.
+(2) Plans lose their value at both ends: the model misdescribes the hardware, and the runtime
+does not follow the plan.
+(3) \sys{}: a model that matches what switches and hosts actually do, hierarchical synthesis to
+make it scale, and host-side enforcement of each part of the plan.
+(4) Headline numbers: rail256 alltoall vs NCCL; solve time vs TE-CCL/TACCL; hardware fidelity.
+(5) Do not promise reduction results here.}
+\end{abstract}
+
+
+%-------------------------------------------------------------------------------
+\section{Introduction}
+\label{sec:intro}
+%-------------------------------------------------------------------------------
+\pages{1.25}
+\outline{Collective communication is a large share of training/inference time; NCCL picks
+among fixed algorithms; synthesizers (SCCL, TACCL, TE-CCL, Blink, ForestColl) generate a
+schedule per topology.}
+
+\outline{Thesis: a synthesized schedule is a global plan, and it pays off only if (a) the plan
+describes what the hardware actually does and (b) the hardware actually does what the plan
+says. Prior synthesizers fail at both ends.}
+
+\outline{Hook (Scenario 2 numbers): the optimal, congestion-free plan run unenforced reaches
+34.1\,GB/s, 23\% below NCCL's 44.3; enforced, 49.2, i.e.\ 98\% of the bound.}
+
+\outline{Position against OptCCL (SIGCOMM'26): it solves optimality + scale in a fluid model
+and names NCCL integration and testbed validation as its next step. That step is this paper.}
+
+\outline{Contributions, one bullet each:
+(1) a fabric model that matches hardware: switches forward in a pipelined way, timed by the
+path's slowest link rather than a full epoch per switch or the first hop (pace classes);
+acyclicity. Per-component copy/reduce capability is NOT ours (OptCCL has it): cite it;
+(2) a plan representation (paced sends: data, route, window, rate) that covers unicast,
+multicast and reduction;
+(3) hierarchical synthesis plus a topology DSL shared by solver, compiler and simulator;
+(4) host-side enforcement of each plan field;
+(5) methodology: a simulator extended with GPU/host modeling and validated on hardware.}
+
+\outline{Headline results paragraph: rail256 +42--43\% vs NCCL using host-only mechanisms;
+solve time; simulator fidelity on the testbed.}
+
+%-------------------------------------------------------------------------------
+\section{Background and Motivation}
+\label{sec:motivation}
+%-------------------------------------------------------------------------------
+\pages{1.25}
+
+\subsection{Synthesized schedules are global plans}
+\label{sec:bg-plans}
+\outline{What a synthesizer outputs: which data moves, on which link, in which epoch, at what
+rate. Lowered to MSCCL XML and run by the MSCCL interpreter on NCCL.}
+
+\subsection{The runtime does not follow the plan}
+\label{sec:bg-runtime}
+\outline{Condensed ``sources of dynamism'' from the feature-ablation report: no global clock;
+no view of the network; the host picks the NIC; switches pick paths (ECMP).}
+
+\subsection{The model does not describe the hardware}
+\label{sec:bg-model}
+\outline{TE-CCL's switch model is store-and-forward: a chunk costs a full epoch at every switch,
+while real switches forward packets in a pipelined way. Subtracting that epoch ties timing to
+the path's first hop, which is wrong when bandwidths differ along a path: the path runs at its
+slowest link, not its first. Plus phantom switch cycles. (Copying is NOT the issue: TE-CCL can
+disable switch copy.)}
+
+\subsection{Both ends must be closed}
+\label{sec:bg-both}
+\outline{Fig.~\ref{fig:motivation}: (left) Scenario 2 bars; (right) predicted vs actual
+completion time under store-and-forward, first-hop and bottleneck (ours) switch timing, on a
+path whose first hop is not its slowest (S10).}
+
+\begin{figure}[t]
+\centering
+\figbox{0.95\columnwidth}{3.2cm}
+\caption{\label{fig:motivation}\outline{Left: NCCL, plan unenforced, plan enforced, bound
+(Scenario 2). Right: predicted vs actual completion time under three switch timing models.}}
+\end{figure}
+
+%-------------------------------------------------------------------------------
+\section{Overview}
+\label{sec:overview}
+%-------------------------------------------------------------------------------
+\pages{0.5}
+\outline{Pipeline: \texttt{.topo} $\to$ hierarchical solver $\to$ plan $\to$ compiler $\to$
+\{GPU program with gates and rates, NIC map, switch tables\}. The same \texttt{.topo} also
+feeds the simulator, so the solved fabric and the simulated fabric are identical by
+construction.}
+
+\begin{figure*}[t]
+\centering
+\figbox{0.9\textwidth}{3.5cm}
+\caption{\label{fig:overview}\outline{\sys{} pipeline.}}
+\end{figure*}
+
+\begin{table}[t]
+\centering
+\small
+\caption{\label{tab:fields}Each field of the plan, why the runtime would lose it, and the
+mechanism that enforces it.}
+\begin{tabular}{@{}lll@{}}
+\toprule
+Field & Lost because & Enforced by \\
+\midrule
+Data / deps & steps fire when data is ready & local gates \\
+Window      & no global clock               & local + remote gates, loop sync \\
+Rate        & NICs send at line rate        & token-bucket pacer \\
+Route       & host picks NIC, switch picks path & NIC pinning, flowId tables \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[t]
+\centering
+\small
+\caption{\label{tab:hw}What each mechanism needs, and how we evaluate it.}
+\begin{tabular}{@{}lll@{}}
+\toprule
+Mechanism & Needs & Evidence \\
+\midrule
+Gates, rates, loop sync       & hosts only           & hardware + sim \\
+NIC selection                 & multi-NIC hosts      & sim \\
+FlowId path pinning           & programmable switch  & sim + resource count \\
+Copy/reduce at GPUs           & hosts only           & hardware + sim \\
+Copy/reduce at switches       & programmable switch  & sim (projected) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+%-------------------------------------------------------------------------------
+\section{Modeling the Fabric}
+\label{sec:model}
+%-------------------------------------------------------------------------------
+\pages{1.75}
+
+\subsection{The plan: paced sends}
+\label{sec:model-plan}
+\outline{Time-expanded flow (inherited from TE-CCL). Unit of output = paced send: data, route
+(which may branch), window, rate. Contrast: a spanning tree carries a route and a steady-state
+rate but no window. Avoid ``tree''/``forest'' terminology.}
+
+\subsection{Switch semantics}
+\label{sec:model-switch}
+\outline{Three switch timing models, in order: store-and-forward (TE-CCL: a full epoch at every
+switch); first-hop (subtract that epoch: timing tied to the first link); bottleneck (ours, pace
+classes: per-class switch conservation = the path's slowest link sets both latency and
+occupancy; head-anchored timing). The first two agree with ours only when every link on a path
+has the same bandwidth. Copy only where switch and transport allow it (shared with TE-CCL and
+OptCCL, not a claim). Acyclicity constraints remove phantom switch cycles.}
+
+\begin{figure}[t]
+\centering
+\figbox{0.95\columnwidth}{3cm}
+\caption{\label{fig:switchmodel}\outline{A small example where TE-CCL's switch model and ours
+produce different schedules.}}
+\end{figure}
+
+\subsection{Multicast}
+\label{sec:model-multicast}
+\outline{Where copies may happen is a parameter (the set of copy-capable sites). Restricted to
+GPUs, the schedules run on today's hardware; with switch sites enabled, the gain is projected.
+Copy placement is decided inside the optimization (contrast: ForestColl adds multicast as
+post-processing). Per-component copy/reduce capability already exists in OptCCL (lazy vertex
+duplication): cite it, and claim only how capability combines with switch timing and with
+enforcement (a branching route becomes a multicast group).}
+
+\subsection{Reduction by time mirroring}
+\label{sec:model-reduction}
+\outline{Reduce-scatter = allgather on $G^\top$ mirrored in time ($t \mapsto F-t$). Not a
+contribution by itself: tree reversal is classic (Blink, ForestColl), and OptCCL also handles
+non-reducing components by reversing solutions. What is ours: mirroring a
+time-expanded plan preserves capacity, pacing and capability constraints exactly. AllReduce:
+one line, future work. Cutoff for results: Dec 3.}
+
+%-------------------------------------------------------------------------------
+\section{Scaling Synthesis}
+\label{sec:scale}
+%-------------------------------------------------------------------------------
+\pages{1.25}
+
+\subsection{Hierarchical recursion}
+\label{sec:scale-recursion}
+\outline{Abstract cells $\to$ coarse solve $\to$ identity resolution $\to$ intra-cell solve;
+base case = a cell that declares no sub-cells; memoized. Differences from HiCCL / TACCL
+sketches.}
+
+\begin{figure}[t]
+\centering
+\figbox{0.95\columnwidth}{3cm}
+\caption{\label{fig:hierarchy}\outline{Abstraction, coarse solve, identity resolution,
+intra-cell solve.}}
+\end{figure}
+
+\subsection{Identity resolution and chunk scale}
+\label{sec:scale-identity}
+\outline{Lexicographic LP from coarse flows to (piece, gateway) slots; capacity-aware landing;
+ChunkScale gives integer demands at every level.}
+
+\subsection{Topology DSL}
+\label{sec:scale-dsl}
+\outline{One paragraph: one \texttt{.topo} source drives the solver, the compiler (switch
+tables) and the simulator.}
+
+%-------------------------------------------------------------------------------
+\section{Enforcing the Plan}
+\label{sec:enforce}
+%-------------------------------------------------------------------------------
+\pages{1.75}
+
+\subsection{Time: gates and rates}
+\label{sec:enforce-time}
+\outline{Local gates (finish-before-start from link-occupancy windows); remote gates (one small
+RDMA write); receiver-side ingress gates; token-bucket pacing at the planned rate; loop
+boundary.}
+
+\subsection{Space: NICs and switch tables}
+\label{sec:enforce-space}
+\outline{Schedule-directed NIC selection; per-packet flowId header in one-to-one
+correspondence with a route; switch tables generated from the plan; a branching route maps to
+a multicast group.}
+
+\subsection{Compiling the plan correctly}
+\label{sec:enforce-compile}
+\outline{Pitfalls: send/recv order diverging on one connection FIFO; same-epoch sends
+serialized in one threadblock (emit the group's total rate); sender-local-only gates (150\% RX
+at a receiver).}
+
+\subsection{Planning headroom}
+\label{sec:enforce-headroom}
+\outline{The report's ``known limitations'' as design: plan to capacity $\times(1-\epsilon)$
+(0.995 removed all pauses on rail256); a cross-loop remote gate instead of the per-GPU
+barrier.}
+
+%-------------------------------------------------------------------------------
+\section{Implementation}
+\label{sec:impl}
+%-------------------------------------------------------------------------------
+\pages{0.4}
+\outline{Solver (Gurobi LP/MILP), compiler to MSCCL XML + switch JSON, NCCL/MSCCL runtime
+extension, simulator extensions (GPU/host modeling, host staging, MSCCL interpreter). LoC.
+Required: disclose use of AI coding agents.}
+
+%-------------------------------------------------------------------------------
+\section{Evaluation}
+\label{sec:eval}
+%-------------------------------------------------------------------------------
+\pages{3.0}
+\outline{Questions answered: Is the simulator trustworthy? Does \sys{} beat NCCL and other
+synthesizers end to end? Are both halves necessary? What does enforcement cost? How does
+synthesis scale? Every synthesizer lowers to the same MSCCL XML and runs on the same runtime
+and simulator, so differences are due to the schedule.}
+
+\subsection{Methodology and simulator fidelity}
+\label{sec:eval-fidelity}
+\outline{Testbed: 4 nodes $\times$ 1 GPU, one IB switch, host-staged RDMA ($\approx$13\,GB/s,
+staging-bound). Simulator: network model from ns-3-alibabacloud (cite its prior validation);
+our GPU/host model validated here. H1: hardware vs base sim vs extended sim, judged on the
+differences between configurations. H1b: CPU-to-CPU incast microbenchmarks for the network
+model under IB credit-based flow control.}
+
+\begin{figure}[t]
+\centering
+\figbox{0.95\columnwidth}{3cm}
+\caption{\label{fig:fidelity}\outline{Simulated vs measured completion time: base and
+extended simulator.}}
+\end{figure}
+
+\subsection{End-to-end performance}
+\label{sec:eval-e2e}
+\outline{Topologies: rail256 dual plane (headline; flowId inert, so host-only mechanisms),
+mini set, partial-participation scenarios. Baselines: NCCL, TACCL, TE-CCL, OptCCL, ForestColl
+(allgather), all on the same runtime. OptCCL emits JSON, not MSCCL XML: needs a JSON$\to$XML
+lowering (its per-link chunk order at switch egress has no runtime counterpart; this is the
+thesis tested on the strongest optimal planner). Full-mini results reported across ECMP hash
+seeds.}
+
+\begin{figure}[t]
+\centering
+\figbox{0.95\columnwidth}{3.5cm}
+\caption{\label{fig:e2e}\outline{algbw vs per-pair size on rail256 and the partial scenarios.}}
+\end{figure}
+
+\subsection{Both halves are necessary}
+\label{sec:eval-ablation}
+\outline{Planner $\times$ enforcement: \{TE-CCL model, OptCCL fluid + switch buffering, our
+model\} $\times$ \{unenforced, enforced\}; then a compressed per-feature ablation from the
+report.}
+
+\begin{figure}[t]
+\centering
+\figbox{0.95\columnwidth}{3cm}
+\caption{\label{fig:twobytwo}\outline{Model $\times$ enforcement.}}
+\end{figure}
+
+\subsection{Enforcement on hardware and its cost}
+\label{sec:eval-hw}
+\outline{Numbering follows the experiment plan doc. H3: store-and-forward switch timing on the
+star, predicted vs measured (first-hop and bottleneck coincide here: host staging is both the
+first and the slowest hop; the heterogeneous case is S10, in simulation). H4: ordering on a
+shared staging link (critical vs non-critical send from the same host), unenforced vs gated.
+H5: remote gate. H7: per-feature overheads (gate latency, pacer accuracy, small-message
+cost).}
+
+\begin{table}[t]
+\centering
+\small
+\caption{\label{tab:overheads}\outline{Per-feature overheads on the testbed.}}
+\begin{tabular}{@{}lr@{}}
+\toprule
+Feature & Overhead \\
+\midrule
+Local gate  & \tbd \\
+Remote gate & \tbd \\
+Pacer error & \tbd \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Multicast and reduction}
+\label{sec:eval-multicast}
+\outline{GPU-site copies on hardware; switch-site gain projected in sim vs N unicasts;
+allgather vs ForestColl at small/medium scale (match at large sizes, check for gains at small
+sizes); ForestColl's XML run with our enforcement; switch resource count (flowId entries,
+multicast groups) vs a published switch budget. Reduction panel only if results land by
+Dec 3.}
+
+\subsection{Synthesis time}
+\label{sec:eval-solver}
+\outline{Solve time vs GPU count against TE-CCL flat, TACCL and OptCCL (and SyCCL if it runs:
+OptCCL compares against it) on alltoall and partial participation; Pareto chart of solve time
+vs simulated completion time; hierarchy optimality gap where flat still solves; ForestColl's
+solve time reported honestly for allgather. OptCCL claims fluid optimality at 256 GPUs in tens
+of minutes: if it matches the hierarchy, frame the hierarchy as what keeps the larger,
+hardware-faithful model tractable, not as a scale win.}
+
+\begin{figure}[t]
+\centering
+\figbox{0.95\columnwidth}{3cm}
+\caption{\label{fig:solver}\outline{Solve time vs schedule quality.}}
+\end{figure}
+
+%-------------------------------------------------------------------------------
+\section{Related Work}
+\label{sec:related}
+%-------------------------------------------------------------------------------
+\pages{0.5}
+\outline{Fixed-algorithm libraries (NCCL); synthesizers (SCCL, TACCL, TE-CCL, SyCCL); optimal
+fluid synthesis (OptCCL: per-component capabilities, concurrent collectives, simulation-only
+evaluation); tree packing
+(Blink, ForestColl): broadcast-type collectives only, steady-state, switches edge-split away,
+no runtime enforcement; hierarchical (HiCCL); in-network aggregation; collective simulators.
+Comparison table: only cells defensible from each paper.}
+
+\begin{table}[t]
+\centering
+\small
+\caption{\label{tab:related}\outline{Comparison with prior systems. TACCL cells still need to be
+checked against its paper.}}
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+ & Alltoall & Time model & Switch semantics & Enforcement \\
+\midrule
+NCCL       & fixed & --        & --            & --  \\
+Blink      & no    & steady    & no            & no  \\
+ForestColl & no    & steady    & edge-split    & no  \\
+OptCCL     & yes   & fluid + WFQ & store-fwd, buffers & no  \\
+TACCL      & \tbd  & \tbd      & \tbd          & no  \\
+TE-CCL     & yes   & epochs    & store-fwd     & no  \\
+\sys{}     & yes   & epochs    & bottleneck    & yes \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+%-------------------------------------------------------------------------------
+\section{Limitations and Discussion}
+\label{sec:limits}
+%-------------------------------------------------------------------------------
+\pages{0.25}
+\outline{Switch-site mechanisms are simulated; table-driven forwarding is the simplest part to
+model. Testbed is host-staged and single-switch. Large-scale allgather (MILP path) scope.
+Unified pipelined multicast + reduction: future work.}
+
+%-------------------------------------------------------------------------------
+\section{Conclusion}
+\label{sec:conclusion}
+%-------------------------------------------------------------------------------
+\outline{Three sentences.}
+
+%-------------------------------------------------------------------------------
+% Double-blind: leave acknowledgments out of the submission.
+% \section*{Acknowledgments}
+%-------------------------------------------------------------------------------
+
+%-------------------------------------------------------------------------------
+\section*{Availability}
+%-------------------------------------------------------------------------------
+\outline{Solver, compiler, runtime extension and simulator; anonymized link or ``will be
+released''.}
+
+%===============================================================================
+% TEMPLATE INSTRUCTIONS -- kept for reference, delete before submission.
+%===============================================================================
+\iftrue
+
+%-------------------------------------------------------------------------------
+\section*{Template: Footnotes, Verbatim, and Citations}
+%-------------------------------------------------------------------------------
+
+Footnotes should be places after punctuation characters, without any
+spaces between said characters and footnotes, like so.%
+\footnote{Remember that USENIX format stopped using endnotes and is
+  now using regular footnotes.} And some embedded literal code may
+look as follows.
+
+\begin{verbatim}
+int main(int argc, char *argv[])
+{
+    return 0;
+}
+\end{verbatim}
+
+Now we're going to cite somebody. Watch for the cite tag. Here it
+comes. Arpaci-Dusseau and Arpaci-Dusseau co-authored an excellent OS
+book, which is also really funny~\cite{arpaciDusseau18:osbook}, and
+Waldspurger got into the SIGOPS hall-of-fame due to his seminal paper
+about resource management in the ESX hypervisor~\cite{waldspurger02}.
+
+The tilde character (\~{}) in the tex source means a non-breaking
+space. This way, your reference will always be attached to the word
+that preceded it, instead of going to the next line.
+
+And the 'cite' package sorts your citations by their numerical order
+of the corresponding references at the end of the paper, ridding you
+from the need to notice that, e.g, ``Waldspurger'' appears after
+``Arpaci-Dusseau'' when sorting references
+alphabetically~\cite{waldspurger02,arpaciDusseau18:osbook}.
+
+It'd be nice and thoughtful of you to include a suitable link in each
+and every bibtex entry that you use in your submission, to allow
+reviewers (and other readers) to easily get to the cited work, as is
+done in all entries found in the References section of this document.
+
+Now we're going take a look at Section~\ref{sec:figs}, but not before
+observing that refs to sections and citations and such are colored and
+clickable in the PDF because of the packages we've included.
+
+%-------------------------------------------------------------------------------
+\section*{Template: Floating Figures and Lists}
+\label{sec:figs}
+%-------------------------------------------------------------------------------
+
+
+%---------------------------
+\begin{figure}
+\begin{center}
+\begin{tikzpicture}
+  \draw[thin,gray!40] (-2,-2) grid (2,2);
+  \draw[<->] (-2,0)--(2,0) node[right]{$x$};
+  \draw[<->] (0,-2)--(0,2) node[above]{$y$};
+  \draw[line width=2pt,blue,-stealth](0,0)--(1,1)
+        node[anchor=south west]{$\boldsymbol{u}$};
+  \draw[line width=2pt,red,-stealth](0,0)--(-1,-1)
+        node[anchor=north east]{$\boldsymbol{-u}$};
+\end{tikzpicture}
+\end{center}
+\caption{\label{fig:vectors} Text size inside figure should be as big as
+  caption's text. Text size inside figure should be as big as
+  caption's text. Text size inside figure should be as big as
+  caption's text. Text size inside figure should be as big as
+  caption's text. Text size inside figure should be as big as
+  caption's text. }
+\end{figure}
+%% %---------------------------
+
+
+Here's a typical reference to a floating figure:
+Figure~\ref{fig:vectors}. Floats should usually be placed where latex
+wants then. Figure\ref{fig:vectors} is centered, and has a caption
+that instructs you to make sure that the size of the text within the
+figures that you use is as big as (or bigger than) the size of the
+text in the caption of the figures. Please do. Really.
+
+In our case, we've explicitly drawn the figure inlined in latex, to
+allow this tex file to cleanly compile. But usually, your figures will
+reside in some file.pdf, and you'd include them in your document
+with, say, \textbackslash{}includegraphics.
+
+Lists are sometimes quite handy. If you want to itemize things, feel
+free:
+
+\begin{description}
+
+\item[fread] a function that reads from a \texttt{stream} into the
+  array \texttt{ptr} at most \texttt{nobj} objects of size
+  \texttt{size}, returning returns the number of objects read.
+
+\item[Fred] a person's name, e.g., there once was a dude named Fred
+  who separated usenix.sty from this file to allow for easy
+  inclusion.
+\end{description}
+
+\noindent
+The noindent at the start of this paragraph in its tex version makes
+it clear that it's a continuation of the preceding paragraph, as
+opposed to a new paragraph in its own right.
+
+
+\subsection*{Template: LaTeX-ing Your TeX File}
+%-----------------------------------
+
+People often use \texttt{pdflatex} these days for creating pdf-s from
+tex files via the shell. And \texttt{bibtex}, of course. Works for us.
+
+%-------------------------------------------------------------------------------
+\section*{Template: Acknowledgments}
+%-------------------------------------------------------------------------------
+
+The USENIX latex style is old and very tired, which is why
+there's no \textbackslash{}acks command for you to use when
+acknowledging. Sorry.
+
+%-------------------------------------------------------------------------------
+\section*{Template: Availability}
+%-------------------------------------------------------------------------------
+
+USENIX program committees give extra points to submissions that are
+backed by artifacts that are publicly available. If you made your code
+or data available, it's worth mentioning this fact in a dedicated
+section.
+
+\fi
+%===============================================================================
+
+%-------------------------------------------------------------------------------
+\bibliographystyle{plain}
+\bibliography{\jobname}
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\end{document}
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+
+%%  LocalWords:  endnotes includegraphics fread ptr nobj noindent
+%%  LocalWords:  pdflatex acks
