@@ -40,9 +40,10 @@
 #       times the sub-chunk refinement Q). Wall time below the coarse solve is combinatorial, not
 #       solver-bound, so a slow run here points at Q having blown up.
 #   "intra fits coarse epoch: ... % of the budget"  -- the phase-3 certificate. The rail NVSwitch
-#       is 1800 GB/s against a 50 GB/s uplink, so this should sit at a small percentage; a number
+#       is 900 GB/s against a 50 GB/s uplink, so this should sit well below 100%; a number
 #       near 100% means the intra fabric is no longer comfortably faster than the outer one.
-#       m grows with the level chunk (36 per coarse epoch at g=1, 288 at g=8), and so does the
+#       m grows with the level chunk (18 per coarse epoch at g=1, 144 at g=8; twice that before the
+#       2026-12-25 move from 1800 to 900 GB/s), and so does the
 #       intra work per band, so the RATIO is what to watch, not the absolute round count.
 #   "fine epoch delta=... x E epochs = T s"  -- REFINEMENT MUST NOT MOVE T (Q halves delta and
 #       doubles E). Their product is the scale-invariance check.

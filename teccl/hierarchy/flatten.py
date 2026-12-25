@@ -140,8 +140,8 @@ def derive_grid(scale: ChunkScale, fine_topology: Topology, coarse_epoch: float,
     m is FLOORED and delta then back-solved as Delta/m, rather than requiring Delta/delta to come
     out whole. The fine grid must divide the coarse epoch exactly -- every band deadline is stated
     in fine epochs -- but nothing requires the natural chunk-crossing time to be the divisor. The
-    old form asserted integrality and passed only because 1800/50 = 36 exactly on both current
-    topologies; it already failed for a coarse FASTEST_LINK epoch (0.0025/delta = 4.5). Flooring
+    old form asserted integrality and passed only because 1800/50 = 36 came out whole on the
+    rail256 topologies of the time (900/50 = 18 since NVLink went per-direction); it already failed for a coarse FASTEST_LINK epoch (0.0025/delta = 4.5). Flooring
     makes delta >= the natural time, so an intra round still fits inside one fine epoch, and it
     keeps m*K*delta == K*Delta exactly, so the network half of the makespan is unrounded.
     """

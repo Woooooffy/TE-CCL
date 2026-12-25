@@ -40,8 +40,13 @@
 //     The knob is C, cables per (CTSW, ATSW) pair: taper = 8/C : 1, so C = 1, 2, 4, 8 gives
 //     8:1, 4:1, 2:1, 1:1. For [L3]'s exact ratio keep C = 1 and change the aggregation cable to
 //     457[Gbps] (8 x 457 = 3656 Gbps against 25600 Gbps of pod downlink = 7.002:1).
-//   * NVSwitch at 1800 GBps per GPU, the same as rail_optimized_256gpu*.topo, not H100's 900 GBps.
-//     NVLink is not the binding cut in this file.
+//   * NVSwitch at 900 GBps per GPU PER DIRECTION (NVLink 5, a B200-class host; DGX B200 also
+//     has 8 x 400G NICs, so the host is a real one), the same as rail_optimized_256gpu*.topo.
+//     The Llama 3 cluster's Grand Teton hosts are H100, whose NVLink 4 is 450 GBps per
+//     direction (900 is H100's two-way sum). NVLink is not the binding cut in this file. Every
+//     `link` here carries its bandwidth EACH WAY (DslTopology sets capacity[i][j] and
+//     capacity[j][i]), so a figure must be per direction; until 2026-12-25 this line said 1800,
+//     B200's two-way sum, which gave each GPU 2x its real NVLink.
 //
 // Port budget (C = cables per CTSW-ATSW pair):
 //   RTSW: 16 down (2 hosts x 8 NICs) + 16 up (4 CTSWs x 4)        = 32 ports, 1:1
@@ -63,7 +68,7 @@ module host() {
     node nvsw type=nvswitch;
     for g in (0, 7) {
         node gpu{g} type=gpu;
-        link gpu{g} nvsw bandwidth=1800[GBps] latency=700[ns];
+        link gpu{g} nvsw bandwidth=900[GBps] latency=700[ns];
     }
 }
 

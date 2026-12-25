@@ -58,8 +58,9 @@ nccl-tests AllReduce bus bandwidth on 8 x H100 saturates near 360 GB/s without N
 of 450), and NVLS runs report ~480 GB/s, which nccl-tests' own issue tracker attributes to the
 busbw formula, not to the link (nccl-tests #312, PR #239). B200 figures (~860-920 GB/s NVLS) are
 from secondary guides only; no primary A100 figure was found. Decided 2026-12-24: new
-topologies use these per-direction spec rates; rail256 and pod256 keep their 1800 GB/s (B200's
-bidirectional number, 2x the per-direction rate) so existing results stay comparable.
+topologies use these per-direction spec rates. Revised 2026-12-25: rail256 and pod256 move from
+1800 GB/s (B200's bidirectional number, 2x the per-direction rate) to 900 GB/s too, and their
+results are regenerated; see teccl/topologies/README.md, "Link rates are per direction".
 
 Sources: NVIDIA DGX B200 / B300 pages, DGX SuperPOD H200 reference architecture ("eight NDR400
 connections per system"), Splitwise Table I, HexiSeq §5.2 (NVLink 450 / 300 GB/s, RDMA 25 GB/s).

@@ -7,8 +7,8 @@
 // bottleneck at these rates).
 //   DGX H100       NVSwitch 450 GB/s per GPU, NIC 400G (50 GB/s)
 //   DGX B200       NVSwitch 900 GB/s per GPU, NIC 400G (50 GB/s)
-// Every rate is PER DIRECTION (each link carries that much each way), unlike rail256's
-// 1800 GB/s NVSwitch, which is B200's bidirectional figure.
+// Every rate is PER DIRECTION (each link carries that much each way), as in rail256 and
+// pod256 (900 GB/s NVSwitch since 2026-12-25; they used B200's two-way 1800 before).
 //
 // NUMBERING. Old hosts first: srv0, srv1 = h100 (GPUs 0-15), srv2, srv3 = b200 (GPUs 16-31).
 // The workloads in the design doc rely on this.
