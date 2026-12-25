@@ -177,6 +177,90 @@ def allgather_subset(num_nodes, participants):
     return build_collective(f'Allgather(n={num_nodes},p={P})', num_nodes, P,
                             precondition, postcondition)
 
+# Collectives built from a chunk LAYOUT (teccl/solvers/demand_layout.py): one base chunk per
+# layout ADDRESS, so blocks may differ in size -- what a variable-size collective (AllToAllV,
+# AllGatherV, ReduceScatterV) needs, where chunk_up() of a per-rank collective cannot express it.
+# The layout's addresses are chosen so that a UNIFORM layout of S chunks per block gives exactly
+# the chunks of alltoall(P).chunk_up(S) / allgather(P).chunk_up(S) / reduce_scatter(P).chunk_up(S)
+# (and of the _subset variants under partial participation): the same addresses, held by the same
+# ranks before and after. The fixed-size collectives are lowered through these builders too.
+#
+# `rank_of` maps a layout rank (a topology node id) to its rank in the collective's rank space of
+# `num_nodes`; a rank no layout rank maps to owns nothing (a relay-only GPU), as in the _subset
+# builders. The layout object only needs kind / ranks / num_labels / block / address /
+# num_addresses, so this file keeps no import of the solver package.
+
+def _layout_name(base, v, num_nodes, layout):
+    P = len(layout.ranks)
+    return f'{base}{"V" if v else ""}(n={num_nodes}' + (f',p={P})' if P < num_nodes else ')')
+
+def _ranks_of(num_nodes, chunks):
+    pre = [set() for _ in range(num_nodes)]
+    post = [set() for _ in range(num_nodes)]
+    for idx, chunk in enumerate(chunks):
+        for r in chunk.precondition:
+            pre[r].add(idx)
+        for r in chunk.postcondition:
+            post[r].add(idx)
+    return [Rank(pre[r], post[r], r) for r in range(num_nodes)]
+
+def from_layout(num_nodes, layout, rank_of, v=False):
+    """A non-combining collective with one chunk per address of `layout` that carries data:
+      AllToAll(V)  chunk k of block (s, t) is held by s and wanted by t (the diagonal block,
+                   t == s, is s's local copy)
+      AllGather(V) chunk k of s's block is held by s and wanted by every rank, s included
+      Gather       chunk k of s's block is held by s and wanted by the root (the root's own block
+                   is its local copy)
+      Broadcast    chunk k of the root's block is held by the root and wanted by every rank; the
+                   other sources' blocks carry nothing and get no chunk, so the addresses are the
+                   root block's -- root_slot * S + k -- exactly what the parsers emit
+    `v` names it a variable-size collective (its <algo coll> differs). Addresses need not be
+    contiguous: ncclize gives buffer slots in sorted-address order."""
+    kind = layout.kind
+    if kind not in ('alltoall', 'allgather', 'gather', 'broadcast'):
+        raise NotImplementedError(f'no layout collective for kind {kind!r}')
+    everyone = frozenset(rank_of[r] for r in layout.ranks)
+    root = rank_of[layout.root] if kind in ('gather', 'broadcast') else None
+    by_address = {}
+    for s in layout.ranks:
+        if kind == 'broadcast' and s != layout.root:
+            continue
+        for label in range(layout.num_labels(s)):
+            t, _k = layout.block(s, label)
+            post = ({rank_of[t]} if kind == 'alltoall' else
+                    {root} if kind == 'gather' else set(everyone))
+            a = layout.address(s, label)
+            if a in by_address:
+                raise ValueError(f'the layout gives address {a} twice')
+            by_address[a] = Chunk({rank_of[s]}, post, a)
+    chunks = [by_address[a] for a in sorted(by_address)]
+    if kind in ('gather', 'broadcast'):
+        name = f'{kind.capitalize()}(n={num_nodes},root={root})'
+    else:
+        name = _layout_name('Alltoall' if kind == 'alltoall' else 'Allgather', v, num_nodes,
+                            layout)
+    return Collective(name, num_nodes, chunks, _ranks_of(num_nodes, chunks))
+
+def reduce_scatter_from_layout(num_nodes, layout, rank_of, v=False):
+    """ReduceScatter(V) over an AllGather-kind `layout`, whose blocks are the SHARDS: chunk k of
+    owner s's shard is one address, at which every rank of the layout contributes one chunk (held
+    by that contributor, wanted by s) -- reduce_scatter(N)'s structure with per-owner shard sizes.
+    Chunks are numbered (address, contributor), so chunk_up() keeps index and address consistent."""
+    if layout.kind != 'allgather':
+        raise ValueError(f'a reduce-scatter layout has one block per shard owner (kind '
+                         f"'allgather'), not {layout.kind!r}")
+    contributors = [rank_of[r] for r in layout.ranks]
+    owner_of = {}
+    for s in layout.ranks:
+        for label in range(layout.num_labels(s)):
+            owner_of[layout.address(s, label)] = rank_of[s]
+    if sorted(owner_of) != list(range(layout.num_addresses())):
+        raise ValueError('the layout does not number its addresses 0..n-1')
+    chunks = [Chunk({c}, {owner_of[a]}, a)
+              for a in range(layout.num_addresses()) for c in contributors]
+    return Collective(_layout_name('ReduceScatter', v, num_nodes, layout), num_nodes, chunks,
+                      _ranks_of(num_nodes, chunks))
+
 # Combining collectives
 
 # Represents a single buffer to reduce

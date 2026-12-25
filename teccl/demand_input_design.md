@@ -664,9 +664,9 @@ Decided 2026-12-24:
 | **P1** (refactor, no behaviour change) | `solve_demand`, `IdentityDemand`, `ChunkPolicy` + `quantize` (exact only), `Topology.set_chunk_bytes`, `_solve_recursive` calls `solve_demand`; delete `gurobi_level_solver`, `demand_override`, `num_chunks = 1`, `set_level_chunk` / `rescale_level` / `level_chunk_units` | T1, T2: every example schedule (flat and hierarchical, LP and MILP, rail / hetero / pod / NestedCluster) produces an identical schedule JSON, or identical objective + XML where Gurobi order differs |
 | **P2** | `DemandLayout`; ALLTOALL / ALLGATHER as uniform layouts (§5.6); delete `_scale_alltoall_num_chunks` and the dst-major branches | T4-T6: every ALLTOALL / ALLGATHER example's XML is byte-identical to before (they keep their own `coll`) |
 | **P3** | v-input: enum, `DemandInput`, generators incl. `moe_expected`, root `ceil`, `12-Demand`, reporting, replay file, MILP dead-slot `ub=0` | T3, T7; flat LP and MILP solve suite patterns 1-10 on mini / star |
-| **P4** | ncclize layout mode, `from_layout`, `coll` fix, `chunkbytes` + sidecar, verify postcondition | T8; the simulator reads `chunkbytes` |
+| **P4** | ncclize layout mode, `from_layout`, `coll` fix, `chunkbytes` + sidecar, verify postcondition (built 2026-12-25, §22; the simulator change is done outside this plan) | T5, T6, T8, T11 |
 | **P5** | Levels: `ceil` + gcd-multiple (MILP per-column fill, LP slack check), `level_chunking` input (built 2026-12-25, §21; the §11 policy sweep is still to run) | T9, T10; §11 policy sweep on HeteroTaperedCluster |
-| **P6** | ALLGATHERV, REDUCE_SCATTERV (built 2026-12-24, §20; ncclize lowering waits for P4) | T11 |
+| **P6** | ALLGATHERV, REDUCE_SCATTERV (built 2026-12-24, §20; lowered by P4, §22) | T11 |
 | **P7** | `source: "identities"` (MoE dedup dispatch = sparse multicast, combine = sparse reduction), explicit buffer index maps in `taccl_ncclize` | a dedup-dispatch example lowers and verifies |
 | **P8** | §17 union demand: `UNION` enum, component parsing, chunk-axis offsets, union layout, per-component report. Needs P2-P4 (P6 for reducing components); independent of P7 | T12-T16 |
 
@@ -1096,7 +1096,7 @@ patterns) and on mini4 uniform / zero; mini4 ramp is 1.11x, one_host 1.50x. The 
 star and 1.3-6x on mini: without copies every receiver costs its own transfer, which the bound does
 not charge.
 
-**Not built.** ncclize lowering of either collective (P4: the layout mode, `parse_reduces` from
+**Not built (P4 has since built the lowering, §22).** ncclize lowering of either collective (P4: the layout mode, `parse_reduces` from
 owner x factor to per-owner shard sizes, a reduce-scatter builder for uneven shards); hierarchical
 v-collectives (P5).
 
@@ -1174,5 +1174,88 @@ finish; its send count matches the base's own second run).
 
 **Not done.** The §11 policy sweep (patterns x policies on HeteroTaperedCluster); padding-aware
 coarse capacity (O9); hierarchical ReduceScatterV (the same path as AllGatherV, untested); ncclize
-lowering (P4).
+lowering (P4, since built: §22).
+
+## 22. As built: P4 (2026-12-25)
+
+ncclize lowers every v-collective, flat and hierarchical, LP and MILP. Branch
+`vcollectives-ncclize`. Two decisions taken with the user on 2026-12-25: every v-collective gets
+its own `coll` name (§7.3 had kept AllGatherV and ReduceScatterV on their base names), and the
+fixed-size collectives move onto the same layout builders, guarded by byte-identical XML. The
+simulator's reading of `chunkbytes` is done outside this plan.
+
+**Reading the layout** (`ncclize/teccl_ncclize.py`). `demand_layout(schedule, name)` returns
+`DemandLayout.from_json(12-Demand.layout).refined(12-Demand.refinement)` for a v-name (and refuses a
+v-name without the section, or the section on a fixed name); `base_collective` maps
+alltoallv / allgatherv / reduce_scatterv to the name the parser decodes as. **§7.1's pseudo-code
+is superseded:** since P2 a source's labels interleave its blocks, and the hierarchical stitch
+writes labels of the refined layout, so a label is looked up in `refined(Q)`, never split as
+`divmod(label, Q)`. All four decoders (`parse_flows`, `parse_flows_lp`, `parse_sends`,
+`parse_reduces`) do the same three things for a v-schedule:
+* the participants are `layout.ranks`, and they join the rank space, so a rank with no traffic at
+  all (an AllToAllV row and column of zeros) keeps its slot instead of shifting every later rank's
+  addresses;
+* a label's taccl address is `layout.address(origin, label)`, as for the fixed collectives since
+  P2 (`parse_reduces` included: it used to compute `owner_rank * S + label`);
+* they return the layout, and a chunk-up factor RELATIVE to it: M (the LP's volume pieces) or 1.
+
+**The collective** (`ncclize/taccl_collectives.py`). `from_layout(num_nodes, layout, rank_of, v)`
+builds one chunk per layout address: held by its source, wanted by its destination (AllToAll; the
+diagonal is a local copy) or by every rank (AllGather, in place). `reduce_scatter_from_layout` gives
+each shard address one chunk per contributor, wanted by the owner, numbered (address, contributor)
+so `chunk_up` keeps index and address consistent. `_build_collective` uses them for every
+collective but Reduce, fixed or not: AllToAll(V), AllGather(V), ReduceScatter(V), and Gather and
+Broadcast (`from_layout` covers both kinds: Gather's chunks are wanted by the root; Broadcast has
+chunks only for the root's block, so its addresses are not contiguous, which ncclize does not need).
+Reduce has no layout -- its single shard is addressed by its label -- and keeps
+`reduce(N, root).chunk_up(S)`. Partial participation needs nothing: a rank outside the layout owns
+nothing, which is what the `_subset` builders did. Gather, Broadcast, Reduce and ReduceScatter(V)
+with partial participation are still refused, as before.
+
+**A bug fixed on the way: Broadcast from a root other than the first participant.** Since P2 every
+parser addressed the root's block at `root_slot x S` (the layout's address), while
+`broadcast(N, root)` held it at 0, so any such schedule failed `check_implements` ("rank 0 does not
+get chunk 0") -- on `main` too; a root-3 Broadcast on mini_2gpu_1nic (participant slot 2) is the
+reproducer. Building Broadcast from the same layout fixes it; root-0 schedules are unchanged.
+
+**The XML** (`ncclize/taccl_ncclize.py`). `coll` matches the v-names first ("AlltoallV" also
+contains "Alltoall"): `alltoallv` with `inplace="0"`, `allgatherv` and `reduce_scatterv` with
+`inplace="1"` (a rank's own block sits in its output at its displacement). `chunkbytes` =
+`unit_bytes / (refinement x M)`, written only for a v-collective; `_attach_demand` also checks that
+`9-Chunk_Size` is `unit_bytes / refinement`. Per-rank `i_chunks` / `o_chunks` follow from the
+addresses with no change to the writer.
+
+**The sidecar** `<xml>.layout.json` (`write_layout_sidecar`, written by the CLI): the collective,
+ranks and their XML ids, `unit_bytes`, refinement, M, `chunk_bytes`, rounding, padding bytes, and
+per rank its send / receive chunks and displacements (AllToAllV) or its block's chunks and the
+blocks' displacements (AllGatherV, ReduceScatterV), with the requested bytes beside them.
+
+**Verification** (`ncclize/verify_ncclize.py`). The reduction executor is factored out
+(`_execute`) and `check_layout(root, layout, rank_of, F)` uses it: it recomputes MPI-style
+displacements from the counts alone -- not from the collective ncclize built, which
+`check_implements` already trusts -- and requires every buffer to be exactly as large as its
+counts, AllToAllV's output slot `rdispl(t, s) + k` at t to hold exactly s's input slot
+`sdispl(s, t) + k`, AllGatherV's output slot `displ(s) + k` at every rank to hold s's input slot k,
+and ReduceScatterV's output slot k at owner s to be seeded from input `displ(s) + k` (that it ends
+with every contribution once stays `check_reduction`'s job). `verify_ncclize` runs it on every
+schedule with a `12-Demand` section, and `check_reduction` on `reduce_scatterv` too.
+
+**Checks.**
+* T5: 275 committed schedule JSONs under 8 MB, lowered by `main` (7ffb7c3) and by this branch: the
+  220 that lower give byte-identical XML, and the other 55 fail with the same error on both.
+* `teccl/ncclize/vcollective_test.py`: [1] T6, the layout builders on uniform layouts equal
+  alltoall / allgather / reduce_scatter (and the `_subset` variants) chunked up, 15 cases; [2] an
+  uneven layout's holders, wanters and buffer order; [3] T8, a skewed AllToAllV with a silent rank,
+  LP (M = 2) and MILP; [4] a skewed AllGatherV, MILP and LP; [5] T11, a skewed ReduceScatterV solved
+  through its dual and reused from the saved AllGatherV, through the reduction checks too; [6] a
+  hierarchical AllToAllV (LP level, gcd x 4, ceil; 2389 XML steps); [7] six committed fixed
+  schedules restated as their v-collective (one chunk per block, refinement Q = S) lower to the same
+  ops -- legacy flows, LP paths, `10-Sends`, `11-Reduces`, partial participation -- which is the
+  only test of Q > 1: no hierarchical v-schedule solved so far refines (the P5 inputs give Q = 1 at
+  units 4, 8 and 16); [8] a root-3 Broadcast lowers. [1] also covers Gather and Broadcast at every
+  root (Broadcast equal up to the root block's address offset).
+
+**Not done.** ReduceScatterV with partial participation (refused, as for ReduceScatter); a
+hierarchical v-schedule with refinement Q > 1 from a real solve (only the restated schedules of
+[7] exercise it).
 

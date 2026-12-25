@@ -31,6 +31,12 @@ import json
 
 
 def generate_xml(schedule_path, hierarchical=False, topology=None):
+    return generate(schedule_path, hierarchical, topology)[0]
+
+
+def generate(schedule_path, hierarchical=False, topology=None):
+    """(xml, algo, schedule): generate_xml's XML plus the taccl Algorithm it was lowered from and
+    the schedule dict -- what check_layout needs to know a variable-size collective's layout."""
     with open(schedule_path) as f:
         schedule = json.load(f)
 
@@ -50,7 +56,7 @@ def generate_xml(schedule_path, hierarchical=False, topology=None):
         warn_epoch_ordering_violations(check_epoch_ordering_feasibility(gpu_epoch_view))
     flow_manifest = []
     # Send pacing is realized inside ncclize from the pacing_gates manifest; no XML post-pass.
-    return ncclize(
+    xml = ncclize(
         algo,
         channel_policy=ChannelPolicy.MatchTopology,
         old_format=True,
@@ -64,6 +70,7 @@ def generate_xml(schedule_path, hierarchical=False, topology=None):
         logging=False,
         fanin_chain_min_cnt=fanin_chain_min_cnt(schedule),   # what the CLI emits by default
     )
+    return xml, algo, schedule
 
 
 def check_depid_deps(root):
@@ -162,22 +169,10 @@ def _slots(buf, off, cnt):
     return [(buf, off + i) for i in range(cnt)]
 
 
-def check_reduction(root):
-    """For a reducing collective (coll reduce_scatter / reduce): run the XML symbolically and check
-    every owner ends with every GPU's contribution EXACTLY ONCE.
-
-    Each input slot (gpu, 'i', off) starts as one token, a <copy> seeds an output slot from it, a
-    send carries a snapshot of its source slots down its (sender, receiver, channel) FIFO, `r`
-    overwrites the destination, `rrc` writes its LOCAL source slots plus the arrival into it (the
-    executor's dst = src + arrival) and a local `re` adds its source slots into it. A recv whose
-    threadblock lists several contributors (recv="2,3", an in-switch reduction) takes the next
-    payload from EACH of their FIFOs and its arrival is their sum -- what the switches computed.
-    Steps run in threadblock order, after their
-    depid step, and a recv after the matching send. At the end, an output slot a copy seeded from
-    input offset k must hold (g, 'i', k) once for every GPU g: in TACCL's reduction layouts every
-    GPU keeps shard address a at the same input offset. Union-based check_implements proves
-    coverage; this proves no contribution is counted twice. Also reports a deadlock (no order runs
-    every step)."""
+def _execute(root):
+    """Run the XML symbolically (see check_reduction): returns (state, expect, ranks, errors), with
+    state[(gpu, buffer, offset)] the Counter of input tokens a slot ends with, and expect the
+    output slots a <copy> seeded, mapped to the input offset they were seeded from."""
     gpus = root.findall('gpu')
     state, steps, done, ptr = {}, {}, set(), {}
     expect = {}
@@ -243,6 +238,26 @@ def check_reduction(root):
     if stuck:
         errors.append(f'{len(stuck)} threadblock(s) never finish (deadlock or a recv with no '
                       f'matching send), e.g. (gpu, tb, step) {stuck[:4]}')
+    return state, expect, ranks, errors
+
+
+def check_reduction(root):
+    """For a reducing collective (coll reduce_scatter / reduce): run the XML symbolically and check
+    every owner ends with every GPU's contribution EXACTLY ONCE.
+
+    Each input slot (gpu, 'i', off) starts as one token, a <copy> seeds an output slot from it, a
+    send carries a snapshot of its source slots down its (sender, receiver, channel) FIFO, `r`
+    overwrites the destination, `rrc` writes its LOCAL source slots plus the arrival into it (the
+    executor's dst = src + arrival) and a local `re` adds its source slots into it. A recv whose
+    threadblock lists several contributors (recv="2,3", an in-switch reduction) takes the next
+    payload from EACH of their FIFOs and its arrival is their sum -- what the switches computed.
+    Steps run in threadblock order, after their
+    depid step, and a recv after the matching send. At the end, an output slot a copy seeded from
+    input offset k must hold (g, 'i', k) once for every GPU g: in TACCL's reduction layouts every
+    GPU keeps shard address a at the same input offset. Union-based check_implements proves
+    coverage; this proves no contribution is counted twice. Also reports a deadlock (no order runs
+    every step)."""
+    state, expect, ranks, errors = _execute(root)
     for (gid, b, o), i_off in sorted(expect.items()):
         got = state[(gid, b, o)]
         want = collections.Counter({(r, 'i', i_off): 1 for r in ranks})
@@ -252,6 +267,88 @@ def check_reduction(root):
             errors.append(f'gpu {gid} output {o} (input offset {i_off}): contributions counted '
                           f'twice from {twice}, missing from {missing}')
     return errors
+
+
+def check_layout(root, layout, rank_of, F):
+    """A variable-size collective's data postcondition, from its layout -- not from the collective
+    ncclize built, which check_implements already trusts. `layout` is the schedule's "12-Demand"
+    layout at its labels' resolution (refined by Q), `rank_of` maps its nodes to XML gpu ids, and
+    every layout chunk is F XML chunks. The expected buffers are recomputed here from the counts
+    alone, as MPI's alltoallv / allgatherv / reduce_scatter displacements:
+
+      AllToAllV       rank t's output slot rdispl(t, s) + k holds exactly rank s's input slot
+                      sdispl(s, t) + k, for every s (its own block included) and k < C[s][t]
+      AllGatherV      every rank's output slot displ(s) + k holds exactly rank s's input slot k
+      ReduceScatterV  rank s's output slot k is seeded from input offset displ(s) + k (that the
+                      slot ends with every contribution exactly once is check_reduction's job)
+
+    Every buffer must be exactly as large as its counts, and a GPU outside the layout must hold no
+    collective data."""
+    errors = []
+    kind = layout.kind
+    ranks = list(layout.ranks)
+    counts = [list(row) for row in layout.counts] if kind == 'alltoall' else list(layout.counts)
+    gpu_of = {int(g.get('id')): g for g in root.findall('gpu')}
+    xr = [rank_of[r] for r in ranks]
+    reducing = root.get('coll') in ('reduce_scatter', 'reduce_scatterv')
+
+    def prefix(seq):
+        out, acc = [], 0
+        for c in seq:
+            out.append(acc)
+            acc += c
+        return out
+
+    if kind == 'alltoall':
+        sizes = {xr[i]: (sum(counts[i]) * F, sum(row[i] for row in counts) * F)
+                 for i in range(len(ranks))}
+    else:
+        total = sum(counts) * F
+        sizes = {xr[i]: ((total, counts[i] * F) if reducing else (counts[i] * F, total))
+                 for i in range(len(ranks))}
+    for gid, g in gpu_of.items():
+        want = sizes.get(gid, (0, 0))
+        got = (int(g.get('i_chunks')), int(g.get('o_chunks')))
+        if got != want:
+            errors.append(f'gpu {gid}: buffers (i_chunks, o_chunks) {got}, layout wants {want}')
+    missing = sorted(set(sizes) - set(gpu_of))
+    if missing:
+        errors.append(f'layout rank(s) {missing} have no <gpu> in the XML')
+    if errors:
+        return errors
+
+    state, expect, _ranks, run_errors = _execute(root)
+    errors.extend(run_errors)
+
+    def holds(gid, o_off, src, i_off):
+        got = state.get((gid, 'o', o_off), collections.Counter())
+        want = collections.Counter({(src, 'i', i_off): 1})
+        if got != want:
+            errors.append(f'gpu {gid} output {o_off}: holds {dict(got)}, the layout wants input '
+                          f'{i_off} of gpu {src}')
+
+    if kind == 'alltoall':
+        for i, s in enumerate(xr):
+            sdispl = prefix(c * F for c in counts[i])
+            for j, t in enumerate(xr):
+                rdispl = prefix(row[j] * F for row in counts)
+                for k in range(counts[i][j] * F):
+                    holds(t, rdispl[i] + k, s, sdispl[j] + k)
+    elif reducing:
+        displ = prefix(c * F for c in counts)
+        for i, s in enumerate(xr):
+            for k in range(counts[i] * F):
+                if expect.get((s, 'o', k)) != displ[i] + k:
+                    errors.append(f'gpu {s} output {k} is seeded from input offset '
+                                  f'{expect.get((s, "o", k))}; its shard starts at '
+                                  f'{displ[i]} (+{k})')
+    else:
+        displ = prefix(c * F for c in counts)
+        for i, s in enumerate(xr):
+            for t in xr:
+                for k in range(counts[i] * F):
+                    holds(t, displ[i] + k, s, k)
+    return errors[:50] + ([f'... {len(errors) - 50} more'] if len(errors) > 50 else [])
 
 
 def check_write_races(root):
@@ -323,8 +420,8 @@ def main():
     for schedule_path in schedules:
         name = os.path.basename(schedule_path)
         try:
-            xml_str = generate_xml(schedule_path, hierarchical=args.hierarchical,
-                                   topology=args.topology)
+            xml_str, algo, schedule = generate(schedule_path, hierarchical=args.hierarchical,
+                                               topology=args.topology)
         except Exception as e:
             print(f'[FAIL] {name}: exception during generation: {e}')
             failures += 1
@@ -353,7 +450,17 @@ def main():
             failures += 1
             continue
 
-        if root.get('coll') in ('reduce_scatter', 'reduce'):
+        if '12-Demand' in schedule:
+            errors = check_layout(root, algo.demand_layout, algo.xml_rank_of,
+                                  algo.xml_subdivision)
+            if errors:
+                print(f'[FAIL] {name}: {len(errors)} layout postcondition error(s)')
+                for err in errors[:5]:
+                    print(f'    {err}')
+                failures += 1
+                continue
+
+        if root.get('coll') in ('reduce_scatter', 'reduce', 'reduce_scatterv'):
             errors = check_write_races(root) + check_reduction(root)
             if errors:
                 print(f'[FAIL] {name}: {len(errors)} reduction error(s)')
