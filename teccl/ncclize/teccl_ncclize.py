@@ -1278,8 +1278,20 @@ def parse_reduces(schedule, collective_name, port_qualify=None, gpu_ranks=None, 
 
     rank_map, num_nodes = _rank_space(raw_ids, gpu_ranks, 'parse_reduces')
     switch_rank_map = {raw: idx for idx, raw in enumerate(sorted(switch_raw_ids))}
-    participants = (list(v_layout.ranks) if v_layout is not None
-                     else sorted(owners | contributors))
+    # PARTICIPANTS: not every leg's sender. A passive GPU RELAYS partials (and merges the ones
+    # that meet there) but owns no shard and contributes nothing, so counting it would make the
+    # collective expect a shard and an input from it. The layout says who takes part for a
+    # v-collective, "0-Participants" for any schedule that records it; without either, every
+    # ReduceScatter participant owns a shard, so the owners are the participants. Reduce (one
+    # owner) falls back to owners | contributors, which is exact under full participation.
+    if v_layout is not None:
+        participants = list(v_layout.ranks)
+    elif schedule.get('0-Participants') is not None:
+        participants = sorted(schedule['0-Participants'])
+    elif collective_name == 'reduce_scatter':
+        participants = sorted(owners)
+    else:
+        participants = sorted(owners | contributors)
     root_dense = None
     if collective_name == 'reduce':
         root_raw = schedule.get('0-Root')
@@ -1818,7 +1830,8 @@ def _build_collective(collective_name, num_nodes, root_dense, participants=None,
     TopologyParams.passive_node_indices). When it is a strict subset, the collective is built
     over the participants while the rank space stays the full machine, so GPU ids in the emitted
     XML remain the topology's own indices. participants == every rank reduces exactly to the
-    plain collective, so the ordinary full-participation path is unchanged.
+    plain collective, so the ordinary full-participation path is unchanged. AllToAll(V),
+    AllGather(V) and ReduceScatter(V) have it; Gather, Broadcast and Reduce refuse it.
 
     LAYOUT. AllToAll(V), AllGather(V) and ReduceScatter(V) are built from the chunk `layout` the
     parser decoded the labels with (taccl_collectives.from_layout / reduce_scatter_from_layout):
@@ -1838,12 +1851,16 @@ def _build_collective(collective_name, num_nodes, root_dense, participants=None,
     partial = participants is not None and len(participants) < num_nodes
     if collective_name in ('alltoall', 'allgather'):
         return from_layout(num_nodes, layout, rank_map, v=v)
-    if partial and collective_name not in ('alltoall', 'allgather'):
+    if collective_name == 'reduce_scatter':
+        # Over the layout's participants only; a passive GPU is a data-less rank that relays
+        # (ncclize copies a relay's first partial into scratch, see taccl_ncclize `initialized`).
+        return reduce_scatter_from_layout(num_nodes, layout, rank_map, v=v)
+    if partial:
         raise NotImplementedError(
             f"{collective_name} with partial participation ({len(participants)} of {num_nodes} "
-            f"GPUs contributing) is not implemented; only alltoall and allgather have a "
-            f"participant-subset collective. Re-solve with every GPU participating, or add the "
-            f"subset builder to taccl_collectives.")
+            f"GPUs contributing) is not implemented; only alltoall, allgather and "
+            f"reduce_scatter have a participant-subset collective. Re-solve with every GPU "
+            f"participating, or add the subset builder to taccl_collectives.")
     if collective_name in ('gather', 'broadcast', 'reduce'):
         if root_dense is None:
             raise ValueError(
@@ -1851,8 +1868,6 @@ def _build_collective(collective_name, num_nodes, root_dense, participants=None,
         if collective_name == 'reduce':
             return reduce(num_nodes, root_dense)
         return from_layout(num_nodes, layout, rank_map)
-    if collective_name == 'reduce_scatter':
-        return reduce_scatter_from_layout(num_nodes, layout, rank_map, v=v)
     raise NotImplementedError(
         f"No taccl collective mapping for {collective_name!r}")
 

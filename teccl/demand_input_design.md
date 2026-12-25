@@ -1255,7 +1255,36 @@ schedule with a `12-Demand` section, and `check_reduction` on `reduce_scatterv` 
   units 4, 8 and 16); [8] a root-3 Broadcast lowers. [1] also covers Gather and Broadcast at every
   root (Broadcast equal up to the root block's address offset).
 
-**Not done.** ReduceScatterV with partial participation (refused, as for ReduceScatter); a
-hierarchical v-schedule with refinement Q > 1 from a real solve (only the restated schedules of
-[7] exercise it).
+**Partial participation for ReduceScatter(V), with passive relays (added 2026-12-25).** On an
+idle machine the solver may route partials through a passive GPU and merge the ones that meet there
+(RS is the time-reversed AllGather, whose fan-out at a relay becomes a fan-in). It was refused, and
+lifting the guard alone was not enough:
+* `parse_reduces` took the participants from every leg's sender, so a relay counted as a shard
+  owner and contributor. They now come from the layout, else `"0-Participants"`, else the shard
+  owners (every ReduceScatter participant owns one); Reduce keeps owners | contributors.
+* `_build_collective` builds `reduce_scatter_from_layout` before the partial-participation refusal,
+  which now covers only Gather, Broadcast and Reduce.
+* `taccl_ncclize.ncclize` lowered every reduction reception as `rrc` into the receiver's own
+  partial. A relay has none: its slot is empty scratch, and `rrc` would add the partial to
+  uninitialised memory. It now tracks the initialised slots (inputs, copy-seeded outputs, every slot
+  a reception wrote); the first reception into an empty slot is a plain `r`, and a reception that
+  spans empty and initialised slots is split into runs of one kind (`_split_at_initialized`).
+  Without relays no slot is empty, so the XML is unchanged: the 220 committed schedules that lower
+  are byte-identical to 0d866d0, and the 55 that do not fail the same way.
+* `verify_ncclize`: contributors are the ranks with input, and the executor reports any step that
+  reads a slot nothing has written. It used to read such a slot as zero, which hid exactly this
+  bug: with the relay's `r` turned back into `rrc` it now reports it.
+* Test: `teccl/ncclize/reduce_scatter_partial_test.py`. On a star whose passive hub must relay and
+  merge, and a line whose passive GPU only copies through: ReduceScatter, ReduceScatterV, and
+  ReduceScatterV from the saved AllGatherV, each lowered with and without the topology. A schedule
+  stripped of `"0-Participants"` lowers to the same XML.
+
+Whether relaying through passive GPUs is realistic is a modelling question, outside this fix. It
+is only free when those GPUs are idle. When they run concurrent sibling groups (data-parallel
+groups under 3D parallelism), the honest model is the union demand of §17, not one group with free
+relays.
+
+**Not done.** A hierarchical v-schedule with refinement Q > 1 from a real solve (only the restated
+schedules of [7] exercise it). An in-switch reduction (a merged recv) into an empty relay slot is
+lowered as a merged `r`, but no test produces one.
 

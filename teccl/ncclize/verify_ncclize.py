@@ -191,6 +191,15 @@ def _execute(root):
     ranks = [int(g.get('id')) for g in gpus]
     fifo = collections.defaultdict(collections.deque)
     errors = []
+
+    def unset(gid, tid, st, slots):
+        # A slot no input, copy or reception has written holds garbage on the device; reading it
+        # (a send of it, an rrc or re adding into or from it) is a bug, not a zero.
+        empty = [(b, o) for b, o in slots if (gid, b, o) not in state]
+        if empty:
+            errors.append(f"gpu {gid} tb {tid} step {st.get('s')} ({st.get('type')}): reads "
+                          f"slot(s) {empty[:4]} that nothing has written")
+
     progress = True
     while progress:
         progress = False
@@ -203,8 +212,9 @@ def _execute(root):
                 kind, cnt = st.get('type'), int(st.get('cnt', '1'))
                 chan = tb.get('chan')
                 if kind == 's':
-                    payload = [collections.Counter(state.get((gid, b, o), {}))
-                               for b, o in _slots(st.get('srcbuf'), int(st.get('srcoff')), cnt)]
+                    srcs = _slots(st.get('srcbuf'), int(st.get('srcoff')), cnt)
+                    unset(gid, tid, st, srcs)
+                    payload = [collections.Counter(state.get((gid, b, o), {})) for b, o in srcs]
                     for peer in tb.get('send').split(','):
                         fifo[(gid, int(peer), chan)].append(payload)
                 elif kind in ('r', 'rrc'):
@@ -216,6 +226,8 @@ def _execute(root):
                         part = q.popleft()
                         payload = part if payload is None else [a + b for a, b in zip(payload, part)]
                     srcs = _slots(st.get('srcbuf'), int(st.get('srcoff')), cnt)
+                    if kind == 'rrc':
+                        unset(gid, tid, st, srcs)
                     for (b, o), (sb, so), val in zip(
                             _slots(st.get('dstbuf'), int(st.get('dstoff')), cnt), srcs, payload):
                         if kind == 'r':
@@ -223,9 +235,10 @@ def _execute(root):
                         else:
                             state[(gid, b, o)] = state.get((gid, sb, so), collections.Counter()) + val
                 elif kind == 're':
-                    for (b, o), (sb, so) in zip(
-                            _slots(st.get('dstbuf'), int(st.get('dstoff')), cnt),
-                            _slots(st.get('srcbuf'), int(st.get('srcoff')), cnt)):
+                    dsts = _slots(st.get('dstbuf'), int(st.get('dstoff')), cnt)
+                    srcs = _slots(st.get('srcbuf'), int(st.get('srcoff')), cnt)
+                    unset(gid, tid, st, dsts + srcs)
+                    for (b, o), (sb, so) in zip(dsts, srcs):
                         state[(gid, b, o)] = (state.get((gid, b, o), collections.Counter())
                                               + state.get((gid, sb, so), collections.Counter()))
                 elif kind != 'nop':
@@ -243,7 +256,8 @@ def _execute(root):
 
 def check_reduction(root):
     """For a reducing collective (coll reduce_scatter / reduce): run the XML symbolically and check
-    every owner ends with every GPU's contribution EXACTLY ONCE.
+    every owner ends with every contributing GPU's contribution EXACTLY ONCE, and that no step
+    reads a slot nothing has written (a relay's first partial must be a plain recv, not an rrc).
 
     Each input slot (gpu, 'i', off) starts as one token, a <copy> seeds an output slot from it, a
     send carries a snapshot of its source slots down its (sender, receiver, channel) FIFO, `r`
@@ -258,12 +272,15 @@ def check_reduction(root):
     coverage; this proves no contribution is counted twice. Also reports a deadlock (no order runs
     every step)."""
     state, expect, ranks, errors = _execute(root)
+    # The contributors are the GPUs with input: a data-less rank (a passive GPU, partial
+    # participation) only relays partials, so the sum holds nothing of its own.
+    contributors = [int(g.get('id')) for g in root.findall('gpu') if int(g.get('i_chunks')) > 0]
     for (gid, b, o), i_off in sorted(expect.items()):
         got = state[(gid, b, o)]
-        want = collections.Counter({(r, 'i', i_off): 1 for r in ranks})
+        want = collections.Counter({(r, 'i', i_off): 1 for r in contributors})
         if got != want:
             twice = sorted(t[0] for t, n in got.items() if n > 1)
-            missing = sorted(r for r in ranks if got.get((r, 'i', i_off), 0) == 0)
+            missing = sorted(r for r in contributors if got.get((r, 'i', i_off), 0) == 0)
             errors.append(f'gpu {gid} output {o} (input offset {i_off}): contributions counted '
                           f'twice from {twice}, missing from {missing}')
     return errors

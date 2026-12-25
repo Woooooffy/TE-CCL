@@ -811,7 +811,9 @@ This covers single-leg records, i.e. every record when `reducing = ∅`.
   when the contributor's partial is complete. A multi-leg record (an in-switch merge) raised
   NotImplementedError (8.3). Port-split links raise for reductions (the split reads "7-Flows").
 - `_build_collective` maps `reduce_scatter` / `reduce` to taccl's combining collectives, whose
-  union-based check_implements proves coverage. Partial participation raises.
+  union-based check_implements proves coverage. Partial participation raises. (Lifted for
+  ReduceScatter(V) on 2026-12-25: a passive relay's first partial is a plain recv into scratch;
+  see demand_input_design.md §22.)
 - `taccl_ncclize.ncclize`: a combining collective receives with `rrc`. **Same-step fan-in**: the
   first partial of a shard in a step is received with `rrc` into the accumulator; every further
   one is a plain `r` into a fresh scratch slot, followed in the same threadblock by a local `re`

@@ -315,6 +315,21 @@ def _allocate_channels_max_concurrency(op_sets, logging):
 
     return ops_by_channel
 
+def _split_at_initialized(send, initialized):
+    """A unicast send (src, dst, src_buf, src_off, dst_buf, dst_off, cnt, ...) cut into maximal
+    runs whose destination slots are all in `initialized` or all not; [send] when it is one run."""
+    src, dst, src_buf, src_off, dst_buf, dst_off, cnt = send[:7]
+    rest = send[7:]
+    mask = [(dst, dst_buf, dst_off + i) in initialized for i in range(cnt)]
+    pieces, start = [], 0
+    for i in range(1, cnt + 1):
+        if i == cnt or mask[i] != mask[start]:
+            pieces.append((src, dst, src_buf, src_off + start, dst_buf, dst_off + start,
+                           i - start) + rest)
+            start = i
+    return pieces
+
+
 def _is_relay_link(topology, src, dst):
     if "copies" in topology.name:
         num_copies = topology.name.split(",")[1].strip(")")
@@ -1087,7 +1102,20 @@ def ncclize(algorithm, remap_scratch = None, channel_policy=ChannelPolicy.MatchT
     # dominates. `fanin_chain_min_cnt` picks: a further partial of cnt >= it chains, else (and
     # always when it is None) it goes through scratch. teccl_ncclize.fanin_chain_min_cnt turns
     # a byte threshold into this count.
+    #
+    # A slot a reduction lands in normally already holds the receiver's own partial (its input,
+    # or the output slot a <copy> seeded from it). A RELAY does not: a GPU that contributes
+    # nothing to the shard -- a passive GPU under partial participation -- receives into an
+    # empty scratch slot. Its FIRST reception there is a plain recv (the partial is copied in);
+    # an rrc would add the arrival to uninitialised memory. Later receptions reduce into it as
+    # usual. `initialized` holds the slots that have a value: inputs, copy-seeded outputs, and
+    # every slot a reception has written so far.
     reducing = getattr(algorithm.collective, 'is_combining', False)
+    initialized = set()
+    if reducing:
+        for rank, gpu in gpus.items():
+            initialized.update((rank, 'i', off) for off in gpu.inputs.values())
+            initialized.update((rank, 'o', c.output_offset) for c in gpu.copies)
     for step_idx, step in enumerate(algorithm.steps):
         new_writers = defaultdict(list)
         new_readers = defaultdict(list)
@@ -1187,7 +1215,18 @@ def ncclize(algorithm, remap_scratch = None, channel_policy=ChannelPolicy.MatchT
                         sends.append(send)
         # Perform dependency tracking and create _Op instances
         global is_reduce
-        for send in sends:
+        queue = list(reversed(sends))
+        while queue:
+            send = queue.pop()
+            if reducing and send[0] != 'merge' and len(send) in (8, 9):
+                # A relay's interval can mix slots a partial already reached (earlier in this step
+                # or before) with empty ones; the first need an rrc, the second a plain recv, so
+                # split it into runs of one kind. Only a relay has empty slots, so a schedule
+                # without relays keeps its intervals as they were.
+                pieces = _split_at_initialized(send, initialized)
+                if len(pieces) > 1:
+                    queue.extend(reversed(pieces))
+                    continue
             redop = None
             if send[0] == 'merge':
                 # IN-SWITCH REDUCTION: one send op per contributor (each streams its own partial),
@@ -1237,7 +1276,18 @@ def ncclize(algorithm, remap_scratch = None, channel_policy=ChannelPolicy.MatchT
                 recv_depends = list(dict.fromkeys(d for deps in (readers, writers) for k in write_keys for d in deps[k]))
                 if redop is None and reducing:
                     prior = list(dict.fromkeys(d for k in write_keys for d in step_reductions[k]))
-                    if not prior:
+                    empty = [k not in initialized for k in write_keys]
+                    if any(empty) and not all(empty):
+                        raise NotImplementedError(
+                            f'a reception at gpu {receiver} (step {step_idx}) spans slots that '
+                            f'hold a partial and slots that do not; it would have to be split')
+                    initialized.update(write_keys)
+                    if not prior and all(empty):
+                        # A relay's first partial of this slot: copy it in (see `initialized`).
+                        recv_op = _Op(receiver, recv_peer, step_idx, False, 'r', src_buf, src_off,
+                                      r_buf, r_off, cnt, recv_depends)
+                        writer = recv_op
+                    elif not prior:
                         # The executor's rrc is dst = src + arrival with src a LOCAL buffer, so it
                         # names its own accumulator: dst += arrival. (A plain recv's src fields are
                         # the sender's and mean nothing; here they would overwrite the running sum.)
