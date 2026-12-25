@@ -23,6 +23,10 @@ bound:
       kept through the traffic tier, and reach the same values (within the last tier's MIP gap)
       as the quotient.
   [8] a rung out of time with no schedule (forced) keeps searching instead of giving way.
+  [9] the copying-switch tie-break: rail_optimized_256gpu_dual_plane without its spine tier, b4.
+      (srv+1) and (leafA+1, leafB+1, srv+1) are both regular and fix no link; with switch copies
+      the group that also moves the leaves is kept (each leaf fixed by a subgroup of order 8, not
+      32), without copies (srv+1) as before. Only the group search runs: no model is optimized.
 
 Each model solves in seconds. Run from the repo root (in the teccl env, `source ~/gurobi.sh` first):
     python -m teccl.solvers.equivariance_test
@@ -130,6 +134,76 @@ def _untwisted_rack_group(f):
     assert g is not None and inst.is_automorphism(g)
     elems = [coords.perm(v) for v in equivariance._span([vec], coords.sizes, 64)]
     return inst, g, elems
+
+
+RAIL_TOPO = "teccl/topologies/topology-dsl-frontend/examples/rail_optimized_256gpu_dual_plane.topo"
+RAIL_INPUT = ("teccl/examples/sample_inputs/"
+              "rail_optimized_256gpu_dual_plane_hierarchical_allgather_milp_b4_relay{}.json")
+
+
+def _rail_nospine(copy: bool) -> UserInputParams:
+    """The rail256 b4 input (with or without copies) on the rail topology without its spines."""
+    text = re.sub(r"//[^\n]*", "", open(RAIL_TOPO).read())
+    text, a = re.subn(r"\n\s*for p in \(0, 1\) \{\s*node spineA\{p\} type=switch;"
+                      r"\s*node spineB\{p\} type=switch;\s*\}", "", text)
+    text, b = re.subn(r"\n\s*for l in \(0, 3\) \{\s*for p in \(0, 1\) \{\s*for c in "
+                      r"\(0, 15\) \{(?:[^{}]|\{[a-z]\})*\}\s*\}\s*\}", "", text)
+    assert (a, b) == (1, 1) and "spine" not in text, (a, b)
+    topo = os.path.join(TMP, "rail_nospine.topo")
+    open(topo, "w").write(text)
+    raw = json.load(open(RAIL_INPUT.format("" if copy else "_nocopy")))
+    ui = UserInputParams()
+    for k, v in raw["TopologyParams"].items():
+        setattr(ui.topology, k, v)
+    ui.topology.topo_file = topo
+    for k, v in raw["GurobiParams"].items():
+        setattr(ui.gurobi, k, v)
+    conv = {"objective_type": ObjectiveType, "solution_method": SolutionMethod,
+            "collective": Collective, "formulation": Formulation, "epoch_type": EpochType}
+    for k, v in raw["InstanceParams"].items():
+        setattr(ui.instance, k, conv[k](v) if k in conv else v)
+    ui.instance.hierarchy_side_outputs = False
+    ui.instance.hierarchy_prefix = os.path.join(TMP, "rail_nospine")
+    ui.instance.schedule_output_file = os.path.join(TMP, "rail_nospine_flat.json")
+    return ui
+
+
+def _root_ladder(ui):
+    """The ladder of `ui`'s root MILP level, found before any model is built or optimized."""
+    from teccl.scheduler import TECCLSolver
+    from teccl.solvers.milp_formulation import MILPFormulation
+
+    class Found(Exception):
+        pass
+
+    def encode(f, *args, **kwargs):
+        f.sources = [s for s in f.nodes if f.demand[s].any()]   # as initialize_variables
+        raise Found(equivariance.choose_ladder(f))
+
+    original = MILPFormulation.encode_problem
+    MILPFormulation.encode_problem = encode
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            TECCLSolver(ui).solve()
+    except Found as found:
+        return found.args[0]
+    finally:
+        MILPFormulation.encode_problem = original
+    raise AssertionError("no MILP level was encoded")
+
+
+def test_copy_tie_break_moves_the_leaves():
+    for copy in (True, False):
+        ladder, text = _root_ladder(_rail_nospine(copy))
+        assert ladder and ladder[0].order == 32 and not ladder[0].fixed_links, text
+        moved = re.search(r"\[([^]]*)\]", text).group(1)
+        if copy:
+            assert moved == "leafA+1,leafB+1,srv+1", text
+            assert set(ladder[0].fixed_combining.values()) == {8}, ladder[0].fixed_combining
+        else:
+            assert moved == "srv+1", text
+            assert not ladder[0].fixed_combining
+        print(f"[9] rail without spines, {'copy' if copy else 'no copy'}: [{moved}]")
 
 
 def test_group_and_first_rung():
@@ -272,6 +346,7 @@ def test_timed_out_rung_keeps_searching():
 
 
 if __name__ == "__main__":
+    test_copy_tie_break_moves_the_leaves()
     test_group_and_first_rung()
     test_untwisted_rack_rotation_is_dead()
     test_ladder_falls_back()

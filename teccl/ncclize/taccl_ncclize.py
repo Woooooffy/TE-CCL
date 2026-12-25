@@ -2,7 +2,7 @@
 # Licensed under the MIT License.
 
 from lxml import etree as ET
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field, replace
 import math
 import sys
@@ -327,7 +327,7 @@ def _is_relay_link(topology, src, dst):
     return False
 
 def _allocate_channels_match_topology(op_sets, topology, instances, scale_remote, logging, max_channels=32,
-                                      max_tbs_per_channel=None):
+                                      max_tbs_per_channel=None, max_steps_per_tb=None):
     '''
     Assign each op_set ([send_op, recv_op], or [send_op, recv_1..recv_N] for a multicast) a
     channel, round-robining within each
@@ -376,6 +376,19 @@ def _allocate_channels_match_topology(op_sets, topology, instances, scale_remote
     connections between channels. A schedule whose unbounded numbering already stays within the
     bound gets exactly that numbering (each route's first free channel is then never full); None
     (the default) is no bound.
+
+    max_steps_per_tb asks for enough channels on a route that none of its threadblocks holds more
+    than that many operations. A route's operations are round-robinned over its channels, and one
+    (gpu, direction, peer, channel) is one threadblock whose steps the runtime runs strictly in order,
+    so a route with N operations on one channel is a chain of N steps however early its data is
+    ready. That chain is what bounds a small collective: a GPU forwarding a host's network arrivals to
+    each of its NVLink peers in one threadblock puts 32 (b4) or 64 (half-GB chunks) steps in line,
+    about 1.4 us each in the simulator, against 1 to 7 on any network connection. The extra channels
+    are optional: a route first takes the channels it needs as before, then up to
+    ceil(N / max_steps_per_tb) in all while ids below max_channels are free (and fit
+    max_tbs_per_channel); when they run out it keeps what it has. Both ends see the same round-robin
+    order, so each (peer, channel) FIFO still pairs send k with recv k. None (the default) asks for
+    none, and the numbering is exactly as without it.
     '''
     if len(topology.switches) > 0 and logging:
         print('Warning: Switches in the topology are ignored for the channel policy MatchTopology.')
@@ -416,7 +429,9 @@ def _allocate_channels_match_topology(op_sets, topology, instances, scale_remote
             return True
         return all(peer in tb_peers[(g, s, c)] or len(tb_peers[(g, s, c)]) < max_tbs_per_channel
                    for g, s, peer in tb_keys)
-    for op_set in op_sets:
+
+    def route_of(op_set):
+        """(route, its edges) of one op_set; the route is what owns channels (see above)."""
         send = op_set[0]
         assert send.op_type == 's'
         src = send.gpu
@@ -424,12 +439,15 @@ def _allocate_channels_match_topology(op_sets, topology, instances, scale_remote
             # An in-switch reduction: one send per contributor, ONE recv at the receiver, so the
             # route is (receiver, tree) and its edges are every contributor's to the receiver.
             receiver = send.peer
-            route = (receiver, send.path_key)
-            edges = [(op.gpu, receiver) for op in op_set if op.is_send]
-        else:
-            receivers = send.peer if isinstance(send.peer, tuple) else (send.peer,)
-            route = (src, send.path_key) if isinstance(send.peer, tuple) else (src, send.peer, send.path_key)
-            edges = [(src, r) for r in receivers]
+            return (receiver, send.path_key), [(op.gpu, receiver) for op in op_set if op.is_send]
+        receivers = send.peer if isinstance(send.peer, tuple) else (send.peer,)
+        route = (src, send.path_key) if isinstance(send.peer, tuple) else (src, send.peer, send.path_key)
+        return route, [(src, r) for r in receivers]
+
+    # Operations per route, for max_steps_per_tb: each op_set is one step on each end of its route.
+    route_ops = Counter(route_of(op_set)[0] for op_set in op_sets) if max_steps_per_tb else None
+    for op_set in op_sets:
+        route, edges = route_of(op_set)
         chans = route_chans.get(route)
         if chans is None:
             link = min(replicas(*e) for e in edges)
@@ -437,6 +455,13 @@ def _allocate_channels_match_topology(op_sets, topology, instances, scale_remote
             tb_keys = {(op.gpu, op.is_send, op.peer) for op in op_set}
             chans, c = [], 0
             while len(chans) < link and c < max_channels:
+                if c not in taken and fits(c, tb_keys):
+                    chans.append(c)
+                c += 1
+            # Optional channels beyond the route's own replicas, so that no threadblock of it holds
+            # more than max_steps_per_tb operations; as many as are free, and none is required.
+            want = link if not max_steps_per_tb else max(link, -(-route_ops[route] // max_steps_per_tb))
+            while len(chans) >= link and len(chans) < want and c < max_channels:
                 if c not in taken and fits(c, tb_keys):
                     chans.append(c)
                 c += 1
@@ -809,7 +834,7 @@ def _assert_gates_acyclic(gpus):
                 path.pop()
 
 
-def ncclize(algorithm, remap_scratch = None, channel_policy=ChannelPolicy.MatchTopology, pretty_print = True, old_format=False, use_scratch=False, merge_contiguous=True, instances=1, scale_remote=1, combine_contig=False, aid_IB_contig=False, prefix="", logging=False, flow_path_keys=None, flow_manifest=None, piece_rate=None, send_epoch_manifest=None, pacing_gates=None, max_channels=32, fanin_chain_min_cnt=None, max_tbs_per_channel=None):
+def ncclize(algorithm, remap_scratch = None, channel_policy=ChannelPolicy.MatchTopology, pretty_print = True, old_format=False, use_scratch=False, merge_contiguous=True, instances=1, scale_remote=1, combine_contig=False, aid_IB_contig=False, prefix="", logging=False, flow_path_keys=None, flow_manifest=None, piece_rate=None, send_epoch_manifest=None, pacing_gates=None, max_channels=32, fanin_chain_min_cnt=None, max_tbs_per_channel=None, max_steps_per_tb=None):
     '''
     Generate the XML format used by the NCCL SCCL backend.
 
@@ -839,6 +864,10 @@ def ncclize(algorithm, remap_scratch = None, channel_policy=ChannelPolicy.MatchT
     channel_policy=MatchTopology (MSCCL_MAX_NUM_THREAD_BLOCKS_PER_CHANNEL of the target runtime);
     routes that would overfill a channel move to the next one. None is no cap; a schedule under the
     cap is numbered exactly as without one. See _allocate_channels_match_topology().
+
+    max_steps_per_tb spreads a route over enough channels, while free ids last, that none of its
+    threadblocks holds more than that many operations (the chain a threadblock runs in order bounds a
+    small collective's time). None keeps one channel per link, as before.
 
     piece_rate is the physical transmission rate (GB/s) of ONE piece; an op of cnt pieces emits cnt * piece_rate.
     It may be a scalar (pace every op identically -- the flat, single-level case) or a dict keyed like
@@ -1407,7 +1436,7 @@ def ncclize(algorithm, remap_scratch = None, channel_policy=ChannelPolicy.MatchT
         ops_by_channel = _allocate_channels_max_concurrency(op_sets, logging)
     elif channel_policy == ChannelPolicy.MatchTopology:
         ops_by_channel = _allocate_channels_match_topology(op_sets, algorithm.topology, instances, scale_remote, logging, max_channels,
-                                                            max_tbs_per_channel)
+                                                            max_tbs_per_channel, max_steps_per_tb)
     else:
         assert False, 'Unhandled channel policy'
 

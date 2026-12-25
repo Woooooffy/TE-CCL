@@ -89,6 +89,7 @@ class Group:
     order: int
     chunk_maps: List[Dict[int, Dict[int, int]]]   # per generator: source -> {chunk -> image chunk}
     fixed_links: Dict[Tuple[int, int], int] = field(default_factory=dict)  # link -> |Stab| > 1
+    fixed_combining: Dict[int, int] = field(default_factory=dict)  # copy/reduce switch -> |Stab| > 1
 
     def describe(self) -> str:
         text = f"order {self.order}, {len(self.gens)} generator(s)"
@@ -98,6 +99,10 @@ class Group:
                      f"{'/'.join(map(str, sizes))}")
         else:
             text += ", no link fixed"
+        if self.fixed_combining:
+            sizes = sorted(set(self.fixed_combining.values()))
+            text += (f", {len(self.fixed_combining)} copying switch(es) fixed by a subgroup of "
+                     f"order {'/'.join(map(str, sizes))}")
         return text
 
 
@@ -121,6 +126,7 @@ class _Instance:
         copies = set(getattr(f, "copy_switches", ()) or ())
         reduces = set(getattr(f, "reducing_switches", ()) or ())
         sources = set(self.sources)
+        self.combining = sorted(copies | reduces)
 
         # Volume per (source, destination), summed over chunks: chunks asked for in the MILP's 0/1
         # tensor, units of demand in the LP's weighted slot.
@@ -217,6 +223,26 @@ def _admissible(inst: _Instance, fixes: List[Optional[np.ndarray]], fluid: bool 
             return None
         fixed[link] = stab
     return fixed
+
+
+def _combining_stabs(inst: _Instance, perms: List[Perm]) -> Dict[int, int]:
+    """|Stab| > 1 of every copying or reducing switch, in the group whose elements are `perms`.
+
+    Time is not permuted, so the sources in one Stab(v)-orbit use switch v in the same epochs: a
+    copy (or reduction) through v by one is made by all |Stab(v)| of them at once, on the same
+    switch's ports. Links never see it -- every host link of v moves when the hosts do -- so
+    _admissible passes both groups, but the copies of a group that fixes every leaf all land on
+    the same leaf at the same time: rail_optimized_256gpu_dual_plane without its spines, (srv+1)
+    fixing the 8 leaves, left the b4 switch_chain tier at 1984 sends, no copy at all, proved
+    optimal for that restriction (34207380); the full fabric's (leafA+1, leafB+1, srv+1), forced
+    by its spine cables, found 512. Among equally large groups with as few fixed links, the one
+    with the smaller sum of (|Stab| - 1) over these switches is kept (choose_ladder)."""
+    if not inst.combining:
+        return {}
+    image = np.array(perms)                       # elements x nodes
+    v = np.array(inst.combining)
+    stabs = (image[:, v] == v).sum(axis=0)
+    return {int(n): int(k) for n, k in zip(v, stabs) if k > 1}
 
 
 def node_paths(topology) -> Optional[List[Tuple[str, ...]]]:
@@ -343,8 +369,10 @@ def choose_ladder(f, fluid: bool = False) -> Tuple[List[Group], str]:
        of the instance (_Instance.is_automorphism, chunk maps) is a candidate. They form an
        abelian group, small on our topologies (pod_tapered_256gpu coarse: 4*4*2*4*2 = 256).
     2. A depth-first search for the largest subgroup that is free on the sources and lossless on
-       every link (_admissible), stopping at a regular one (order = number of sources); among
-       equally large groups the one with the fewest links fixed by a subgroup is kept.
+       every link (_admissible), stopping at a regular one (order = number of sources) that
+       fixes no link and no copying switch; among equally large groups the one with the fewest
+       links fixed by a subgroup is kept, and among those the one that fixes the copying and
+       reducing switches least (_combining_stabs).
     The ladder is the chain spanned by the first k generators of that group, largest first.
     `fluid` (the LP, fluid_group): links may be fixed (_admissible), and chunk maps are not built --
     the LP reads the demand summed over chunks, which is_automorphism checks."""
@@ -412,13 +440,21 @@ def choose_ladder(f, fluid: bool = False) -> Tuple[List[Group], str]:
             # full-order groups, so it also tries shifts that fix fewer links first.
             rank[vec] = (-len(cyc), len(fixed) if fluid else 0, vec)
     cands.sort(key=rank.get)
-    best = [((), [()], 0)]            # (generators, elements, fixed-link count)
+    best = [((), [()], (0, 0))]       # (generators, elements, score)
     seen = set()
     regular = [0]                     # groups of full order scored so far
 
+    scores: Dict[frozenset, Optional[Tuple[int, int]]] = {}
+
     def score(elems):
-        fixed = admissible(elems)
-        return None if fixed is None else len(fixed)
+        """(links fixed by a subgroup, sum of |Stab| - 1 over the copying switches), or None."""
+        key = frozenset(elems)
+        if key not in scores:
+            fixed = admissible(elems)
+            scores[key] = None if fixed is None else (
+                len(fixed),
+                sum(k - 1 for k in _combining_stabs(inst, [perm_of(v) for v in elems]).values()))
+        return scores[key]
 
     def grow(gens, elems) -> bool:
         key = frozenset(elems)
@@ -431,7 +467,7 @@ def choose_ladder(f, fluid: bool = False) -> Tuple[List[Group], str]:
             best[0] = (tuple(gens), elems, score(elems))
         if len(elems) == limit:
             regular[0] += 1
-            return best[0][2] == 0 or (fluid and regular[0] >= MAX_REGULAR)
+            return best[0][2] == (0, 0) or (fluid and regular[0] >= MAX_REGULAR)
         if time.time() > deadline:
             return False
         have = set(elems)
@@ -461,7 +497,8 @@ def choose_ladder(f, fluid: bool = False) -> Tuple[List[Group], str]:
         elems = _span(gens[:k], sizes, limit)
         ladder.append(Group(gens=[perm_of(v) for v in gens[:k]], order=len(elems),
                             chunk_maps=[maps[v] for v in gens[:k]],
-                            fixed_links=admissible(elems) or {}))
+                            fixed_links=admissible(elems) or {},
+                            fixed_combining=_combining_stabs(inst, [perm_of(v) for v in elems])))
         if len(ladder) == MAX_RUNGS:
             break
     shifts = "; ".join(",".join(f"{'.'.join(d)}+{o}" for d, o in zip(coords.dims, v) if o)
