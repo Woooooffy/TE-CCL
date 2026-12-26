@@ -17,10 +17,11 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
 from teccl.input_data import TopologyParams                                  # noqa: E402
-from teccl.ncclize.port_split import (Flow, FlowLoad, Piece, SubFlow,        # noqa: E402
+from teccl.ncclize.port_split import (Flow, FlowLoad, Piece, RepairedLink, SubFlow,  # noqa: E402
                                       TreeFlow, assign_ports, assert_port_capacity, flow_loads,
                                       occupancy_grid, port_loads, unqualify_path_key,
-                                      _NotWhole, _pack_link, _spread_link, _sweep, _tree_links)
+                                      _extra_ports, _NotWhole, _pack_link, _rejoin_flows,
+                                      _spread_link, _start_order, _sweep, _tree_links)
 from teccl.topologies.dual_plane_hetero_cluster import (                    # noqa: E402
     DualPlaneHeteroCluster)
 from teccl.topologies.two_pod_rail import (TwoPodRail, TwoPodRailHostBound,  # noqa: E402
@@ -288,11 +289,12 @@ def test_indivisible_piece_is_refused():
     raise AssertionError("expected an over-capacity piece to be refused")
 
 
-def test_greedy_exhaustion_is_named_as_such():
-    """The other refusal: the piece fits a port in principle, but no residual is left.
+def test_overloaded_link_is_named_as_such():
+    """The other refusal: every piece fits a port, but the link as a whole is over.
 
-    Same exception shape, completely different cause -- the greedy packing spent the room, and
-    the instance may well be feasible. Merging the two sends the reader to the wrong place.
+    The pieces fit no assignment because the schedule asks the link for more than its ports carry
+    together, which is the solve's fault, not the split's. It must not be reported as an
+    indivisible piece, which blames the topology.
     """
     pc, cap = fixed({(10, 11): 2}, {(10, 11): 100.0})       # 50 per port
     flows = [at(Flow(1, (10,), 11), {0: 50.0}), at(Flow(2, (10,), 11), {0: 50.0}),
@@ -300,11 +302,138 @@ def test_greedy_exhaustion_is_named_as_such():
     try:
         assign_ports(flows, pc, cap)
     except AssertionError as e:
-        assert 'greedy packing failed' in str(e), e
+        assert 'overloads the link itself' in str(e), e
         assert 'nothing left' not in str(e), "must not be reported as an indivisible piece"
-        ok("greedy exhaustion is reported as such, not as an over-capacity piece")
+        ok("an overloaded link is reported as such, not as an over-capacity piece")
         return
-    raise AssertionError("expected the third flow to find no residual")
+    raise AssertionError("expected the link to be refused as overloaded")
+
+
+def spans(flow, span, rate=1.0, chunk=0):
+    """A FlowLoad with ONE piece holding `rate` over `span` (consecutive grid epochs)."""
+    return FlowLoad(flow, (Piece(flow.src, chunk, span[0], rate, tuple(span)),))
+
+
+def test_staggered_spans_are_repaired():
+    """Spans that overlap without starting together: the greedy strands a piece, the repair fits
+    every one.
+
+    Two ports of one piece each. In name order the packing puts 1 (epochs 3-5) and 2 (0-1) on
+    port 0, 3 (0-2) on port 1, and then 4 (2-3) finds port 0 busy in epoch 3 and port 1 in epoch
+    2, though the link never holds more than two pieces: 2 and 4 on one port, 3 and 1 on the
+    other. That is the pattern a left-shifted ReduceScatter produces on every multi-port link.
+    """
+    link = (10, 11)
+    pc, cap = fixed({link: 2}, {link: 2.0})                 # 1 per port
+    flows = [spans(Flow(1, (10,), 11), (3, 4, 5)), spans(Flow(2, (10,), 11), (0, 1)),
+             spans(Flow(3, (10,), 11), (0, 1, 2)), spans(Flow(4, (10,), 11), (2, 3))]
+    a = assign_ports(flows, pc, cap)
+    assert a.repaired_links == {link: RepairedLink(0, 0, True)}, a.repaired_links
+    assert_port_capacity(flows, a, pc, cap)
+    port = {fl.flow.src: ports_of(a, fl, link) for fl in flows}
+    assert port[2] == port[4] and port[1] == port[3] and port[1] != port[2], port
+    assert (link, 1) in a.combos
+    ok("staggered spans the greedy cannot place are repaired, every flow whole")
+
+
+def test_repair_covers_every_depth():
+    """A link reached at two depths is repaired over BOTH.
+
+    Flows 1-3 cross 10->11 as their second hop and are placed first, whole and without any help
+    (checked below); flow 4 crosses it as its third. Whatever ports 2 (epochs 0-1) and 3 (3-5)
+    took, 4 (1-3) needs a port free in epochs 1 and 3, which only 2 and 3 sharing one port leaves.
+    Repairing the deeper depth alone, against what the first left, cannot move 2 or 3.
+    """
+    link = (10, 11)
+    pc, cap = fixed({link: 2}, {link: 2.0})                 # 1 per port
+    shallow = [spans(Flow(1, (10,), 11), (0,)), spans(Flow(2, (10,), 11), (0, 1)),
+               spans(Flow(3, (10,), 11), (3, 4, 5))]
+    assert assign_ports(shallow, pc, cap).repaired_links == {}
+    flows = shallow + [spans(Flow(4, (9, 10), 11), (1, 2, 3))]
+    a = assign_ports(flows, pc, cap)
+    assert set(a.repaired_links) == {link}, a.repaired_links
+    port = {fl.flow.src: ports_of(a, fl, link) for fl in flows}
+    assert port[2] == port[3] and port[1] == port[4] and port[1] != port[2], port
+    assert_port_capacity(flows, a, pc, cap)
+    assert all(len(a.subflows[fl.flow]) == 1 for fl in flows)
+    assert {d for (l, d) in a.combos if l == link} == {1, 2}, a.combos
+    ok("a link reached at two depths is repaired over both")
+
+
+def staggered(*pieces):
+    """FlowLoads of one hop into 10->11 from (flow, first epoch, last epoch, rate) pieces."""
+    by = collections.defaultdict(list)
+    for i, (f, a, b, r) in enumerate(pieces):
+        by[f].append(Piece(f, i, a, float(r), tuple(range(a, b + 1))))
+    return [FlowLoad(Flow(f, (10,), 11), tuple(ps)) for f, ps in sorted(by.items())]
+
+
+def test_rejoin_undoes_a_split_start_order_made():
+    """Start order cannot see that taking a port now pushes a later piece of another flow off it.
+
+    Two ports of one piece each. Flow 1 sends in epochs 0-1 and 3-4, flow 2 in 0-1, flow 3 in 2-3.
+    Flow 3 finds both ports free and takes port 0, so flow 1's second piece must go to port 1.
+    Flow 3 on port 1 keeps flow 1 whole.
+    """
+    paced = [(0, Piece(1, 0, 0, 1.0, (0, 1))), (0, Piece(1, 1, 3, 1.0, (3, 4))),
+             (1, Piece(2, 0, 0, 1.0, (0, 1))), (2, Piece(3, 0, 2, 1.0, (2, 3)))]
+    first = _start_order(paced, 2, 1.0, 1e-6)
+    assert first == [0, 1, 1, 0] and _extra_ports(paced, first) == 1, first
+    port = _rejoin_flows(paced, first, 2, 1.0, 1e-6)
+    assert _extra_ports(paced, port) == 0 and port[0] == port[1] != port[2] == port[3], port
+    ok("rejoining two ports keeps whole a flow that start order split")
+
+
+def test_repair_keeps_start_order_when_no_solve_answers():
+    """Rejoining only ever improves a valid assignment: if no solve answers, start order's stands.
+
+    A real repair through assign_ports: start order uses 2 extra ports and rejoining saves one. It
+    is not known to be the fewest possible, and says so. Two runs give the same ports.
+    """
+    import teccl.small_mip as small_mip
+    link = (10, 11)
+    pc, cap = fixed({link: 2}, {link: 2.0})
+    flows = staggered((1, 3, 5, 1), (2, 3, 4, 1), (2, 6, 7, 1), (3, 1, 1, 1), (3, 5, 6, 1))
+    a = assign_ports(flows, pc, cap)
+    assert a.repaired_links == {link: RepairedLink(1, 1, False)}, a.repaired_links
+    assert_port_capacity(flows, a, pc, cap)
+    assert assign_ports(flows, pc, cap).by_piece == a.by_piece, "same input, different ports"
+    real = small_mip.solve_mip
+    small_mip.solve_mip = lambda *args, **kw: (None, "no solution within the work limit")
+    try:
+        b = assign_ports(flows, pc, cap)
+    finally:
+        small_mip.solve_mip = real
+    assert b.repaired_links == {link: RepairedLink(2, 2, False)}, b.repaired_links
+    assert_port_capacity(flows, b, pc, cap)
+    ok("with no answer from the solver the start-order assignment stands")
+
+
+def test_unequal_rates_reach_the_whole_link_solve():
+    """With unequal rates start order can strand a piece too; all ports are then solved at once."""
+    link = (10, 11)
+    pc, cap = fixed({link: 2}, {link: 8.0})                 # 4 per port
+    flows = staggered((3, 5, 6, 3), (1, 5, 6, 2), (1, 5, 7, 1), (2, 6, 6, 2))
+    paced = [(f, p) for f, fl in enumerate(flows) for p in fl.pieces]
+    assert _start_order(paced, 2, 4.0, 1e-6) is None
+    a = assign_ports(flows, pc, cap)
+    assert a.repaired_links == {link: RepairedLink(1, 1, True)}, a.repaired_links
+    assert_port_capacity(flows, a, pc, cap)
+    ok("unequal rates start order cannot place are solved over all ports")
+
+
+def test_no_whole_assignment_is_refused():
+    """The link holds the load in aggregate, but no assignment of whole pieces to ports does:
+    three pieces of 30 on two ports of 50 put two on one port. Refused, and said why."""
+    pc, cap = fixed({(10, 11): 2}, {(10, 11): 100.0})
+    flows = [at(Flow(k, (10,), 11), {0: 30.0}) for k in (1, 2, 3)]
+    try:
+        assign_ports(flows, pc, cap)
+    except AssertionError as e:
+        assert 'no assignment of whole pieces' in str(e), e
+        ok("a load no whole-piece assignment can carry is refused as such")
+        return
+    raise AssertionError("expected three 30s on two ports of 50 to be refused")
 
 
 def test_hairpin_is_rejected():
@@ -829,7 +958,7 @@ def test_multicast_is_one_load_per_tree_link():
 def test_tree_takes_one_cable_per_link():
     """A tree across a bundle gets ONE cable for each of its links: the branches that share the
     bundle share its cable, since a switch copies after it. Two trees in one epoch spread over the
-    two cables; a third has no room left and is refused, as a unicast piece would be."""
+    two cables; a third overloads the bundle and is refused, as unicast pieces would be."""
     build = _qualifier()
     if build is None:
         return
@@ -844,7 +973,7 @@ def test_tree_takes_one_cable_per_link():
     try:
         build(_tree_schedule(a, b, c), _BundleStub(), lp_format=False)
     except AssertionError as e:
-        assert "cannot be placed" in str(e) and "tree" in str(e), e
+        assert "overloads the link itself" in str(e) and "tree 3->10" in str(e), e
     else:
         raise AssertionError("three trees at 50 on two 50 cables were accepted")
     try:
@@ -965,7 +1094,13 @@ def main():
     test_vector_not_scalar()
     test_sub_flows_become_distinct_routes()
     test_indivisible_piece_is_refused()
-    test_greedy_exhaustion_is_named_as_such()
+    test_overloaded_link_is_named_as_such()
+    test_staggered_spans_are_repaired()
+    test_repair_covers_every_depth()
+    test_rejoin_undoes_a_split_start_order_made()
+    test_repair_keeps_start_order_when_no_solve_answers()
+    test_unequal_rates_reach_the_whole_link_solve()
+    test_no_whole_assignment_is_refused()
     test_hairpin_is_rejected()
     print(" topology")
     test_topology_ports_do_not_touch_the_solve()

@@ -1,0 +1,92 @@
+"""One small mixed-integer program, solved by Gurobi when it can and by HiGHS (scipy) otherwise.
+
+For the post-solve helpers that need an exact answer to a problem of a few thousand variables: the
+per-cell placement in teccl/hierarchy/milp_routing.py and the per-link cable assignment in
+teccl/ncclize/port_split.py. Neither needs the solver's other features, and neither may require a
+Gurobi licence to run: a size-limited licence caps a model at 2000 variables, and a machine with no
+gurobipy still has scipy.
+"""
+import logging
+from typing import Optional, Tuple
+
+import numpy as np
+
+logger = logging.getLogger(__name__)
+
+
+# What solve_mip reports when it stopped at `limit` with a solution it has not proven optimal.
+NOT_PROVEN = "stopped at the work limit, not proven optimal"
+
+
+def solve_mip(cost: np.ndarray, A, lb: np.ndarray, ub: np.ndarray, integer: np.ndarray,
+              upper: np.ndarray, name: str = "mip",
+              limit: Optional[float] = None) -> Tuple[Optional[np.ndarray], str]:
+    """min cost.x  s.t.  lb <= A x <= ub,  0 <= x <= upper,  x[integer] integral.
+
+    Returns (x, "") at an optimum, (None, why) when there is none. With `limit`, the search stops
+    after that much work and returns its best solution as (x, NOT_PROVEN), or (None, why) if it
+    found none. Gurobi counts the limit in work units, which are deterministic (about a second
+    each), so a limited run gives the same answer on every machine; HiGHS counts seconds.
+
+    Gurobi first, HiGHS when gurobipy cannot solve it -- not installed, or a size-limited licence.
+    The choice is about speed, not answers: both prove the same optimum, but HiGHS can branch for
+    far longer on the same model (the placement MIP: 32 hosts of pod256 in series took 10 s with
+    Gurobi on one thread and 200 s with HiGHS). Tied optima may differ between the two.
+    """
+    try:
+        import gurobipy as gp
+        from gurobipy import GRB
+        from teccl.gurobi_env import get_gurobi_env
+        model = gp.Model(name, env=get_gurobi_env())
+    except Exception as err:                         # no gurobipy, or no licence at all
+        logger.debug("%s: Gurobi unavailable (%s), using HiGHS", name, err)
+        return _solve_highs(cost, A, lb, ub, integer, upper, limit)
+    try:
+        model.Params.OutputFlag = 0                  # the model only: the shared env keeps its log
+        model.Params.Threads = 1
+        if limit is not None:
+            model.Params.WorkLimit = limit
+        x = model.addMVar(A.shape[1], lb=0.0, ub=upper,
+                          vtype=np.where(integer, GRB.INTEGER, GRB.CONTINUOUS), obj=cost)
+        eq = lb == ub
+        lo = np.isfinite(lb) & ~eq
+        hi = np.isfinite(ub) & ~eq
+        if eq.any():
+            model.addConstr(A[eq] @ x == lb[eq])
+        if lo.any():
+            model.addConstr(A[lo] @ x >= lb[lo])
+        if hi.any():
+            model.addConstr(A[hi] @ x <= ub[hi])
+        model.optimize()
+        limited = model.Status == GRB.WORK_LIMIT
+        if model.Status == GRB.OPTIMAL or (limited and model.SolCount > 0):
+            # Gurobi calls a value integral within IntFeasTol (1e-5), HiGHS within 1e-6, and the
+            # callers check 1e-6: snap what Gurobi accepted, so only a real fraction trips them.
+            xv = np.array(x.X)
+            snap = integer & (np.abs(xv - np.round(xv)) <= model.Params.IntFeasTol)
+            xv[snap] = np.round(xv[snap])
+            return xv, (NOT_PROVEN if limited else "")
+        if limited:
+            return None, f"Gurobi found no solution within the work limit {limit:g}"
+        if model.Status in (GRB.INFEASIBLE, GRB.INF_OR_UNBD, GRB.UNBOUNDED):
+            return None, f"Gurobi status {model.Status}"
+        logger.debug("%s: Gurobi ended with status %d, retrying with HiGHS", name, model.Status)
+    except gp.GurobiError as err:                    # e.g. 10010, size-limited licence
+        logger.debug("%s: Gurobi refused (%s), using HiGHS", name, err)
+    finally:
+        model.dispose()
+    return _solve_highs(cost, A, lb, ub, integer, upper, limit)
+
+
+def _solve_highs(cost, A, lb, ub, integer, upper,
+                 limit: Optional[float] = None) -> Tuple[Optional[np.ndarray], str]:
+    from scipy.optimize import Bounds, LinearConstraint, milp
+    res = milp(cost, constraints=LinearConstraint(A, lb, ub),
+               integrality=integer.astype(int), bounds=Bounds(0, upper),
+               options={} if limit is None else {"time_limit": limit})
+    if res.success:
+        return res.x, ""
+    if limit is not None and res.status == 1:            # the time limit
+        return ((res.x, NOT_PROVEN) if res.x is not None else
+                (None, f"HiGHS found no solution within {limit:g} s"))
+    return None, res.message

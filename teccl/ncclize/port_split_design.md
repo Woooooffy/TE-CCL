@@ -113,8 +113,10 @@ available within a pass. Capacity stays hard-enforced (residuals carry forward),
 packing is greedier. Measured on `two_pod_rail_hostbound_allgather_fast_epoch_flat.json`: 16 of
 80 links are used at more than one hop index (all `leaf->GPU`, at hops 1 and 3 -- intra-pod vs
 cross-pod delivery), and all 16 are single-port, so nothing there carries a decision. All 8
-links that would be split are single-hop-index. The incremental case is reachable but untested
-here; `HeteroTaperedCluster` is where it would first bite.
+links that would be split are single-hop-index. It first bit on pod256 (2026-12-20): CTSW->RTSW
+295->288 is hop 2 of an in-pod path and hop 4 of a cross-pod one, and a left-shifted
+ReduceScatter left no port free for a deeper piece. A link the packing cannot place is now
+repaired over all its depths at once (section 5.1).
 
 **Trees** (multicast sends and in-switch reductions) are one transmission each, so a tree is ONE
 route (`TreeFlow`, its set of links) and gets one cable per LINK: branches that share a link share
@@ -257,16 +259,90 @@ program has to name the wire the bytes actually cross.
 a partitioned flow rather than returning a representative. The piece address SELECTS a subflow;
 it is never part of the key.
 
-At tier 3 a single piece can still fail to place, and the two reasons are told apart rather than
-merged, because they send the reader to different places:
-
-* the piece alone exceeds every port -- nothing left to divide, so the TOPOLOGY cannot carry
-  this schedule;
-* every port's residual is spent by earlier placements -- the GREEDY packing failed, and the
-  aggregate may still fit.
+At tier 3 a single piece can still fail to place: every port's residual is spent by earlier
+placements. That is the GREEDY failing, not the instance, and it is common once sends overlap
+without starting together, as a left-shifted schedule's do (section 5.1). The link is then
+assigned again on its own (`_repair_link`).
 
 Neither inflates the makespan silently. Accepting an extra subflow costs one channel against a
 cap of 32; accepting an overloaded port costs the makespan.
+
+### 5.1 Repairing a link the packing cannot place (2026-12-26)
+
+**Why the greedy fails.** A piece holds one port for its whole span. When spans overlap without
+starting together, the room left on the ports does not line up: on pod256 a piece spanning
+epochs 604-747 found only port 3 free in 604-745 and port 3 full in 747, with the link exactly
+full (200 of 200) but never over. Unshifted, every network send starts at one phase of the band
+and spans either coincide or are disjoint, which any order packs. The left shift spreads them over
+4 phases.
+
+**What is repaired.** A port binds only on its own link, so the links are independent problems; the
+sweep's order and in-ports matter only for the greedy's tie-breaks. The repair takes EVERY depth of
+the link at once (repairing the failed depth alone, against what earlier depths left, still fails:
+`test_repair_covers_every_depth`), skips the link at its later depths, and recomputes its combo
+counts from the final choices. Pieces without a rate follow their flow. Only links the greedy
+cannot place get here, so every schedule that packed before is unchanged.
+
+**Step 1: start order** (`_start_order`). Take the pieces one by one in order of their first epoch.
+Each goes to the port its flow's first piece took if that has room, else to the emptiest port with
+room. Everything already on a port started no later than the new piece, so the port's load only
+falls from there on: room at the start is room for the whole span. When all pieces hold one rate, a
+port is a set of interchangeable lanes and this is interval partitioning, which never fails while
+the link carries the total. The port must be the EMPTIEST, not the fullest: a flow stays whole only
+if its first port has room again when its next piece starts, and filling ports one after another
+leaves them full more often (47-71% of later pieces against 18-51% on the links below; extra ports
+119-178 against 43-137).
+
+**Step 2: rejoin split flows** (`_rejoin_flows`). Start order places a piece without seeing the
+later ones, so it splits flows it need not. Take the two ports with the most flows on both,
+re-solve only the pieces on those two exactly, keep the result if it uses fewer ports, and go on
+until no pair improves. Two ports are one choice of two per piece, at most 408 variables on every
+schedule seen (inside a size-limited Gurobi licence), a fraction of a second each. The other ports
+are untouched, so every step is a valid assignment, and stopping anywhere leaves one.
+
+**All ports at once, only if start order strands a piece.** With unequal rates it can. `_solve_ports`
+is the model of both uses; with `x[i, q]` = piece `i` on port `q` and `y[f, q]` = flow `f` uses `q`:
+
+    min sum y   s.t.  sum_q x[i, q] = 1,   x[i, q] <= y[f(i), q],
+                      sum_{i live in e} rate_i x[i, q] <= cap      (every port q, epoch e)
+
+Rows are needed only in epochs whose total exceeds one port, and since spans are intervals only
+where a piece starts. `teccl.small_mip` solves it: Gurobi when available, HiGHS otherwise.
+
+**Why not all ports at once everywhere.** It is NP-hard (one epoch is bin packing; keeping several
+pieces of a flow on one port is multiple-interval colouring), and an earlier version did that. On
+pod256 it is optimal in under a second per link. On the hetero Case 1 N2t leaf-spine bundle (113-203
+flows, 384-528 pieces, 8 ports, exactly full) it often finds no assignment at all in 30 work units:
+
+| GPU-only W1 ReduceScatter, failing links | start order, extra ports | rejoined, extra ports | rejoined, flows split | all ports at once, flows split |
+|---|---|---|---|---|
+| 1a N2t, (36, 38) | 102 | 6 | 6 | 21, not proven |
+| 1b N2t, (36, 38) and (38, 36) | 129 | 8 | 8 | 13, one of two not proven |
+| 1c N2t, (36, 38) and (38, 36) | 244 | 49 | 46 | no assignment found on either |
+
+Emphasising feasibility (`MIPFocus` 1), symmetry detection, ruling out port permutations, a
+heuristic start and dropping implied rows each changed that little.
+
+**Measured, pod256 left-shifted GPU-only ReduceScatters (2026-12-26).** 18 to 109 links per schedule
+are repaired; four of the five end with no flow split on them, nocopy (01) with 2 (2 extra ports).
+
+**What it does not guarantee** is the fewest splits: some improvements need three or more ports to
+change together. `PortAssignment.repaired_links` records, per link, the flows split, the extra ports
+and whether that is known to be the fewest possible (no extra port, or proven by the solve over all
+ports); ncclize prints a summary.
+
+Without Gurobi, HiGHS does the same more slowly and less well on the hetero links: 1b took 71 s
+(on a busy laptop) and left 24 flows split instead of 8, because some pairs reach
+`PORT_PAIR_WORK_LIMIT`. HiGHS counts that limit in wall-clock seconds, so there the ports chosen can
+differ between runs. The assignment is valid either way.
+
+**What is refused**, each with its own message:
+
+* a piece larger than a port -- nothing left to divide, so the TOPOLOGY cannot carry the schedule;
+* a link loaded beyond its ports' total in some epoch -- the schedule overloads the link itself;
+  the flows active then are named;
+* a load the link carries in aggregate but no assignment of whole pieces to ports can (three 30s
+  on two ports of 50).
 
 Expected on the reference schedule: ONE subflow per flow throughout. Nothing that ships
 partitions, so the fallback is covered by synthetic tests only -- including one that drives the
@@ -382,6 +458,9 @@ not compete. On an unsplit link that port is 0 for every send, so the grouping i
    granularities) split with zero flow splits and exact per-port balance.
 
 ## 9. What is NOT covered
+
+The repair (section 5.1) is exercised by synthetic tests, the pod256 left-shifted
+ReduceScatters and the hetero Case 1 N2t ReduceScatters.
 
 Packing's fit rule and bucket ordering are still only discriminated by the synthetic tests. The
 spine-bound instance exercises the bucket-split path, but every spine0 link in every schedule

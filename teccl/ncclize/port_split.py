@@ -42,6 +42,14 @@ tried first because a program's sends drift off that timing: on a lightly loaded
 puts them all on a few ports, where they queue while the others idle. Packing is what keeps flows
 whole on nearly full links, so it takes over when spreading would not.
 
+Both rules are greedy, and packing can strand a piece that a different placement would fit:
+sends whose spans overlap without starting together (a left-shifted schedule) leave room on every
+port at some epoch of a piece's span but on no single port for all of it. A link where that
+happens is REPAIRED (`_repair_link`): every piece on it, at every depth, is placed again one by
+one in order of start (`_start_order`), which cannot get stuck when all pieces hold one rate, and
+then the flows that split are rejoined by re-solving two ports at a time (`_rejoin_flows`). Ports
+bind only on their own link, so repairing one link leaves every other link's assignment valid.
+
 Design notes in port_split_design.md. The two decisions worth knowing here:
 
   * The port a flow occupies at hop k is decided by its own hop k-1 (leaving u on port p of
@@ -60,6 +68,7 @@ import bisect
 import re
 from collections import defaultdict
 from dataclasses import dataclass, field
+from itertools import combinations
 from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
 Link = Tuple[int, int]
@@ -223,6 +232,14 @@ def _peak(pieces: Iterable[Piece], cap: float) -> float:
     return max((v / cap for v in _load(pieces).values()), default=0.0)
 
 
+@dataclass(frozen=True)
+class RepairedLink:
+    """A link the greedy packing could not place, assigned by _repair_link instead."""
+    split_flows: int          # flows on it whose pieces take more than one port
+    extra_ports: int          # ports used beyond one per flow, summed over its flows
+    proven: bool              # extra_ports is the fewest possible (False: not known to be)
+
+
 @dataclass
 class PortAssignment:
     """Which subflow each piece rides, plus the per-link diagnostics.
@@ -235,6 +252,8 @@ class PortAssignment:
     # (link, depth) -> distinct (in-port, out-port) pairs realized there
     combos: Dict[Tuple[Link, int], int] = field(default_factory=dict)
     by_piece: Dict[Tuple[AnyFlow, Address], SubFlow] = field(default_factory=dict)
+    # Links the greedy packing could not place, assigned by _repair_link instead.
+    repaired_links: Dict[Link, RepairedLink] = field(default_factory=dict)
 
     @property
     def split_flows(self) -> List[AnyFlow]:
@@ -489,7 +508,9 @@ def _sweep(loads: Sequence[FlowLoad], port_count: Callable[[int, int], int],
 
     Within a depth each out-link is solved independently against the residual left by earlier
     depths, which is what makes a link used at several depths pack incrementally rather than
-    jointly.
+    jointly. When packing cannot place a link, the link is assigned again over EVERY depth at
+    once (_repair_link) and skipped at its later depths. Its in-ports then come from the final
+    choices, so its combo counts are recomputed at the end.
     """
     # (flow, link) -> piece address -> port. Working state; subflows are built from it below.
     chosen: Dict[Tuple[AnyFlow, Link], Dict[Address, int]] = defaultdict(dict)
@@ -498,23 +519,40 @@ def _sweep(loads: Sequence[FlowLoad], port_count: Callable[[int, int], int],
     combos: Dict[Tuple[Link, int], int] = {}
     # depth -> link -> [(flow, its links into the tail)]
     layers = defaultdict(lambda: defaultdict(list))
+    on_link: Dict[Link, List[FlowLoad]] = defaultdict(list)      # every depth
     for fl in loads:
         edges = fl.flow.edges()
         depth = _depths(edges)
         for link, into in edges:
             layers[depth[link]][link].append((fl, into))
+            on_link[link].append(fl)
+    repaired: Dict[Link, RepairedLink] = {}
 
     for d in sorted(layers):
         for link in sorted(layers[d]):
+            if link in repaired:
+                continue
             at = layers[d][link]
             into = {fl.flow: links for fl, links in at}
             nports = port_count(*link)
-            (_single_port if nports == 1 else solve_link)(
-                link, d, [fl for fl, _ in at],
-                lambda fl, piece: _in_port(link, into[fl.flow], fl, piece, chosen),
-                chosen, used[link], combos, nports, port_capacity(*link), tol)
+            try:
+                (_single_port if nports == 1 else solve_link)(
+                    link, d, [fl for fl, _ in at],
+                    lambda fl, piece: _in_port(link, into[fl.flow], fl, piece, chosen),
+                    chosen, used[link], combos, nports, port_capacity(*link), tol)
+            except _Unplaced:
+                repaired[link] = _repair_link(link, on_link[link], chosen, used[link], nports,
+                                              port_capacity(*link), tol)
 
-    return _build(loads, chosen, combos)
+    for d in sorted(layers):
+        for link in sorted(layers[d]):
+            if link in repaired:
+                combos[(link, d)] = len({
+                    (_in_port(link, into, fl, p, chosen), chosen[(fl.flow, link)][p.address])
+                    for fl, into in layers[d][link] for p in fl.pieces})
+    result = _build(loads, chosen, combos)
+    result.repaired_links = repaired
+    return result
 
 
 def _in_port(link: Link, into: Tuple[Link, ...], fl: FlowLoad, piece: Piece,
@@ -675,34 +713,221 @@ def _pack_link(link: Link, depth: int, flows: Sequence[FlowLoad], inport: InPort
             for p in sorted(pieces, key=lambda p: (-p.rate, p.address)):
                 q = best([p], prefer)                                 # tier 3
                 if q is None:
-                    _refuse(flow, link, p, used, nports, cap, tol)
+                    raise _Unplaced(f"chunk {p.chunk} from {p.origin} on {flow}")
                 commit(flow, [p], q)
                 touched.add(q)
         realized += len(touched)
     combos[(link, depth)] = realized
 
 
-def _refuse(flow: AnyFlow, link: Link, piece: Piece, used: Dict[int, Dict[int, float]],
-            nports: int, cap: float, tol: float) -> None:
-    """Nothing left to subdivide: a single piece fits no port. Say which failure this is.
+# Limits on the two uses of _solve_ports, in Gurobi work units (about a second each, and
+# deterministic, so a run gives the same answer on every machine); seconds under HiGHS. Two ports at
+# a time takes well under 1. All ports at once can fail to find any assignment in 30 when hundreds
+# of pieces share 8 ports, so it runs only where start order cannot place every piece.
+PORT_PAIR_WORK_LIMIT = 1.0
+WHOLE_LINK_WORK_LIMIT = 30.0
 
-    Two very different situations wear the same shape here, and conflating them sends the reader
-    looking in the wrong place.
+
+class _Unplaced(Exception):
+    """Packing found a piece that fits no port in the residual it left: the link goes to
+    _repair_link."""
+
+
+def _repair_link(link: Link, flows: Sequence[FlowLoad],
+                 chosen: Dict[Tuple[AnyFlow, Link], Dict[Address, int]],
+                 used: Dict[int, Dict[int, float]], nports: int, cap: float,
+                 tol: float) -> RepairedLink:
+    """Every piece on `link`, at every depth, on a port, splitting few flows across ports.
+
+    The greedy packing can strand a piece that a different placement would fit. This replaces its
+    choices on this link, and only here: a port's bandwidth binds on its own link, so the other
+    links stay valid (they read a choice made here only as an in-port, for tie-breaks).
+
+        1. place the pieces in order of start (_start_order);
+        2. only if that strands one: solve all ports at once. With unequal rates this can still
+           find a place for every piece; with equal ones there is none to find;
+        3. rejoin split flows, two ports at a time (_rejoin_flows), unless the assignment is
+           already known to use the fewest ports.
+
+    Pieces without a rate take no bandwidth and follow their flow's port.
+
+    Raises AssertionError, naming the cause, when nothing fits: a piece larger than a port, a link
+    the schedule overloads, or no way to keep every piece on one port for its whole span.
     """
-    stuck = next(e for e in piece.span
-                 if all(used[q][e] + piece.rate > cap + tol for q in range(nports)))
-    if piece.rate > cap + tol:
-        why = (f"the piece alone carries {piece.rate:g} > one port's {cap:g}. A piece is the "
-               f"smallest thing the emission can address separately, so there is nothing left "
-               f"to divide -- this topology cannot carry this schedule")
-    else:
-        room = max(cap - used[q][stuck] for q in range(nports))
-        why = (f"it needs {piece.rate:g} but the emptiest port has only {room:g} left, spent by "
-               f"earlier placements. The greedy packing failed, not necessarily the instance -- "
-               f"the aggregate may still fit")
-    raise AssertionError(
-        f"chunk {piece.chunk} from {piece.origin} on {flow}, link {link[0]}->{link[1]}, "
-        f"cannot be placed in epoch {stuck}: {why}.")
+    flows = sorted({fl.flow: fl for fl in flows}.values(), key=lambda fl: str(fl.flow))
+    paced = [(f, p) for f, fl in enumerate(flows) for p in fl.pieces if p.rate and p.span]
+    where = f"link {link[0]}->{link[1]} ({nports} ports of {cap:g})"
+    for f, p in paced:
+        if p.rate > cap + tol:
+            raise AssertionError(
+                f"chunk {p.chunk} from {p.origin} on {flows[f].flow}, {where}: the piece alone "
+                f"carries {p.rate:g} > one port's {cap:g}. A piece is the smallest thing the "
+                f"emission can address separately, so there is nothing left to divide -- this "
+                f"topology cannot carry this schedule.")
+    total = _load([p for _f, p in paced])
+    over = [e for e, v in sorted(total.items()) if v > nports * cap + tol]
+    if over:
+        busy = sorted({str(flows[f].flow) for f, p in paced if over[0] in p.span})
+        raise AssertionError(
+            f"{where} carries {total[over[0]]:g} in epoch {over[0]}, more than its ports' "
+            f"{nports * cap:g} together: the schedule overloads the link itself ({len(over)} "
+            f"epochs), which no port assignment can fix. Active then: {'; '.join(busy[:6])}"
+            f"{' ...' if len(busy) > 6 else ''}.")
+
+    port, proven = _start_order(paced, nports, cap, tol), False
+    if port is None:
+        port, why = _solve_ports(paced, nports, cap, tol, WHOLE_LINK_WORK_LIMIT)
+        if port is None:
+            raise AssertionError(
+                f"{where}: the pieces fit the link in every epoch, but no assignment of whole "
+                f"pieces to ports was found -- a piece holds one port for its whole span ({why}; "
+                f"placing them in start order fails too).")
+        proven = not why
+    if not proven:
+        port = _rejoin_flows(paced, port, nports, cap, tol)
+
+    for q in range(nports):
+        used[q].clear()
+    for fl in flows:
+        chosen[(fl.flow, link)] = {}
+    on: Dict[int, List[int]] = defaultdict(list)
+    for (f, p), q in zip(paced, port):
+        chosen[(flows[f].flow, link)][p.address] = q
+        on[f].append(q)
+        for e in p.span:
+            used[q][e] += p.rate
+    for f, fl in enumerate(flows):
+        # The port most of the flow's paced pieces took (lowest on a tie), port 0 if none.
+        home = max(sorted(set(on[f])), key=on[f].count) if on[f] else 0
+        for p in fl.pieces:
+            chosen[(fl.flow, link)].setdefault(p.address, home)
+    extra = _extra_ports(paced, port)
+    return RepairedLink(sum(len(set(v)) > 1 for v in on.values()), extra, proven or not extra)
+
+
+def _extra_ports(paced: Sequence[Tuple[int, Piece]], port: Sequence[int]) -> int:
+    """Ports used beyond one per flow, summed over the flows: 0 when every flow is whole."""
+    return len({(f, q) for (f, _p), q in zip(paced, port)}) - len({f for f, _p in paced})
+
+
+def _start_order(paced: Sequence[Tuple[int, Piece]], nports: int, cap: float,
+                 tol: float) -> Optional[List[int]]:
+    """Each piece's port, placing pieces in order of their first epoch on a port with room for it,
+    the port its flow's first piece took when that one has; None if some piece fits no port.
+
+    Everything placed before a piece started no later, so a port's load over the piece's span
+    never rises above its load at the piece's start: room there is room for the whole span. When
+    every piece holds the same rate, cap / k, the ports are k * nports interchangeable lanes and
+    this is interval partitioning, which never fails while the link carries the total.
+
+    Otherwise the EMPTIEST port with room: a flow stays whole only if its first port has room again
+    when its next piece starts, and filling ports one after another leaves them full more often (on
+    the hetero Case 1 N2t leaf-spine links, for 47-71% of later pieces against 18-51%)."""
+    used = [defaultdict(float) for _ in range(nports)]
+    home: Dict[int, int] = {}
+    port: List[int] = [0] * len(paced)
+    order = sorted(range(len(paced)), key=lambda i: (paced[i][1].span[0], -paced[i][1].rate, i))
+    for i in order:
+        f, p = paced[i]
+        room = [q for q in range(nports) if all(used[q][e] + p.rate <= cap + tol for e in p.span)]
+        if not room:
+            return None
+        q = home[f] if home.get(f) in room else min(room, key=lambda q: (used[q][p.span[0]], q))
+        home.setdefault(f, q)
+        port[i] = q
+        for e in p.span:
+            used[q][e] += p.rate
+    return port
+
+
+def _rejoin_flows(paced: Sequence[Tuple[int, Piece]], port: Sequence[int], nports: int, cap: float,
+                  tol: float) -> List[int]:
+    """`port` with fewer flows split, re-solving the pieces of two ports at a time.
+
+    Start order places each piece once, without seeing the later ones, so it splits flows it need
+    not. Two ports are a small problem (one choice of two per piece) that is solved exactly, and the
+    other ports are not touched, so every step leaves a valid assignment. Pairs with the most flows
+    on both ports go first; a pair is tried again only after one of its ports changes, and a change
+    is kept only if it saves a port, so this ends.
+
+    The result is the best two ports at a time can reach, not always the fewest splits possible:
+    some need three ports to change together.
+    """
+    port = list(port)
+    settled = set()                 # pairs tried since either of their ports last changed
+    while True:
+        on: Dict[int, set] = defaultdict(set)
+        for (f, _p), q in zip(paced, port):
+            on[f].add(q)
+        shared: Dict[Tuple[int, int], int] = defaultdict(int)       # flows with pieces on both
+        for ports in on.values():
+            for pair in combinations(sorted(ports), 2):
+                shared[pair] += 1
+        todo = [pair for pair in shared if pair not in settled]
+        if not todo:
+            return port
+        pair = min(todo, key=lambda pr: (-shared[pr], pr))
+        mine = [i for i, q in enumerate(port) if q in pair]
+        there = [paced[i] for i in mine]
+        two, _why = _solve_ports(there, 2, cap, tol, PORT_PAIR_WORK_LIMIT)
+        before = _extra_ports(there, [port[i] for i in mine])
+        if two is not None and _extra_ports(there, two) < before:
+            for i, side in zip(mine, two):
+                port[i] = pair[side]
+            settled = {pr for pr in settled if not set(pr) & set(pair)}
+        settled.add(pair)
+
+
+def _solve_ports(paced: Sequence[Tuple[int, Piece]], nports: int, cap: float, tol: float,
+                 limit: float) -> Tuple[Optional[List[int]], str]:
+    """The assignment of pieces to ports that uses the fewest, by a small MIP: (each piece's port,
+    ""), or (ports, why) if the search stopped at `limit` before proving it, or (None, why) if it
+    has none. With x[i, q] = piece i on port q and y[f, q] = flow f uses port q:
+
+        min sum y   s.t.  sum_q x[i, q] = 1,   x[i, q] <= y[f(i), q],
+                          sum_{i live in e} rate_i x[i, q] <= cap   for every port q and epoch e
+
+    A row is needed only in an epoch whose total load exceeds one port: below that every
+    assignment fits it. A span is an interval, so load rises only where a piece starts, and only
+    those epochs are checked; a span with gaps is checked in each of its epochs.
+    """
+    import numpy as np
+    from scipy.sparse import coo_matrix
+    from teccl.small_mip import solve_mip
+
+    total = _load([p for _f, p in paced])
+    checks = set()
+    for _f, p in paced:
+        contiguous = p.span[-1] - p.span[0] + 1 == len(p.span)
+        checks.update(e for e in ((p.span[0],) if contiguous else p.span) if total[e] > cap + tol)
+    live: Dict[int, List[int]] = defaultdict(list)
+    for i, (_f, p) in enumerate(paced):
+        for e in checks.intersection(p.span):
+            live[e].append(i)
+
+    index = {f: k for k, f in enumerate(sorted({f for f, _p in paced}))}
+    nx = len(paced) * nports                                    # x first, then y
+    nvar = nx + len(index) * nports
+    rows: List[Tuple[Dict[int, float], float, float]] = []
+    for i in range(len(paced)):
+        rows.append(({i * nports + q: 1.0 for q in range(nports)}, 1.0, 1.0))
+    for i, (f, _p) in enumerate(paced):
+        for q in range(nports):
+            rows.append(({i * nports + q: 1.0, nx + index[f] * nports + q: -1.0}, -np.inf, 0.0))
+    for e in sorted(live):
+        for q in range(nports):
+            rows.append(({i * nports + q: paced[i][1].rate for i in live[e]}, -np.inf, cap + tol))
+    entries = [(r, j, a) for r, (coeffs, _lo, _hi) in enumerate(rows) for j, a in coeffs.items()]
+    at_row, at_col, value = zip(*entries)
+    A = coo_matrix((value, (at_row, at_col)), shape=(len(rows), nvar)).tocsr()
+    cost = np.zeros(nvar)
+    cost[nx:] = 1.0
+    x, why = solve_mip(cost, A, np.array([lo for _c, lo, _hi in rows]),
+                       np.array([hi for _c, _lo, hi in rows]), np.ones(nvar, dtype=bool),
+                       np.ones(nvar), name="port_split", limit=limit)
+    if x is None:
+        return None, why
+    return [int(np.argmax(x[i * nports:(i + 1) * nports])) for i in range(len(paced))], why
 
 
 def _build(loads: Sequence[FlowLoad],

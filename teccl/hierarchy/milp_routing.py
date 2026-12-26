@@ -577,62 +577,9 @@ def _solve_cell_placement(cell: int, groups: Sequence[MilpGroup], transits: Sequ
 
 def _solve_mip(cost: np.ndarray, A, lb: np.ndarray, ub: np.ndarray, integer: np.ndarray,
                upper: np.ndarray) -> Tuple[Optional[np.ndarray], str]:
-    """min cost.x  s.t.  lb <= A x <= ub,  0 <= x <= upper,  x[integer] integral.
-
-    Returns (x, "") at an optimum, (None, why) when there is none.
-
-    Gurobi first, HiGHS (scipy) when gurobipy cannot solve it -- not installed, or a size-limited
-    licence, which caps models at 2000 variables (a 256-GPU host's MIP has ~2.2k). The choice is
-    about speed, not answers: both prove the same optimum, but a host whose coarse schedule forces
-    intra-cell relays makes HiGHS branch for up to 30 s, and 32 hosts in series took pod256's
-    placement from 10 s (Gurobi, one thread) to 200 s. Tied placements may differ between the two.
-    """
-    try:
-        import gurobipy as gp
-        from gurobipy import GRB
-        from teccl.gurobi_env import get_gurobi_env
-        model = gp.Model("cell_placement", env=get_gurobi_env())
-    except Exception as err:                         # no gurobipy, or no licence at all
-        logger.debug("placement MIP: Gurobi unavailable (%s), using HiGHS", err)
-        return _solve_mip_highs(cost, A, lb, ub, integer, upper)
-    try:
-        model.Params.OutputFlag = 0                  # the model only: the shared env keeps its log
-        model.Params.Threads = 1
-        x = model.addMVar(A.shape[1], lb=0.0, ub=upper,
-                          vtype=np.where(integer, GRB.INTEGER, GRB.CONTINUOUS), obj=cost)
-        eq = lb == ub
-        lo = np.isfinite(lb) & ~eq
-        hi = np.isfinite(ub) & ~eq
-        if eq.any():
-            model.addConstr(A[eq] @ x == lb[eq])
-        if lo.any():
-            model.addConstr(A[lo] @ x >= lb[lo])
-        if hi.any():
-            model.addConstr(A[hi] @ x <= ub[hi])
-        model.optimize()
-        if model.Status == GRB.OPTIMAL:
-            # Gurobi calls a value integral within IntFeasTol (1e-5), HiGHS within 1e-6, and the
-            # caller checks 1e-6: snap what Gurobi accepted, so only a real fraction trips it.
-            xv = np.array(x.X)
-            snap = integer & (np.abs(xv - np.round(xv)) <= model.Params.IntFeasTol)
-            xv[snap] = np.round(xv[snap])
-            return xv, ""
-        if model.Status in (GRB.INFEASIBLE, GRB.INF_OR_UNBD, GRB.UNBOUNDED):
-            return None, f"Gurobi status {model.Status}"
-        logger.debug("placement MIP: Gurobi ended with status %d, retrying with HiGHS",
-                     model.Status)
-    except gp.GurobiError as err:                    # e.g. 10010, size-limited licence
-        logger.debug("placement MIP: Gurobi refused (%s), using HiGHS", err)
-    finally:
-        model.dispose()
-    return _solve_mip_highs(cost, A, lb, ub, integer, upper)
-
-
-def _solve_mip_highs(cost, A, lb, ub, integer, upper) -> Tuple[Optional[np.ndarray], str]:
-    from scipy.optimize import Bounds, LinearConstraint, milp
-    res = milp(cost, constraints=LinearConstraint(A, lb, ub),
-               integrality=integer.astype(int), bounds=Bounds(0, upper))
-    return (res.x, "") if res.success else (None, res.message)
+    """The placement MIP, solved by teccl.small_mip (Gurobi first, HiGHS when it cannot)."""
+    from teccl.small_mip import solve_mip
+    return solve_mip(cost, A, lb, ub, integer, upper, name="cell_placement")
 
 
 def _label_identities(chosen, transits: Dict[int, List[_Transit]],

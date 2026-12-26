@@ -1917,6 +1917,13 @@ def _build_port_qualifier(schedule, topology, lp_format, multicast=True):
     loads = flow_loads(schedule, occupancy_grid(schedule, subdivision), trees=multicast)
     assignment = assign_ports(loads, topology.port_count, topology.port_capacity)
     assert_port_capacity(loads, assignment, topology.port_count, topology.port_capacity)
+    if assignment.repaired_links:
+        repaired = assignment.repaired_links.values()
+        open_ = sum(not r.proven for r in repaired)
+        print(f"[ncclize] port split: {len(repaired)} link(s) the greedy packing could not place "
+              f"were assigned in start order and rejoined; {sum(r.split_flows for r in repaired)} "
+              f"flow(s) split there, {sum(r.extra_ports for r in repaired)} extra port(s)"
+              f"{f' ({open_} link(s) may not have the fewest possible)' if open_ else ''}")
     return PortQualifier(assignment, topology.port_count), assignment
 
 
