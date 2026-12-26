@@ -36,7 +36,7 @@ def generate_xml(schedule_path, hierarchical=False, topology=None):
 
 def generate(schedule_path, hierarchical=False, topology=None):
     """(xml, algo, schedule): generate_xml's XML plus the taccl Algorithm it was lowered from and
-    the schedule dict -- what check_layout needs to know a variable-size collective's layout."""
+    the schedule dict -- what check_layout needs to know a demand file's layout."""
     with open(schedule_path) as f:
         schedule = json.load(f)
 
@@ -286,49 +286,38 @@ def check_reduction(root):
     return errors
 
 
-def check_layout(root, layout, rank_of, F):
-    """A variable-size collective's data postcondition, from its layout -- not from the collective
-    ncclize built, which check_implements already trusts. `layout` is the schedule's "12-Demand"
-    layout at its labels' resolution (refined by Q), `rank_of` maps its nodes to XML gpu ids, and
-    every layout chunk is F XML chunks. The expected buffers are recomputed here from the counts
-    alone, as MPI's alltoallv / allgatherv / reduce_scatter displacements:
+def check_layout(root, layout, rank_of, F, reducing=False):
+    """The data postcondition of a schedule from a demand file, from its layout -- not from the
+    collective ncclize built, which check_implements already trusts. `layout` is the schedule's
+    "12-Demand" transfers at its labels' resolution (refined by Q), `rank_of` maps its nodes to XML
+    gpu ids, and every layout chunk is F XML chunks. The expected buffers are recomputed here from
+    the blocks alone, laid out in (dsts, src) order. That is MPI's displacements: alltoallv's send
+    buffer by destination and receive buffer by source, allgatherv's receive buffer by source.
 
-      AllToAllV       rank t's output slot rdispl(t, s) + k holds exactly rank s's input slot
-                      sdispl(s, t) + k, for every s (its own block included) and k < C[s][t]
-      AllGatherV      every rank's output slot displ(s) + k holds exactly rank s's input slot k
-      ReduceScatterV  rank s's output slot k is seeded from input offset displ(s) + k (that the
-                      slot ends with every contribution exactly once is check_reduction's job)
+      copy        the block's place in the output of every rank in `dsts` holds exactly the block's
+                  place in its source's input (the source's own local copy included)
+      `reducing`  the owner's output is seeded from the block's place in its input (that the slot
+                  ends with every contribution exactly once is check_reduction's job)
 
-    Every buffer must be exactly as large as its counts, and a GPU outside the layout must hold no
+    Every buffer must be exactly as large as its blocks, and a GPU outside the layout must hold no
     collective data."""
     errors = []
-    kind = layout.kind
-    ranks = list(layout.ranks)
-    counts = [list(row) for row in layout.counts] if kind == 'alltoall' else list(layout.counts)
     gpu_of = {int(g.get('id')): g for g in root.findall('gpu')}
-    xr = [rank_of[r] for r in ranks]
-    reducing = root.get('coll') in ('reduce_scatter', 'reduce_scatterv')
-
-    def prefix(seq):
-        out, acc = [], 0
-        for c in seq:
-            out.append(acc)
-            acc += c
-        return out
-
-    if kind == 'alltoall':
-        sizes = {xr[i]: (sum(counts[i]) * F, sum(row[i] for row in counts) * F)
-                 for i in range(len(ranks))}
-    else:
-        total = sum(counts) * F
-        sizes = {xr[i]: ((total, counts[i] * F) if reducing else (counts[i] * F, total))
-                 for i in range(len(ranks))}
+    size = collections.Counter()              # (gpu, 'i' | 'o') -> XML chunks so far
+    placed = []                               # (block, its source's offset, {rank: its offset})
+    one, many = ('o', 'i') if reducing else ('i', 'o')
+    for b in sorted(layout.blocks, key=lambda b: (b.dsts, b.src)):
+        src, dsts = rank_of[b.src], [rank_of[t] for t in b.dsts]
+        placed.append((b.chunks * F, src, size[src, one], {t: size[t, many] for t in dsts}))
+        size[src, one] += b.chunks * F
+        for t in dsts:
+            size[t, many] += b.chunks * F
     for gid, g in gpu_of.items():
-        want = sizes.get(gid, (0, 0))
+        want = (size[gid, 'i'], size[gid, 'o'])
         got = (int(g.get('i_chunks')), int(g.get('o_chunks')))
         if got != want:
             errors.append(f'gpu {gid}: buffers (i_chunks, o_chunks) {got}, layout wants {want}')
-    missing = sorted(set(sizes) - set(gpu_of))
+    missing = sorted({gid for gid, _buf in size} - set(gpu_of))
     if missing:
         errors.append(f'layout rank(s) {missing} have no <gpu> in the XML')
     if errors:
@@ -336,35 +325,20 @@ def check_layout(root, layout, rank_of, F):
 
     state, expect, _ranks, run_errors = _execute(root)
     errors.extend(run_errors)
-
-    def holds(gid, o_off, src, i_off):
-        got = state.get((gid, 'o', o_off), collections.Counter())
-        want = collections.Counter({(src, 'i', i_off): 1})
-        if got != want:
-            errors.append(f'gpu {gid} output {o_off}: holds {dict(got)}, the layout wants input '
-                          f'{i_off} of gpu {src}')
-
-    if kind == 'alltoall':
-        for i, s in enumerate(xr):
-            sdispl = prefix(c * F for c in counts[i])
-            for j, t in enumerate(xr):
-                rdispl = prefix(row[j] * F for row in counts)
-                for k in range(counts[i][j] * F):
-                    holds(t, rdispl[i] + k, s, sdispl[j] + k)
-    elif reducing:
-        displ = prefix(c * F for c in counts)
-        for i, s in enumerate(xr):
-            for k in range(counts[i] * F):
-                if expect.get((s, 'o', k)) != displ[i] + k:
-                    errors.append(f'gpu {s} output {k} is seeded from input offset '
-                                  f'{expect.get((s, "o", k))}; its shard starts at '
-                                  f'{displ[i]} (+{k})')
-    else:
-        displ = prefix(c * F for c in counts)
-        for i, s in enumerate(xr):
-            for t in xr:
-                for k in range(counts[i] * F):
-                    holds(t, displ[i] + k, s, k)
+    for n, src, at, others in placed:
+        for k in range(n):
+            if reducing:
+                if expect.get((src, 'o', at + k)) != others[src] + k:
+                    errors.append(f'gpu {src} output {at + k} is seeded from input offset '
+                                  f'{expect.get((src, "o", at + k))}; its shard starts at '
+                                  f'{others[src]} (+{k})')
+                continue
+            want = collections.Counter({(src, 'i', at + k): 1})
+            for t, o in others.items():
+                got = state.get((t, 'o', o + k), collections.Counter())
+                if got != want:
+                    errors.append(f'gpu {t} output {o + k}: holds {dict(got)}, the layout wants '
+                                  f'input {at + k} of gpu {src}')
     return errors[:50] + ([f'... {len(errors) - 50} more'] if len(errors) > 50 else [])
 
 
@@ -469,7 +443,7 @@ def main():
 
         if '12-Demand' in schedule:
             errors = check_layout(root, algo.demand_layout, algo.xml_rank_of,
-                                  algo.xml_subdivision)
+                                  algo.xml_subdivision, '11-Reduces' in schedule)
             if errors:
                 print(f'[FAIL] {name}: {len(errors)} layout postcondition error(s)')
                 for err in errors[:5]:
@@ -477,7 +451,7 @@ def main():
                 failures += 1
                 continue
 
-        if root.get('coll') in ('reduce_scatter', 'reduce', 'reduce_scatterv'):
+        if '11-Reduces' in schedule:
             errors = check_write_races(root) + check_reduction(root)
             if errors:
                 print(f'[FAIL] {name}: {len(errors)} reduction error(s)')

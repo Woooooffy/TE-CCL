@@ -45,12 +45,18 @@ from typing import Callable, Dict, FrozenSet, Iterable, List, Mapping, Optional,
 import numpy as np
 
 from teccl.retime import RetimeReport, inexact_window, left_shift
+from teccl.solvers.demand_layout import read_record
 from teccl.sends import Branch, Identity, Link, Send, hops, links, switch_out
 
 # The dual collective's name, for "0-Dual". The dual is the same tensor (Demand.dual), so this is
-# a label for readers, not a dispatch table.
+# a label for readers, not a dispatch table; dual_name() covers a demand file's own names.
 DUAL_NAME = {"reduce_scatter": "allgather", "reduce": "broadcast",
              "reduce_scatterv": "allgatherv"}
+
+
+def dual_name(collective: str) -> str:
+    return DUAL_NAME.get(collective, f"{collective}_dual")
+
 
 # Sections of the dual's schedule that describe deliveries, which a reduction does not have.
 DUAL_ONLY_SECTIONS = ("6-Demand_Met", "7-Flows", "8-Chunk paths", "10-Sends")
@@ -481,34 +487,27 @@ class ReductionContext:
     root: Optional[int] = None
     left_shift: bool = True
     reduce_skew: float = 1.0                  # InstanceParams.reduce_skew, for the state check
-    # A variable-size reduction's byte request (quantize.RootUnits), whose "12-Demand" section
-    # reduction_info writes in the reduction's own terms; None for a fixed-size one.
-    request: Optional[object] = None
+    # A demand file's transfers in chunks (quantize.RootUnits), whose "12-Demand" section
+    # reduction_info writes in the reduction's own terms; None for a uniform collective.
+    units: Optional[object] = None
 
     @property
     def reducing(self) -> FrozenSet[int]:
         return frozenset(getattr(self.topology, "reducing_switch_indices", ()) or ())
 
 
-def _reduction_demand(ctx: ReductionContext, dual_info: Mapping, dual_topology,
-                      finish_time_s: float, subdivision: int) -> Dict:
-    """A variable-size reduction's "12-Demand" section, in its own terms. The dual's (if it has
-    one) was written for the dual: its name, and its finish time, which the mirror and the left
-    shift change. The cut bound is the dual's, on the topology the dual was solved on -- reversing
-    every link maps each cut of the dual onto a cut of the reduction with the same capacity -- and
-    a rank's send and receive trade places."""
-    from teccl.solvers.demand_input import demand_report, demand_section
+def _attach_reduction_demand(info: Dict, ctx: ReductionContext, dual_info: Mapping, dual_topology,
+                             subdivision: int) -> None:
+    """A demand file reduction's "12-Demand" section, in its own terms. The dual's (if it has one)
+    was written for the dual's finish time, which the mirror and the left shift change. The cut
+    bound is the dual's, on the topology the dual was solved on: reversing every link maps each cut
+    of the dual onto a cut of the reduction with the same capacity."""
+    from teccl.solvers.demand_report import attach_demand_section
 
-    old = (dual_info.get("12-Demand") or {}).get("report") or {}
-    report = demand_report(ctx.request, dual_topology, finish_time_s,
-                           old.get("symmetry_group_order"))
-    report["max_send_bytes"], report["max_recv_bytes"] = (report["max_recv_bytes"],
-                                                          report["max_send_bytes"])
-    section = demand_section(ctx.request, report, ctx.collective)
-    section["refinement"] = subdivision
-    if "levels" in (dual_info.get("12-Demand") or {}):
-        section["levels"] = dual_info["12-Demand"]["levels"]
-    return section
+    dual = dual_info.get("12-Demand") or {}
+    attach_demand_section(info, ctx.units, dual_topology,
+                          (dual.get("report") or {}).get("symmetry_group_order"),
+                          refinement=subdivision, levels=dual.get("levels"))
 
 
 def merge_switches(sends: Iterable[Send]) -> List[int]:
@@ -533,17 +532,25 @@ def load_dual(path: str, ctx: ReductionContext, dual_topology) -> Tuple[Dict, in
 
     with open(path) as f:
         info = json.load(f)
-    expected = DUAL_NAME[ctx.collective]
-    found = info.get("0-Collective")
-    if found != expected:
-        refuse(f"it holds {found!r}, and the dual is {expected!r}")
+    section = info.get("12-Demand")
+    if ctx.units is None:
+        expected, found = dual_name(ctx.collective), info.get("0-Collective")
+        if found != expected:
+            refuse(f"it holds {found!r}, and the dual is {expected!r}")
+    else:
+        # The transfers decide, not the names: the dual has this demand's, sent the other way.
+        if section is None or section.get("op") != "copy":
+            refuse(f"it holds {info.get('0-Collective')!r}, not the copy of a demand file")
+        saved = {read_record(t, "copy"): t["bytes"] for t in section["transfers"]}
+        asked = {(t.src, t.dsts): t.bytes for t in ctx.units.request.transfers}
+        differ = sorted(k for k in saved.keys() | asked.keys() if saved.get(k) != asked.get(k))
+        if differ:
+            src, dsts = differ[0]
+            refuse(f"it was solved for other bytes: {len(differ)} transfer(s) differ, e.g. between "
+                   f"{src} and {list(dsts)} it has {saved.get((src, dsts), 0)} and this input asks "
+                   f"for {asked.get((src, dsts), 0)}")
     if ctx.root is not None and info.get("0-Root", ctx.root) != ctx.root:
         refuse(f"its root is {info['0-Root']}, not {ctx.root}")
-    saved = (info.get("12-Demand") or {}).get("requested_bytes")
-    if ctx.request is not None and saved is not None and \
-            np.asarray(saved).tolist() != np.asarray(ctx.request.requested).tolist():
-        refuse(f"it was solved for requested bytes {saved}, and this input asks for "
-               f"{np.asarray(ctx.request.requested).tolist()}")
     if not info.get("10-Sends"):
         refuse('it has no "10-Sends" records (a flat LP schedule, or one written before them)')
     if dual_topology is not ctx.topology:
@@ -612,7 +619,9 @@ def reduction_info(dual_info: Mapping, ctx: ReductionContext, dual_topology,
     epochs = max((r["ready"] for r in records), default=0)
     info = {k: v for k, v in dual_info.items() if k not in DUAL_ONLY_SECTIONS}
     info["0-Collective"] = ctx.collective
-    info["0-Dual"] = DUAL_NAME.get(ctx.collective, dual_info.get("0-Collective"))
+    # A dual solved in this run carries the reduction's own name; a reused one has its own.
+    found = dual_info.get("0-Collective")
+    info["0-Dual"] = found if found not in (None, ctx.collective) else dual_name(ctx.collective)
     if ctx.root is not None:
         info["0-Root"] = ctx.root
     else:
@@ -624,10 +633,8 @@ def reduction_info(dual_info: Mapping, ctx: ReductionContext, dual_topology,
                                 / (delta * epochs)) if epochs else 0.0
     info["6-Shard_Done"] = shard_done(records)
     info["11-Reduces"] = records
-    if ctx.request is not None:
-        info["12-Demand"] = _reduction_demand(ctx, dual_info, dual_topology,
-                                              info["4-Collective_Finish_Time"], subdivision)
-        info["5-Algo_Bandwidth"] = info["12-Demand"]["report"]["algbw_GBps"]
+    if ctx.units is not None:
+        _attach_reduction_demand(info, ctx, dual_info, dual_topology, subdivision)
     if report is not None:
         info["Left_Shift"] = report.summary()
     return info

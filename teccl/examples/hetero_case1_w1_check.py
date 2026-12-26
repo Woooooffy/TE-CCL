@@ -30,7 +30,8 @@ def links(s,net):
 def edges(path): return list(zip(path,path[1:]))
 def check(s,net,name,kind,may):          # may = switches allowed to copy / merge
     d=json.load(open(f"Schedules/{name}.json")); cap=links(s,net); P=[]
-    dt=d["1-Epoch_Duration"]; cs=d["9-Chunk_Size"]; req=d["12-Demand"]["requested_bytes"]
+    dt=d["1-Epoch_Duration"]; cs=d["9-Chunk_Size"]; req=[0]*32
+    for t in d["12-Demand"]["transfers"]: req[t["src" if kind=="ag" else "dst"]]+=t["bytes"]
     o,n=B[s]; tot=16*(o+n)
     for g,b in enumerate(req):                       # requested bytes are the HBM split of 1.71 GB
         if abs(b-1.71e9*(n if g>=16 else o)/tot)>2e-3*b: P.append(f"bytes of rank {g}: {b}")

@@ -75,6 +75,8 @@ Parameters for the Gurobi solver.
 ### InstanceParams
 Parameters for the model instance, including the collective, the choice of objective function and size of epochs.
 
+A uniform collective is `collective` with `num_chunks`. Any other demand is a file named by `demand_file`: a list of transfers, each "`src` holds these bytes and every GPU in `dst` needs them", and a name for the collective. [demand.py](teccl/solvers/demand.py) documents the format, [teccl/demands](teccl/demands) has examples, and `python -m teccl.demand_gen -h` lists the generators.
+
 ## Contributing
 
 This project welcomes contributions and suggestions.  Most contributions require you to agree to a

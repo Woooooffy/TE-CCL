@@ -176,13 +176,15 @@ def test_policy_validation():
 def _skewed_a2av():
     """HeteroTaperedCluster with a seeded AllToAllV layout: every (s, t) block 1..6 chunks."""
     from teccl.solvers.demand import participants
-    from teccl.solvers.demand_layout import ALLTOALL, DemandLayout
+    from teccl.solvers.demand_layout import Block, DemandLayout
 
     topo = HeteroTaperedCluster(TopologyParams(name="HeteroTaperedCluster", chunk_size=1))
     ranks = participants(topo)
     rng = np.random.default_rng(7)
     counts = rng.integers(1, 7, size=(len(ranks), len(ranks)))
-    return topo, DemandLayout(ALLTOALL, tuple(ranks), counts.tolist()).tensor(len(topo.capacity))
+    layout = DemandLayout(Block(s, (t,), int(counts[i][j]))
+                          for i, s in enumerate(ranks) for j, t in enumerate(ranks))
+    return topo, layout.tensor(len(topo.capacity))
 
 
 def test_level_ceil():

@@ -33,7 +33,7 @@ Record per run, in the group's results table:
 |---|---|---|
 | W0 uniform collectives, XML and simulation | built | ready |
 | AllGatherV / ReduceScatterV solve (W1) | P6 | built; its ncclize lowering waits for P4 |
-| AllToAllV from `matrix` (W2), `moe_expected` (W3) | P3 | built |
+| Any demand from a demand file (W1, W2, W3) | P3, rev 4 | built |
 | Per-level chunk units, ceil rounding (hierarchical v-collectives) | P5 | built (§11 policy sweep not run) |
 | XML for v-collectives (ncclize layout mode, `chunkbytes`) | P4 | built on branch `vcollectives-ncclize` (ed682c1), not merged; W1 lowered and simulated 2026-12-25, see G4 |
 | Union demand (W4) | P8 | NOT built: W4 blocked |
@@ -158,7 +158,7 @@ AG send groups unpinned on each, and 1 RS group on N2t.
 
 ### G4. W1 / W1c: FSDP AllGatherV / ReduceScatterV, 1a, 1b, 1c
 
-Inputs to generate: `ALLGATHERV` / `REDUCE_SCATTERV` with `counts`, one 1.71 GB layer sharded by
+Demand files `teccl/demands/hetero_case1_*_w1_*.json`: one 1.71 GB layer sharded by
 HBM (Case 1 §4 W1 table), and W1c by compute. Size sweep x0.25 .. x4. N1 expectations are in
 Case 1 §4 (1a 3.6 ms ingress bound vs 4.4 ms without relay; 1b 3.6 ms; 1c 6.4 ms). Until P4,
 record solve results only.
@@ -251,12 +251,12 @@ threadblock, `remotedep` honoured; "stock" ignores it):
 
 ### G5. W2 / W2-tp4: KV-cache transfer, prefill on new hosts, decode on old
 
-`ALLTOALLV` from `matrix` (Case 1 §4 W2). The taper test: on N2 every byte crosses the spine, so
+A demand file per variant, not generated yet (Case 1 §4 W2). The taper test: on N2 every byte crosses the spine, so
 compare N2 against N2t. W2-tp4 makes half the traffic cross-rail.
 
 ### G6. W3: MoE dispatch and combine
 
-`moe_expected` (Case 1 §4 W3: 16 attention ranks, 64 experts on 16 expert ranks, top-8, zipf 0
+Demand files `teccl/demands/hetero_case1_w3_*.json` (Case 1 §4 W3: 16 attention ranks, 64 experts on 16 expert ranks, top-8, zipf 0
 and 1.2). Dispatch and combine are separate A2AV solves. Hierarchical N1 sends direct (the
 closed-form root does not relay), so under skew only its flat run can reach the bound; hierarchical
 combine + packed on N2 / N2t does not run and is not generated.

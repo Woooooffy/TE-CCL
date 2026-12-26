@@ -16,7 +16,7 @@ from teccl.solvers.base_formulation import BaseFormulation
 from teccl.solvers.demand import (Demand, has_multicast, has_reduction, requested_demand,
                                   solved_frame)
 from teccl.solvers.quantize import ChunkPolicy, quantize
-from teccl.reduction import (DUAL_NAME, TOPOLOGY_KEY, ReductionContext, contributors_of,
+from teccl.reduction import (TOPOLOGY_KEY, ReductionContext, contributors_of,
                              load_dual, reduction_info, topology_fingerprint, transposed)
 from teccl.topologies.dgx1 import DGX1
 from teccl.topologies.dgx2 import DGX2
@@ -94,8 +94,8 @@ class TECCLSolver(object):
         if user_input.instance.dual_schedule_file:
             if self.reduction is None:
                 raise ValueError(
-                    f"dual_schedule_file is set, but {user_input.instance.collective.name} is not "
-                    f"a reduction; only {', '.join(sorted(DUAL_NAME))} are mirrored from a dual")
+                    f"dual_schedule_file is set, but {demand.name} is not a reduction; only a "
+                    f"reduction is mirrored from its dual")
             self.solver = None      # nothing to solve: see reuse_dual
         elif user_input.instance.hierarchical:
             # No flat solver: each level builds its own (see solve_hierarchy). Building one here
@@ -112,12 +112,12 @@ class TECCLSolver(object):
         the feasible search and the iterative epoch search solve the same demand), and how many
         chunks the initial feasible-time estimate assumes per (source, destination).
 
-        A variable-size collective has no per-pair count: the estimate (num_chunks * n / 2 chunk
-        times) is sized from its busiest port instead, so that the product is the most chunks any
-        rank sends or receives -- an upper bound however skewed the matrix is."""
+        A demand file has no per-pair count: the estimate (num_chunks * n / 2 chunk times) is sized
+        from its busiest port instead, so that the product is the most chunks any rank sends or
+        receives -- an upper bound however skewed the demand is."""
         self.demand = demand
-        if epoch_search_chunks is None and getattr(demand, "request", None) is not None:
-            from teccl.solvers.demand_input import max_rank_chunks
+        if epoch_search_chunks is None and demand.units is not None:
+            from teccl.solvers.demand_report import max_rank_chunks
             epoch_search_chunks = (2 * max_rank_chunks(demand.layout)
                                    / len(self.topology_obj.capacity))
         self.epoch_search_chunks = (epoch_search_chunks if epoch_search_chunks is not None
@@ -128,10 +128,10 @@ class TECCLSolver(object):
         the topology the dual is solved on."""
         instance = self.user_input.instance
         self.reduction = ReductionContext(
-            collective=instance.collective.name.lower(),
+            collective=requested.name,
             contributors=contributors_of(requested.tensor), topology=self.topology_obj,
             root=requested.root, reduce_skew=instance.reduce_skew,
-            request=getattr(requested, "request", None),
+            units=requested.units,
             # On unless explicitly off. It shifts the REDUCTION; the dual itself must not be
             # left-shifted (that would push the reduction late), so the instance's own flag,
             # which the MILP and the stitch read, is turned off.
@@ -179,15 +179,14 @@ class TECCLSolver(object):
         return info
 
     def _write_replay(self, output_file: str) -> None:
-        """A variable-size collective's realized request next to its schedule, to replay the same
-        traffic (a matrix in nccl-tests' format, or a counts file). Nothing for a fixed-size one."""
-        if getattr(self.demand, "request", None) is None:
+        """An AllToAllV-shaped demand file as nccl-tests' matrix next to its schedule, to run the
+        same traffic there (demand_report.write_replay)."""
+        if self.demand.units is None:
             return
-        from teccl.solvers.demand_input import REPLAY_SUFFIX, write_replay
-        name = self.user_input.instance.collective.name.lower()
-        replay = f"{os.path.splitext(output_file)[0]}{REPLAY_SUFFIX[name]}"
-        write_replay(replay, self.demand.request.requested)
-        print(f'Requested bytes written to {replay}')
+        from teccl.solvers.demand_report import write_replay
+        replay = write_replay(os.path.splitext(output_file)[0], self.demand.units)
+        if replay:
+            print(f'Requested bytes written to {replay}')
 
     def _require_hierarchy(self) -> None:
         if not self.topology_obj.cells:
@@ -271,7 +270,6 @@ class TECCLSolver(object):
 
     def get_solver(self, user_input: UserInputParams, topology: Topology) -> BaseFormulation:
         """A formulation of THIS solve's demand (self.demand) under `user_input`."""
-        collective = user_input.instance.collective
         formulation = self._resolve_formulation(user_input, topology)
         demand = self.demand
 
@@ -303,7 +301,7 @@ class TECCLSolver(object):
                     f"Solve it with the MILP, or declare no reducing switch.")
             if not demand.volumes:
                 raise NotImplementedError(
-                    f"{collective.name} is solved through its multicast dual, which the LP cannot "
+                    f"{demand.name} is solved through its multicast dual, which the LP cannot "
                     f"represent on a flat (per-identity) level; use the MILP.")
         return LPFormulation(user_input, topology, demand)
 
@@ -470,7 +468,7 @@ class TECCLSolver(object):
         algo = ring_solve.intra_algo()
 
         prefix = instance.hierarchy_prefix or \
-            f"{user_input.topology.name}_{instance.collective.name.lower()}"
+            f"{user_input.topology.name}_{self.demand.name}"
         if algo != ring_solve.ALGO_CROSSBAR:
             # Tag the non-default algorithm into the artifact names so an A/B cannot silently
             # overwrite its own baseline.
@@ -489,18 +487,16 @@ class TECCLSolver(object):
         # The fine demand is this solve's own (requested_demand, quantized like any other), so
         # num_chunks means the same thing in both modes: chunks per source per destination.
         info, solution = solve_hierarchical(
-            topology, level_input, instance.collective, instance.num_chunks,
+            topology, level_input, self.demand.name, instance.num_chunks,
             fine_demand=self.demand.tensor,
             prefix=prefix, debug=instance.debug, level_chunk=instance.level_chunk,
             left_shift=instance.left_shift, layout=self.demand.layout)
         subdivision = solution.resolution.subdivision if solution.resolution is not None else 1
-        units = getattr(self.demand, "request", None)
-        if units is not None:
-            # The v-collective's report, as a flat solve's formulation writes it (its labels are
-            # the root layout refined by Q), plus every level's chunk unit and padding.
-            from teccl.solvers.demand_input import attach_demand_section
-            attach_demand_section(info, units, topology, instance.collective.name.lower(),
-                                  refinement=subdivision,
+        if self.demand.units is not None:
+            # The demand's report, as a flat solve's formulation writes it (its labels are the root
+            # layout refined by Q), plus every level's chunk unit and padding.
+            from teccl.solvers.demand_report import attach_demand_section
+            attach_demand_section(info, self.demand.units, topology, refinement=subdivision,
                                   levels=getattr(solution, "level_units", None))
 
         if instance.hierarchy_side_outputs and solution.resolution is not None:

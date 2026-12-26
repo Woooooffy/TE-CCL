@@ -11,24 +11,14 @@
     },
     "GurobiParams": {},
     "InstanceParams": {
-        "collective": 9,
-        "demand": {
-            "source": "counts",
-            "counts": [
-                53437500, 53437500, 53437500, 53437500, 53437500, 53437500, 53437500, 53437500,
-                53437500, 53437500, 53437500, 53437500, 53437500, 53437500, 53437500, 53437500,
-                53437500, 53437500, 53437500, 53437500, 53437500, 53437500, 53437500, 53437500,
-                53437500, 53437500, 53437500, 53437500, 53437500, 53437500, 53437500, 53437500
-            ],
-            "chunk": {
-                "unit": {
-                    "bytes": 2671875
-                },
-                "rounding": "ceil"
-            }
+        "demand_file": "teccl/demands/hetero_case1_c_w1_reduce_scatterv.json",
+        "chunk": {
+            "unit": {
+                "bytes": 2671875
+            },
+            "rounding": "ceil"
         },
         "formulation": 1,
-        "num_chunks": 1,
         "dual_schedule_file": "Schedules/hetero_case1_c_n1_hierarchical_w1_allgatherv_milp_flat.json",
         "schedule_output_file": "Schedules/hetero_case1_c_n1_hierarchical_w1_reduce_scatterv_innet_reversed.json"
     }

@@ -26,9 +26,12 @@ import tempfile
 
 import numpy as np
 
+from teccl.demand_gen.basic import from_matrix
 from teccl.hierarchy.milp_routing import MilpGroup, PreservingDemand, column_fills
 from teccl.input_data import Collective, Formulation, ObjectiveType, UserInputParams
 from teccl.sends import Branch, Send
+from teccl.solvers.demand import participants, write_demand
+from teccl.topologies.hetero_tapered_cluster import HeteroTaperedCluster
 
 logging.disable(logging.WARNING)
 
@@ -78,8 +81,11 @@ def _input(formulation, policy, out):
         setattr(ui.instance, k, conv(v) if conv else v)
     ui.gurobi.log_file = ""
     i = ui.instance
-    i.collective, i.formulation = Collective.ALLTOALLV, formulation
-    i.demand = {"source": "matrix", "matrix": _skewed_matrix(), "unit": "chunks"}
+    i.collective, i.formulation = None, formulation
+    chunk = round(ui.topology.chunk_size * 1e9)
+    gpus = participants(HeteroTaperedCluster(ui.topology))
+    i.demand_file = out + ".demand.json"
+    write_demand(i.demand_file, from_matrix(np.asarray(_skewed_matrix()) * chunk, gpus))
     if formulation == Formulation.MILP:                 # the sample's LP objective is PAPER
         i.objective_type = ObjectiveType.LEXICOGRAPHIC
     i.switch_copy = False

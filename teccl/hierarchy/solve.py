@@ -48,6 +48,7 @@ than the outer one, and where that premise holds the deadline is met with 6-25x 
 import copy
 import logging
 from collections import defaultdict
+from dataclasses import replace
 from typing import Callable, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
 from teccl.hierarchy import crossbar_solve, ring_solve
@@ -85,8 +86,11 @@ class LevelContext:
     """
 
     def __init__(self, user_input=None, solve_flat_hook=None, debug: bool = False,
-                 max_depth: int = 8, root_level_chunk: Optional[int] = None) -> None:
+                 max_depth: int = 8, root_level_chunk: Optional[int] = None,
+                 name: Optional[str] = None) -> None:
         self.user_input = user_input
+        # What the user asked for (Demand.name): every level's schedule and log carry it.
+        self.name = name
         self.solve_flat_hook = solve_flat_hook
         self.debug = debug
         self.max_depth = max_depth
@@ -210,7 +214,7 @@ def _level_row(ctx: LevelContext, depth: int, coarse, mapping, fine_tensor) -> O
 
     A row must match the graph AND answer the same question the level's formulation would. The
     crossbar row sends every chunk directly (`direct_only`). With one destination cell per chunk
-    (AllToAll and its variable-size form) nothing beats that on one switch: a relay only adds load,
+    (AllToAll and AllToAllV) nothing beats that on one switch: a relay only adds load,
     and there is nothing to copy. A chunk wanted by several cells (AllGather, Broadcast, and
     ReduceScatter as its dual) can instead be copied at the switch or relayed by a cell that has
     it, which takes load off a cell that sends more than it receives; the MILP models both, so a
@@ -413,7 +417,8 @@ def gurobi_level_solver(problem: Subproblem, ctx: LevelContext, mapping,
         ui.instance.schedule_output_file = ""
     # A level's demand is a handful of coarse commodities, so its initial feasible-time search is
     # sized for one chunk per (source, destination) -- what it has always been sized for.
-    solver = solve_on_topology(ui, topo, quantized.demand, epoch_search_chunks=1)
+    solver = solve_on_topology(ui, topo, replace(quantized.demand, name=ctx.name),
+                               epoch_search_chunks=1)
     best = getattr(solver, "best_solver", None)
     if best is None:
         raise RuntimeError(f"level depth={problem.depth} produced no solved formulation")
@@ -796,8 +801,9 @@ def solve_hierarchical(topology: Topology, user_input, collective, num_chunks: i
     left_shift:      re-time the stitched schedule before it is serialized (teccl/retime.py; see
                      flat_schedule.build_flat_schedule). Applies to the final schedule only -- the
                      levels' own timing is what the stitch lays out.
+    collective:      a Collective, or the name of the demand in `fine_demand`.
     layout:          the fine demand's DemandLayout, which names its chunk labels; required for a
-                     variable-size demand, derived from the collective for a fixed one.
+                     demand file's, derived from the collective for a uniform one.
 
     The returned LevelSolution carries `level_units` (LevelContext.level_units): every level's
     chunk unit and padding.
@@ -809,7 +815,8 @@ def solve_hierarchical(topology: Topology, user_input, collective, num_chunks: i
     if fine_demand is None:
         fine_demand = build_demand(collective, topology, num_chunks)
 
-    ctx = LevelContext(user_input=user_input,
+    name = getattr(collective, "name", str(collective)).lower()
+    ctx = LevelContext(user_input=user_input, name=name,
                        solve_flat_hook=solve_flat_hook or gurobi_level_solver,
                        debug=debug, root_level_chunk=level_chunk)
 
@@ -836,7 +843,7 @@ def solve_hierarchical(topology: Topology, user_input, collective, num_chunks: i
     # axis it lays out is provably the axis the recursion folded onto.
     info, _records = build_flat_schedule(
         res, solution.flows, topology, fine_demand, coarse_epoch,
-        getattr(collective, "name", str(collective)).lower(),
+        name,
         grid=(solution.delta, solution.rounds_per_epoch), left_shift=left_shift, layout=layout)
     if write_outputs:
         from teccl.sends import schedule_json

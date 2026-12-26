@@ -18,19 +18,9 @@
         "optimality_tol": 0.0001
     },
     "InstanceParams": {
-        "collective": 9,
-        "demand": {
-            "source": "counts",
-            "counts": [
-                32882688, 32882688, 32882688, 32882688, 32882688, 32882688, 32882688, 32882688,
-                32882688, 32882688, 32882688, 32882688, 32882688, 32882688, 32882688, 32882688,
-                73986048, 73986048, 73986048, 73986048, 73986048, 73986048, 73986048, 73986048,
-                73986048, 73986048, 73986048, 73986048, 73986048, 73986048, 73986048, 73986048
-            ],
-            "chunk": {"unit": {"bytes": 36993024}, "rounding": "ceil"}
-        },
+        "demand_file": "teccl/demands/hetero_case1_a_w1_reduce_scatterv.json",
+        "chunk": {"unit": {"bytes": 36993024}, "rounding": "ceil"},
         "formulation": 1,
-        "num_chunks": 1,
         "epoch_type": 2,
         "epoch_multiplier": 1,
         "epoch_duration": -1,

@@ -3,6 +3,10 @@
 Status: DESIGN 2026-12-23 (rev 2), against main 6d883db. P0 and P1 BUILT 2026-12-23 on branch
 `demand-identity` (uncommitted); see §16 for what was built and how it deviates from the plan below.
 Rev 3 (2026-12-24) adds §17, union demand: several collectives in one solve (phase P8).
+Rev 4 (2026-12-26, branch `demand-records`) replaces the demand INPUT: one generic demand file
+instead of a `demand` block per collective, and no v-collective enum values. §4 and §6 are rewritten
+and current; §23 says what changed. The "as built" sections (§16, §18-§22) are the record of their
+phase and still use the old names.
 
 Rev 2 records three decisions (§12):
 * XML stays the output, for simulation.
@@ -139,65 +143,68 @@ order is not used. A custom rank -> GPU permutation is O6.
 
 ## 4. Demand input
 
-### 4.1 Collectives
+A demand is a declaration of how much data must go from where to where. The solver reads one generic
+form of it and knows no application; anything that computes sizes from a scenario (MoE, FSDP, a
+benchmark's pattern) is a generator outside the solver that writes that form.
 
-```python
-class Collective(Enum):
-    ...
-    ALLTOALLV = 7        # P x P byte matrix
-    ALLGATHERV = 8       # length-P byte vector; every rank receives every contribution
-    REDUCE_SCATTERV = 9  # length-P shard sizes, reduced to each owner (dual of ALLGATHERV)
-```
+### 4.1 Two ways to ask
 
-* A v-collective needs a `demand` block; a fixed-size collective must not have one.
-* `num_chunks` stays at its default of 1 for v-collectives.
+| `InstanceParams` | for | size |
+|---|---|---|
+| `collective` (1-6) | the uniform collectives: AllGather, AllToAll, Gather, Broadcast, ReduceScatter, Reduce | `num_chunks` x `chunk_size` |
+| `demand_file` | everything else, AllToAllV / AllGatherV / ReduceScatterV included | the bytes in the file |
 
-### 4.2 JSON
+Exactly one of the two; both or neither is an error. With a demand file `num_chunks` stays 1.
+
+### 4.2 The demand file
 
 ```json
-"TopologyParams": { "name": "RailOptimizedSpineLeaf", "chunk_size": 0.001,
-                    "active_node_indices": ["0-7", "64-71"] },
-"InstanceParams": {
-  "collective": 7,
-  "demand": { "source": "moe_expected", "tokens_per_rank": 4096, "bytes_per_token": 14336,
-              "top_k": 8, "num_experts": 64, "popularity": {"zipf": 1.0},
-              "chunk": {"unit": {"bytes": 1048576}, "rounding": "ceil"} }
-}
+{ "name": "allgatherv",
+  "op": "copy",
+  "transfers": [
+    {"src": 0, "dst": ["0-3"], "bytes": 1000},
+    {"src": 2, "dst": ["0-3"], "bytes": 500} ] }
 ```
 
-`demand.source` is one of:
+One transfer says: **`src` holds these bytes, and every GPU in `dst` needs all of them.** `dst` is a
+set because (src, dst, bytes) triples alone cannot tell "the same block to three GPUs" from "three
+different blocks", which is the whole difference between AllGather and AllToAll for a solver that
+can copy.
 
-| source | fields | coll | notes |
-|---|---|---|---|
-| `matrix_file` | `matrix_file` | A2AV | **nccl-tests format** (`NCCL_TESTS_ALLTOALLV_MATRIX_FILE`): whitespace-separated, row i = sender rank i, entry [i][j] = bytes i -> j; exactly P x P |
-| `matrix` | `matrix` | A2AV | the same, inline |
-| `nccl_spread` | `size_bytes`, `elt_size` (4), `spread` (1.0) | A2AV | upstream nccl-tests' generated pattern, bit for bit (§4.3) |
-| `rccl_rotated` | `count`, `elt_size` (4) | A2AV | rccl-tests `alltoallv_perf` (§4.3) |
-| `moe_expected` | see §4.3 | A2AV | deterministic **predicted** MoE dispatch matrix |
-| `counts` / `counts_file` | length-P list, or one integer per line | AGV, RSV | rank i's contribution (AGV) or owned shard (RSV) |
-| `union` | `components` | UNION | several collectives in one solve (§17) |
+* **`src`, `dst`**: node ids of the topology: an id, or a list of ids and `"lo-hi"` runs. A set that
+  includes the transfer's own GPU also keeps the block there: a buffer slot, never network traffic.
+* **`op`**: `copy` or `reduce`. A reduction's transfer is the mirror image: `src` is the set of
+  contributors and `dst` the one owner that ends with their sum. One op per file, because a reduction
+  is solved on the reversed topology.
+* **`name`**: what the collective is called: the schedule's `0-Collective`, the XML's `coll`, file
+  names. Any name works, with two rules. `alltoallv`, `allgatherv` and `reduce_scatterv` promise that
+  collective's shape, which is checked. The uniform collectives' names are taken.
+* **Participants** are the GPUs in some transfer. The rest only relay; `active_node_indices` is not
+  needed, and if it is given, every GPU in the file must be on it.
+* **Refused**: an unknown field, bytes that are not a positive integer, two transfers with the same
+  (src, dst), a switch or a passive GPU.
 
-Common fields:
-* `unit` (`"bytes"` or `"chunks"`) and `scale`, the analogue of `NCCL_TESTS_ALLTOALLV_MATRIX_SCALE`.
-* `chunk`: the **root chunk policy**, the same `ChunkPolicy` type the hierarchy levels use (§5.3).
-  The default is `{"unit": {"bytes": chunk_size}, "rounding": "ceil"}`.
-* `max_identities`: a guard on the total chunk count, default 65536.
+`chunk` in `InstanceParams` says how bytes become chunks (§4.4). It is not in the file, because it is
+a solver setting: one demand is solved at several chunk sizes.
 
-`cli/solve.py` parses the block with `DemandInput.from_json`, which rejects unknown keys.
+**Replay.** For an AllToAllV-shaped demand the run also writes `<prefix>_a2av_matrix.txt`, to run the
+same traffic in nccl-tests (`NCCL_TESTS_ALLTOALLV_MATRIX_FILE`).
 
-**Diagonal.** Self traffic is kept in the buffers; it becomes a local copy in the XML. It is never a
-network demand, because the tensor leaves `s == t` empty. nccl-tests counts it in bandwidth, and so
-do we (§8).
+### 4.3 Generators (`teccl/demand_gen`)
 
-**Replay file.** Every v-run writes the realized matrix, in requested bytes, as
-`<prefix>_a2av_matrix.txt` in nccl-tests format. The same traffic can then be replayed with
-`NCCL_TESTS_ALLTOALLV_MATRIX_FILE`.
+`python -m teccl.demand_gen <generator> ... -o teccl/demands/<name>.json`. The command is recorded in
+the file as `generated_by`. The solver never imports the package. Everything is deterministic; the
+random ones take a seed.
 
-### 4.3 Generators
+| generator | writes |
+|---|---|
+| `matrix`, `counts` | a byte matrix in nccl-tests' format, or one count per GPU, that you already have |
+| `nccl-spread`, `rccl-rotated` | the two test suites' own AllToAllV patterns, below |
+| `random` | random sizes (uniform or log-uniform), a random choice of pairs and of participants |
+| `moe` | expected MoE dispatch or combine traffic, below |
+| `fsdp` | a layer sharded in proportion to a weight per GPU, as AllGatherV or ReduceScatterV |
 
-All generators are deterministic; any future random one must take a seed.
-
-**`nccl_spread`**, after upstream nccl-tests `src/alltoallv.cu`, computed in double precision and
+**`nccl-spread`**, after upstream nccl-tests `src/alltoallv.cu`, computed in double precision and
 then cast, as the C code does:
 
 ```
@@ -208,7 +215,7 @@ d          = (j - i) mod P
 B[i][j]    = int((1 - s) * total / P  +  s * d * total / (P*(P-1)/2))  &  ~15
 ```
 
-**`rccl_rotated`**, after rccl-tests `src/alltoallv.cu`:
+**`rccl-rotated`**, after rccl-tests `src/alltoallv.cu`:
 
 ```
 chunk   = count * 2 // P
@@ -218,47 +225,36 @@ B[r][i] = C[r][i] * elt_size
 
 Parity with a given `-b` is unverified until rccl-tests' `common.cu` is read (O7).
 
-**`moe_expected`**: the expected dispatch traffic for a known or predicted expert load. This is the
-first target (decision O4).
+**`moe`**: the expected dispatch traffic for a known or predicted expert load, the first target
+(decision O4).
 
-* **Fields:**
-  * `tokens_per_rank` (int, or a length-P list);
-  * `bytes_per_token` (hidden x dtype size);
-  * `top_k`;
-  * `num_experts`;
-  * `placement`: the expert -> rank list. Default is round-robin contiguous: `E/P` experts per
-    rank.
-  * `popularity`: an explicit length-E load vector (from profiling, or EPLB's history: expert e's
-    share of all picks; a share above 1/top_k is impossible and refused), or `{"zipf": alpha}`, the
-    weights (e+1)^-alpha of a token's draws. The ordering of experts is a parameter:
-    `"hot_order": "spread" | "packed"` puts the hot experts on different ranks or on the same rank.
-* **Formula:**
-  ```
-  picks_e  = P(a token's top_k DIFFERENT experts include e), <= 1, summing to top_k
-             (zipf: draws without replacement, computed exactly; a list: top_k * share_e)
-  picks[t] = sum of picks_e over experts e placed on t
-  B[s][t]  = round(tokens_s * picks[t] * bytes_per_token)
-  ```
-  Until 2026-12-26 zipf used top_k * p_e, i.e. draws WITH replacement: 2.34 picks of the hottest of
-  64 experts per token at top-8, alpha 1.2, where the most possible is 1 (now 0.97).
-  * `phase`: `"dispatch"` (default) or `"combine"`, the transpose: outputs return to the tokens' ranks.
-* **What it is:** an expectation, not a sample, so it is the "typical predicted matrix" a schedule
-  would be built for.
-* **Not included:** per-node dedup, i.e. a token sent once per node even when several of its top-k
-  experts live there. That makes the demand a multicast, so it is P7's identity form, not a matrix.
+```
+picks_e = P(a token's top_k DIFFERENT experts include e), <= 1, summing to top_k
+          (zipf: weights (e+1)^-alpha, draws without replacement, computed exactly;
+           a given load: top_k * share_e, refused above 1)
+B[s][t] = round(tokens_s * token_bytes * sum of picks_e over the experts e on t)
+```
+
+`hot` = `spread` or `packed` puts the hot experts on different GPUs or on the same one. `combine` is
+the transpose: outputs return to the tokens' GPUs. It is an expectation, not a sample. Not included:
+a token sent once per host although several of its experts live there. The file can say that (one
+transfer, several `dst`), but ncclize cannot lower it yet (§7.1).
 
 ### 4.4 The root quantization is a `ChunkPolicy`
 
-Bytes become chunks through the same `quantize` the levels use (§5.3). At the root:
-* a **class** is a (source GPU, destination set) pair;
-* its **size** is in bytes;
-* `{"unit": {"bytes": x}}` is the explicit chunk size;
-* `"holder"` is the gcd of the classes' bytes, which is what rev 1 called `gcd`;
-* `{"gcd_multiple": k}` is k times that gcd;
-* `rounding` is `exact` or `ceil`.
+Bytes become chunks through the same `quantize` the levels use (§5.3):
 
-The chunk byte size is applied to the topology with `Topology.set_chunk_bytes` (§5.2), not by
-rebuilding the topology.
+```json
+"chunk": {"unit": {"bytes": 1048576}, "rounding": "ceil", "max_chunks": 65536}
+```
+
+* a **class** is one transfer, and its **size** is its bytes;
+* `{"bytes": x}` is the explicit chunk size, `"holder"` the gcd of the transfers' bytes, and
+  `{"gcd_multiple": k}` is k times that gcd;
+* `rounding` is `exact` or `ceil`; `max_chunks` guards the total count;
+* without `chunk`: chunks of the topology's `chunk_size`, rounded up.
+
+The chunk size is applied to the topology with `Topology.set_chunk_bytes` (§5.4), not by rebuilding it.
 
 ## 5. One solve call, recursive
 
@@ -427,63 +423,47 @@ uniform addresses equal today's (§6.2), which is what makes the switch provable
 
 ## 6. `DemandLayout`: shared by solver and ncclize
 
-New module **`teccl/solvers/demand_layout.py`**, depending on numpy only, because ncclize imports it.
+`teccl/solvers/demand_layout.py` depends on numpy and the node-id lists only, because ncclize imports
+it. A layout is a set of blocks, the transfers of §4.2 counted in chunks:
 
 ```python
-@dataclass(frozen=True)
-class DemandLayout:
-    kind: str                       # "alltoallv" | "allgatherv" | "reduce_scatterv"
-    ranks: Tuple[int, ...]          # rank -> topology node id (§3.3)
-    chunk_bytes: int
-    counts: Tuple                   # chunks: P x P (A2AV) or length P (AGV/RSV)
-    fill_bytes: Tuple               # bytes actually requested per block (<= counts * chunk_bytes)
+class Block:                        # `src` holds `chunks` chunks that every GPU in `dsts` ends with
+    src: int; dsts: Tuple[int, ...]; chunks: int
 
-    def send_chunks(self, r), recv_chunks(self, r)
-    def sdispl(self, s, t), rdispl(self, t, s)
-    def width(self)                           # W = max_r send_chunks(r)
-    def destinations(self, s, ci)             # ranks; () for padding or diagonal slots
-    def address(self, s, ci)                  # §6.2
-    def tensor(self, num_nodes)               # demand[node][node][W], int32
-    def to_json(self), from_json(d)           # schedule section "12-Demand"
+class DemandLayout:                 # DemandLayout(blocks), kept in (dsts, src) order
+    ranks, width, num_addresses
+    block(s, label), address(s, label), destinations(s, label)
+    refine_label(s, label, j, Q), refined(Q), tensor(num_nodes)
 ```
 
-### 6.1 Identities are send-buffer offsets
+There is no `kind`: AllToAll is `(s, {t})` for every pair, AllGather `(s, everyone)`, Gather
+`(s, {root})`, Broadcast `(root, everyone)`, and any other demand is its own blocks. A reduction is
+stored as its multicast dual. `has_shape(pairs, shape)` answers "are these AllToAll's blocks?" for the
+one place that must know, the lowering (§7.1).
 
-The solver's chunk index for source s is the chunk's offset in s's send buffer, diagonal block
-included.
-* **A2AV:** `ci` in `[sdispl(s,t), sdispl(s,t) + C[s][t])` is wanted by t (when t != s).
-* **AGV:** `ci < c[s]` is wanted by every other rank.
-* **RSV:** the AGV tensor with `combining=True`, through `reduction.py`.
+### 6.1 Labels
 
-Labels are therefore source-local. `flat_schedule._chunk_label`'s `dst_major` is false for every
-v-name, and sub-chunk refinement keeps writing `ci * Q + j`. `chunk_symmetry_breaking`'s
-"identical demand columns" are exactly the chunks of one (s, t) block.
+A chunk label c of source s interleaves s's blocks: chunk 0 of every block in `dsts` order, then chunk
+1 of every block that still has one. For uniform AllToAll that is `k * P + t`. Nothing reads a label
+arithmetically; everything goes through `block`, `address` and `refine_label`.
 
-### 6.2 Addresses: concatenated receive buffers
+### 6.2 Addresses
 
-For A2AV, with `A_t = sum over t' < t of recv_chunks(t')`:
+Addresses number the blocks' chunks consecutively, blocks in (dsts, src) order. That is the
+concatenated receive buffers for AllToAll(V), and the gathered buffer for AllGather(V).
 
-```
-address(s, ci) = A_t + rdispl(t, s) + (ci - sdispl(s, t))      (t = the block ci falls in)
-```
+**Why this order.** ncclize assigns buffer slots by sorting addresses, so a sender's input buffer
+comes out by destination and a receiver's output buffer by source, the `sdispls` / `rdispls` order,
+and `chunk_up(F)`, which maps `a -> a*F + i`, preserves both.
 
-For AGV and RSV: `address(s, ci) = sum over s' < s of c[s'] + ci`.
-
-**Why this ordering.** ncclize assigns buffer slots by sorting addresses
-(taccl_ncclize.py:866-881). With this addressing:
-* each sender's sorted addresses come out in `sdispls` order;
-* each receiver's come out in `rdispls` order;
-* `chunk_up(F)`, which maps `a -> a*F + i`, preserves both.
-
-**Regression anchors.** A uniform matrix gives `(t*P + s)*S + j`, exactly
-`alltoall(P).chunk_up(S)`. Uniform AGV gives `s*S + j`, exactly `allgather(P).chunk_up(S)`.
-`__post_init__` asserts the two sort-order properties.
+**Regression anchors.** Uniform blocks of S chunks give exactly the indices of `alltoall(P).chunk_up(S)`
+and `allgather(P).chunk_up(S)`.
 
 ### 6.3 Solve-side plumbing
 
-* `resolve_layout(instance, topology)` is pure and recomputed per call (P² work).
-* Both formulations write `"12-Demand": layout.to_json() | {"refinement": 1, "report": ...}`.
-  `flat_schedule.serialize` writes `"refinement": Q`, which ncclize needs.
+* A solve of a demand file writes `"12-Demand"`: `collective`, `op`, `unit_bytes`, `rounding`,
+  `refinement` (Q; 1 for a flat solve), `transfers` (the file's, each with its `chunks`), `report`, and
+  a hierarchy's `levels`. ncclize rebuilds the layout from it (`section_layout`).
 * **MILP dead slots** (padding past `send_chunks`, and the diagonal): give their flows `ub=0` in
   `initialize_variables`. Iterate only live slots if build time shows it matters.
 
@@ -492,6 +472,10 @@ For AGV and RSV: `address(s, ci) = sum over s' < s of c[s'] + ci`.
 Decision O1: the output stays MSCCL-style XML, consumed by the simulator.
 
 ### 7.1 Parsing
+
+**What lowers today:** demands whose blocks have AllToAll's or AllGather's shape, under any name, and
+the reduction of the latter. Any other demand solves, and ncclize refuses it with the reason; the work
+is the buffer assignment for a block that some but not all GPUs want.
 
 * **`detect_collective`** returns the v-names; a v-schedule must carry `12-Demand`.
 * **The three decoders** gain a **layout** addressing mode:
@@ -707,6 +691,10 @@ change in the refactor cannot hide behind a feature change.
 
 ## 15. Files
 
+(As planned in rev 2. Since rev 4: `solvers/demand.py` parses demand files, `solvers/demand_report.py`
+writes the report, `demand_gen/` generates files, `demands/` holds them, `solvers/demand_input.py` is
+gone.)
+
 New:
 * `teccl/solve.py`: `solve_demand`, `SolveContext`, `SolveResult`
 * `teccl/solvers/quantize.py`: `ChunkPolicy`, `quantize`, `Quantized`
@@ -817,6 +805,12 @@ Motivating workloads (heterogeneous Case-1 study, 2026-12-24):
   that shares hosts with the others (all reducing).
 
 ### 17.2 Input
+
+**Rev 4 makes most of this section unnecessary.** A demand file already holds several collectives of
+one op: write all their transfers in one file, under a name of its own. What is left of P8 is the
+lowering (§7.1), a tag per transfer if the report or the simulator must split the buffers back into
+calls, and two transfers with the same (src, dst) set, which a file refuses today. The `UNION` enum
+value and `components` input below are superseded.
 
 ```json
 "InstanceParams": {
@@ -1294,3 +1288,37 @@ relays.
 schedules of [7] exercise it). An in-switch reduction (a merged recv) into an empty relay slot is
 lowered as a merged `r`, but no test produces one.
 
+## 23. As built: demand files (2026-12-26, branch `demand-records`)
+
+**Why.** Every new kind of demand needed an enum value, a parser branch, a layout kind and a decoder
+case, and the MoE and FSDP arithmetic lived in the solver. All of them were one statement, "these bytes
+go from here to there", so the solver now reads that statement and nothing else.
+
+| before | now |
+|---|---|
+| `collective: 7 / 8 / 9` + `demand: {"source": ...}` | `demand_file` + `chunk` |
+| `demand.chunk`, `demand.max_identities` | `chunk`, `chunk.max_chunks` |
+| `solvers/demand_input.py`: sources, MoE, report | `solvers/demand.py` (file), `demand_gen/` (scenarios), `solvers/demand_report.py` |
+| `DemandLayout(kind, ranks, counts)` | `DemandLayout(blocks)` |
+| `12-Demand.requested_bytes`, `.layout` | `12-Demand.transfers` |
+
+**What changed in results:** nothing, on what was compared. Every sample input gives the same tensor,
+chunk size and capacities as before, and every saved schedule that lowered before gives a
+byte-identical XML and sidecar.
+
+**What changed in behaviour:**
+* `InstanceParams.collective` has no default; an input that names neither it nor `demand_file` is
+  refused (it used to mean AllGather).
+* A GPU in no transfer is not a participant. A matrix row and column of zeros used to keep its slot in
+  `0-Participants` and the sidecar.
+* `<prefix>_agv_counts.txt` and `_rsv_counts.txt` are no longer written: the demand file is that record.
+* `max_send_bytes` / `max_recv_bytes` in the report are buffer sizes, own block included. For AllGatherV
+  the receive figure used to leave it out.
+* A uniform Broadcast's addresses start at 0 for every root.
+
+**Old schedules** hold the old `12-Demand`, which ncclize refuses; `python -m teccl.demand_gen
+upgrade-schedule FILE...` rewrites it in place.
+
+**Tests:** `solvers/demand_test.py`, `solvers/demand_layout_test.py`, `demand_gen/demand_gen_test.py`,
+`ncclize/vcollective_test.py`, `examples/hierarchy_demand_file_test.py` (some GPUs taking part, through
+the hierarchy).

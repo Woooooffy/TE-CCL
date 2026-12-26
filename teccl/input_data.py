@@ -103,6 +103,8 @@ class ObjectiveType(Enum):
     LEXICOGRAPHIC = 6
 
 class Collective(Enum):
+    """The uniform collectives, sized by InstanceParams.num_chunks. Any other demand, AllToAllV and
+    AllGatherV included, is written in a demand file (InstanceParams.demand_file)."""
     ALLGATHER = 1
     ALLTOALL = 2
     GATHER = 3    # every (non-root) GPU sends its distinct data to a single root GPU
@@ -111,16 +113,6 @@ class Collective(Enum):
     # in time (teccl/reduction.py, teccl/reduction_design.md).
     REDUCE_SCATTER = 5  # GPU s ends with the reduction of every GPU's shard s
     REDUCE = 6          # the root ends with the reduction of every GPU's data
-    # Variable-size collectives: the bytes per (source, destination) come from InstanceParams.demand
-    # (teccl/solvers/demand_input.py, teccl/demand_input_design.md).
-    ALLTOALLV = 7       # a P x P byte matrix: rank s sends demand[s][t] bytes to rank t
-    ALLGATHERV = 8      # a length-P byte vector: every rank receives rank s's counts[s] bytes
-    REDUCE_SCATTERV = 9 # a length-P byte vector: rank s ends with the reduction of every rank's
-                        # shard s, counts[s] bytes (the dual of ALLGATHERV, as REDUCE_SCATTER is
-                        # of ALLGATHER)
-
-# Collectives whose sizes come from InstanceParams.demand rather than num_chunks.
-V_COLLECTIVES = (Collective.ALLTOALLV, Collective.ALLGATHERV, Collective.REDUCE_SCATTERV)
 
 class Formulation(Enum):
     """
@@ -269,21 +261,22 @@ class SolutionMethod(Enum):
 
 @dataclass
 class InstanceParams:
-    collective: Collective = Collective.ALLGATHER
+    # What to solve: a uniform collective, or a demand file. Exactly one.
+    collective: Collective = None
+    # A demand file (teccl/solvers/demand.py): a list of "src holds these bytes, every GPU in dst
+    # needs them", and the collective's name. Its path is relative to the working directory, like
+    # topo_file. teccl/demand_gen writes them.
+    demand_file: str = ""
+    # How a demand file's bytes become chunks: {"unit": ..., "rounding": "exact" | "ceil"}
+    # (teccl/solvers/quantize.py; "unit" is usually {"bytes": n}), and optionally "max_chunks", a
+    # guard on their number. None = chunks of the topology's chunk_size, rounded up.
+    chunk: dict = None
     # Solver formulation. None = the default: per collective for a flat solve (ALLGATHER->MILP,
     # everything else->LP), LP at every level of a hierarchical one. Scalar or a per-level LIST in a
     # hierarchical solve, like epoch_type (see resolve_formulation).
     formulation: Union[Formulation, List[Formulation]] = None
     root: int = 0 # Root GPU index for rooted collectives (GATHER / REDUCE destination, BROADCAST source); ignored otherwise
     num_chunks: int = 1 # Number of chunks to be transferred from each node to each other node
-    # The traffic of a variable-size collective (V_COLLECTIVES): a JSON block naming its source --
-    # for ALLTOALLV a byte matrix, a matrix file in nccl-tests' format, or a generator (nccl_spread,
-    # rccl_rotated, moe_expected); for ALLGATHERV and REDUCE_SCATTERV a per-rank byte list or
-    # counts file (a contribution, or an owned shard) -- and how
-    # bytes become chunks. Parsed and validated by
-    # teccl.solvers.demand_input.DemandInput.from_json; must be unset for a fixed-size collective,
-    # whose size is num_chunks (left at 1 here).
-    demand: dict = None
     # Scalar (one policy for the whole solve) or a LIST indexed by hierarchy level depth, so each
     # level can size its own epoch; depths past the end take the last entry. See
     # resolve_epoch_policy, which is the ONLY place either field should be read. Note epoch_duration

@@ -11,8 +11,10 @@ Per setup, in `outdir` (default teccl/examples/sample_inputs), up to six files,
     z12_spread  Zipf 1.2, the 16 hottest experts on 16 different GPUs (GPU 0 the hottest)
     z12_packed  Zipf 1.2, the 4 hottest experts all on GPU 0, the next 4 on GPU 1, ...
 
-Every file is an AllToAllV solved by the LP. The traffic is not written out: `moe_expected`
-(teccl/solvers/demand_input.py) computes the 32 x 32 byte matrix from the block's fields.
+Every file is an AllToAllV solved by the LP. The traffic is in
+teccl/demands/hetero_case1_w3_<dispatch|combine>_<load>.json, written here too (`python -m
+teccl.demand_gen moe`, whose command each file records). It depends on neither the scenario nor the
+network, so all the setups share the six files.
 
 Hierarchical runs under skew, as the solver stands:
     N1         the root is the closed-form single-switch row, which sends every chunk straight to its
@@ -26,17 +28,18 @@ import json
 import os
 import sys
 
-from teccl.examples.hetero_case1_w1_gen import NETS, SCENARIOS
+from teccl.demand_gen.__main__ import main as demand_gen
+from teccl.examples.hetero_case1_w1_gen import DEMANDS, NETS, SCENARIOS
 
 TOKENS = 4096                            # per attention GPU
 BYTES_PER_TOKEN = 8192 * 2               # hidden size x BF16
-TOP_K, EXPERTS = 8, 64
+TOP_K, EXPERTS_PER_GPU = 8, 4            # 64 experts on GPUs 0-15
 CHUNK = 64 * BYTES_PER_TOKEN             # 1 MiB = 64 tokens; pads the skewed loads 1.6 %, even 0
 CHUNKS_PER_EPOCH = 32                    # on the slowest NIC: whole chunks per NIC and epoch
 LOADS = {
-    "even": ({"zipf": 0.0}, "spread", "every expert equally popular"),
-    "z12_spread": ({"zipf": 1.2}, "spread", "Zipf 1.2, hottest experts on different GPUs"),
-    "z12_packed": ({"zipf": 1.2}, "packed", "Zipf 1.2, the 4 hottest experts all on GPU 0"),
+    "even": (0.0, "spread", "every expert equally popular"),
+    "z12_spread": (1.2, "spread", "Zipf 1.2, hottest experts on different GPUs"),
+    "z12_packed": (1.2, "packed", "Zipf 1.2, the 4 hottest experts all on GPU 0"),
 }
 
 
@@ -52,14 +55,17 @@ def chunks_per_epoch(net, mode, phase, load):
     return CHUNKS_PER_EPOCH * (2 if longer else 1)
 
 
-def demand(load, phase):
-    zipf, order, _ = LOADS[load]
-    return {"source": "moe_expected", "phase": phase,
-            "tokens_per_rank": [0] * 16 + [TOKENS] * 16, "bytes_per_token": BYTES_PER_TOKEN,
-            "top_k": TOP_K, "num_experts": EXPERTS,
-            "placement": [e % 16 for e in range(EXPERTS)],
-            "popularity": zipf, "hot_order": order,
-            "chunk": {"unit": {"bytes": CHUNK}, "rounding": "ceil"}}
+def demand_file(phase, load):
+    return f"{DEMANDS}/hetero_case1_w3_{phase}_{load}.json"
+
+
+def write_demands():
+    for phase in ("dispatch", "combine"):
+        for load, (zipf, hot, _) in LOADS.items():
+            demand_gen(["moe", "--phase", phase, "--attention", "16-31", "--experts", "0-15",
+                        "--experts-per-gpu", str(EXPERTS_PER_GPU), "--tokens", str(TOKENS),
+                        "--token-bytes", str(BYTES_PER_TOKEN), "--top-k", str(TOP_K),
+                        "--zipf", str(zipf), "--hot", hot, "-o", demand_file(phase, load)])
 
 
 def make_input(s, net, mode, phase, load):
@@ -68,8 +74,9 @@ def make_input(s, net, mode, phase, load):
     hier = mode == "hierarchical"
     name = f"hetero_case1_{s}_{net}_{mode}_w3_{phase}_{load}"
     epoch = chunks_per_epoch(net, mode, phase, load) * CHUNK / c["nic"]
-    inst = {"collective": 7, "demand": demand(load, phase), "formulation": 2, "switch_copy": False,
-            "num_chunks": 1, "epoch_type": [3, 1] if hier else 3,
+    inst = {"demand_file": demand_file(phase, load),
+            "chunk": {"unit": {"bytes": CHUNK}, "rounding": "ceil"},
+            "formulation": 2, "switch_copy": False, "epoch_type": [3, 1] if hier else 3,
             "epoch_duration": [epoch, -1] if hier else epoch, "epoch_multiplier": 1,
             "num_epochs": -1, "alpha_threshold": 0.1, "switch_pipeline": True, "symmetry": True,
             "objective_type": 6, "solution_method": 1, "hierarchical": hier}
@@ -93,25 +100,9 @@ def make_input(s, net, mode, phase, load):
         "InstanceParams": inst}
 
 
-def _dump(d, path):
-    """json.dump, with the two per-rank lists laid out in rows (tokens: one row per host of 8 GPUs;
-    placement: one row per 16 experts, so a column is a GPU)."""
-    block, rows = d["InstanceParams"]["demand"], {}
-    for key, width in (("tokens_per_rank", 8), ("placement", 16)):
-        v = block[key]
-        rows[key] = ",\n".join(" " * 16 + ", ".join(map(str, v[i:i + width]))
-                               for i in range(0, len(v), width))
-        block[key] = f"@{key}@"
-    text = json.dumps(d, indent=4)
-    for key, r in rows.items():
-        text = text.replace(f'"@{key}@"', "[\n" + r + "\n            ]")
-    json.loads(text)
-    with open(path, "w") as f:
-        f.write(text + "\n")
-
-
 def main(outdir="teccl/examples/sample_inputs"):
     os.makedirs(outdir, exist_ok=True)
+    write_demands()
     n = 0
     for s in SCENARIOS:
         for net in NETS:
@@ -121,7 +112,9 @@ def main(outdir="teccl/examples/sample_inputs"):
                         if not runs(net, mode, phase, load):
                             continue
                         name, d = make_input(s, net, mode, phase, load)
-                        _dump(d, os.path.join(outdir, name + ".json"))
+                        with open(os.path.join(outdir, name + ".json"), "w") as f:
+                            json.dump(d, f, indent=4)
+                            f.write("\n")
                         n += 1
     print(f"wrote {n} inputs to {outdir}")
 
