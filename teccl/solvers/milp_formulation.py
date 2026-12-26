@@ -41,10 +41,9 @@ class MILPFormulation(BaseFormulation):
     def __init__(self, user_input: UserInputParams, topology: Topology, demand=None) -> None:
         super().__init__(user_input, topology, demand)
         # The chunk-level integer program is demand-tensor driven and never branches on the
-        # collective: it just satisfies self.demand, which teccl.solvers.demand builds per
-        # collective. The solver/log/model labels follow the collective actually being solved,
-        # so an alltoall run does not overwrite an allgather log.
-        self.collective_name = user_input.instance.collective.name.lower()
+        # collective: it just satisfies self.demand. The solver/log/model labels follow the
+        # collective actually being solved (collective_name), so an alltoall run does not overwrite
+        # an allgather log.
         # Whether this level's switches copy (InstanceParams.switch_copy may be per level).
         self.switch_copy = resolve_switch_copy(user_input.instance, user_input.instance.level_depth,
                                                Formulation.MILP)
@@ -79,7 +78,7 @@ class MILPFormulation(BaseFormulation):
                                   if user_input.instance.reduction_dual and bounded
                                   else frozenset())
         self.roles = {}
-        self.solver_name = f"{user_input.instance.collective.name.title()}_MILP"
+        self.solver_name = f"{self.collective_name.title()}_MILP"
         self.required_flows = []
         self.flows_str_info = {}
         # Re-derived in initialize_variables; set here too so a model-less instance (a replayed
@@ -347,7 +346,7 @@ class MILPFormulation(BaseFormulation):
         # dimension stays all num_nodes).
         self.sources = [s for s in self.nodes if self.demand[s].any()]
         # LIVE chunks, per source: the labels some node wants. A DEAD label -- AllToAll's diagonal
-        # block (s's chunks for itself), or the padding past a v-collective source's own total on a
+        # block (s's chunks for itself), or the padding past a source's own total on a
         # chunk axis as wide as the busiest source -- starts with buffer max-demand = 0 at its
         # source (node_constraint_helper), so the chunk never exists and every flow of it is 0.
         # Its variables and rows are therefore skipped like a zero-demand source's: the feasible

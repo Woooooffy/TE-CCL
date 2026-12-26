@@ -38,6 +38,11 @@ class BaseFormulation(ABC):
         if self.demand_spec.root is not None:
             self._validate_root(self.demand_spec.root)
         self.demand = np.asarray(self.demand_spec.tensor, dtype=np.int32)
+        # The name the schedule, the model and the log carry: what the user asked for, which every
+        # level of a hierarchy is part of (Demand.name). A label only: nothing branches on it.
+        self.collective_name = self.demand_spec.name or (
+            user_input.instance.collective.name.lower() if user_input.instance.collective else
+            "demand")
 
         self.num_nodes = len(self.topology.capacity)
         # num_chunks tracks the demand tensor's chunk axis exactly. For the ordinary path this
@@ -179,22 +184,21 @@ class BaseFormulation(ABC):
     # ---------------------------------------------------------------------------------
 
     def write_demand_section(self, info: dict) -> None:
-        """A variable-size collective's "12-Demand" section (demand_input.demand_section): its
-        layout, chunk size and requested bytes, and a report against nccl-tests' bandwidth and the
-        cut bound on the requested bytes. "5-Algo_Bandwidth" becomes nccl-tests' algbw for such a schedule.
-        Nothing is written for a fixed-size collective, whose demand carries no byte request."""
-        units = getattr(self.demand_spec, "request", None)
-        if units is None:
+        """The "12-Demand" section of a solve that read a demand file (demand_report): its transfers
+        in bytes and chunks, and a report against nccl-tests' bandwidth, which "5-Algo_Bandwidth"
+        becomes, and the cut bound. Nothing is written for a uniform collective."""
+        if self.demand_spec.units is None:
             return
-        from teccl.solvers.demand_input import attach_demand_section
-        attach_demand_section(info, units, self.topology,
-                              self.user_input.instance.collective.name.lower(),
+        from teccl.solvers.demand_report import attach_demand_section
+        attach_demand_section(info, self.demand_spec.units, self.topology,
                               getattr(self, "orbit_size", None))
 
     def write_participants(self, info: dict) -> None:
-        """Record the GPUs taking part ("0-Participants"), whichever of active_node_indices /
-        passive_node_indices the input used, so a schedule describes its own participation."""
-        active = getattr(self.topology, "active_indices", None)
+        """Record the GPUs taking part ("0-Participants"), so a schedule describes its own
+        participation: a demand file's, or the ones active_node_indices / passive_node_indices
+        leave."""
+        active = (self.demand_spec.layout.ranks if self.demand_spec.units is not None
+                  else getattr(self.topology, "active_indices", None))
         if active is not None:
             info["0-Participants"] = list(active)
 

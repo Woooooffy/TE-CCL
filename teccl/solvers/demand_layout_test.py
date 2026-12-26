@@ -8,12 +8,14 @@ and XML is unchanged:
   [1] the demand tensors: bit-for-bit the legacy builders', every collective, several chunk-axis
       widths, with and without passive GPUs, on three topologies
   [2] addresses: the legacy ncclize decode (dst-major for AllToAll, src-major otherwise), which is
-      taccl's alltoall(P).chunk_up(S) / allgather(P).chunk_up(S) numbering
+      taccl's alltoall(P).chunk_up(S) / allgather(P).chunk_up(S) numbering; Broadcast, whose one
+      block now starts at 0, the same up to that offset
   [3] refinement labels: the legacy flat_schedule._chunk_label, and refined addresses = address * Q + j
-  [4] a non-uniform AllToAllV: every label decodes to a distinct block chunk, the addresses tile
+  [4] uneven blocks, single destinations and arbitrary sets of them: every label decodes to a distinct block chunk, the addresses tile
       0 .. N-1, each sender's sorted addresses follow its send buffer and each receiver's its
       receive buffer, and labels interleave as specified
-  [5] destinations of the rooted kinds, and validation
+  [5] destinations of the rooted kinds, shapes, and validation
+  [6] transfers as JSON: both ops, and the layout read back from a "12-Demand" section
 
 Gurobi-free. Run from the repo root:
     PYTHONPATH=. python -m teccl.solvers.demand_layout_test
@@ -26,8 +28,9 @@ import numpy as np
 
 from teccl.input_data import Collective, TopologyParams
 from teccl.solvers.demand import build_demand, participants, uniform_layout
-from teccl.solvers.demand_layout import (ALLGATHER, ALLTOALL, BROADCAST, GATHER, KINDS,
-                                         DemandLayout)
+from teccl.solvers.demand_layout import (ALLGATHER, ALLTOALL, BROADCAST, COPY, GATHER, KINDS, REDUCE,
+                                         Block, DemandLayout, read_record, section_layout,
+                                         write_record)
 from teccl.topologies.hetero_tapered_cluster import HeteroTaperedCluster
 from teccl.topologies.two_pod_rail import TwoPodRail
 
@@ -143,19 +146,19 @@ def test_addresses_match_legacy_ncclize():
             root = ranks[-1] if kind in (GATHER, BROADCAST) else None
             lay = DemandLayout.uniform(kind, ranks, S, root)
             # ncclize recovers the layout from the largest label it sees.
-            assert DemandLayout.uniform_from_axis(kind, ranks, lay.width(), root).counts == lay.counts
+            assert DemandLayout.uniform_from_axis(kind, ranks, lay.width(), root) == lay
             seen = set()
+            offset = ranks.index(root) * S if kind == BROADCAST else 0
             for si, s in enumerate(ranks):
                 for label in range(lay.num_labels(s)):
                     a = lay.address(s, label)
-                    assert a == LEGACY_ncclize_address(kind == ALLTOALL, P, S, si, label), \
+                    assert a + offset == LEGACY_ncclize_address(kind == ALLTOALL, P, S, si, label), \
                         (kind, P, S, s, label)
                     seen.add(a)
             assert seen == set(range(lay.num_addresses())), (kind, P, S)
             if kind == ALLTOALL:
-                for s, t in itertools.product(ranks, ranks):
-                    for k in range(S):
-                        assert lay.label(s, t, k) == k * P + ranks.index(t)
+                for s, t, k in itertools.product(ranks, ranks, range(S)):
+                    assert lay.block(s, k * P + ranks.index(t)) == (Block(s, (t,), S), k)
             n_cases += 1
     print(f"[2] addresses identical to the legacy ncclize decode (taccl chunk_up numbering): "
           f"{n_cases} layouts")
@@ -185,41 +188,42 @@ def test_refinement():
           f"address * Q + j: {n_cases} layouts")
 
 
-def test_nonuniform_alltoallv():
+def test_uneven_blocks():
     rng = np.random.default_rng(7)
-    for trial in range(20):
+    for trial in range(40):
         P = int(rng.integers(1, 7))
         ranks = tuple(sorted(rng.choice(40, size=P, replace=False).tolist()))
-        counts = rng.integers(0, 4, size=(P, P))
-        if trial % 4 == 0:
-            counts[rng.integers(P)] = 0                 # a rank that sends nothing
-        lay = DemandLayout(ALLTOALL, ranks, counts.tolist())
-        assert lay.num_addresses() == counts.sum()
+        if trial % 2:
+            pairs = [(s, (t,)) for s in ranks for t in ranks]
+        else:
+            pairs = sorted({(int(rng.choice(ranks)),
+                             tuple(r for r in ranks if rng.random() < 0.5) or (ranks[0],))
+                            for _ in range(6)})
+        blocks = [Block(s, dsts, int(rng.integers(1, 5))) for s, dsts in pairs if rng.random() < 0.8]
+        if not blocks:
+            continue
+        lay = DemandLayout(reversed(blocks))                        # the order given is no matter
+        total = sum(b.chunks for b in blocks)
+        assert lay.num_addresses() == total
         addresses = {}
-        for si, s in enumerate(ranks):
-            assert lay.num_labels(s) == counts[si].sum()
-            blocks = [lay.block(s, label) for label in range(lay.num_labels(s))]
-            # Interleaved: offsets never decrease, destinations ascend within one offset.
-            keys = [(k, ranks.index(t)) for t, k in blocks]
+        for s in lay.ranks:
+            mine = [b for b in blocks if b.src == s]
+            assert lay.num_labels(s) == sum(b.chunks for b in mine)
+            got = [lay.block(s, label) for label in range(lay.num_labels(s))]
+            # Interleaved: offsets never decrease, destination sets ascend within one offset.
+            keys = [(k, b.dsts) for b, k in got]
             assert keys == sorted(keys) and len(set(keys)) == len(keys)
-            for label, (t, k) in enumerate(blocks):
-                assert lay.label(s, t, k) == label
-                assert 0 <= k < counts[si][ranks.index(t)]
-                addresses[(s, t, k)] = lay.address(s, label)
-                assert lay.destinations(s, label) == (() if t == s else (t,))
-        assert sorted(addresses.values()) == list(range(int(counts.sum())))
-        for s in ranks:          # send buffer: ascending destination, then offset
-            mine = sorted((a, (ranks.index(t), k)) for (x, t, k), a in addresses.items() if x == s)
-            assert [b for _a, b in mine] == sorted(b for _a, b in mine)
-        for t in ranks:          # receive buffer: ascending source, then offset, contiguous
-            mine = sorted((a, (ranks.index(s), k)) for (s, x, k), a in addresses.items() if x == t)
-            assert [b for _a, b in mine] == sorted(b for _a, b in mine)
-            if mine:
-                assert mine[-1][0] - mine[0][0] == len(mine) - 1
-        tensor = lay.tensor(max(ranks) + 1)
-        assert tensor.sum() == counts.sum() - np.trace(counts)
-    print("[4] AllToAllV: labels interleave and invert, addresses tile 0..N-1 in send- and "
-          "receive-buffer order: 20 random layouts")
+            for label, (b, k) in enumerate(got):
+                assert b in mine and 0 <= k < b.chunks
+                addresses[(b, k)] = lay.address(s, label)
+                assert lay.destinations(s, label) == tuple(t for t in b.dsts if t != s)
+        assert sorted(addresses.values()) == list(range(total))
+        order = sorted(addresses, key=addresses.get)                # by destination set, then source
+        assert order == sorted(order, key=lambda x: (x[0].dsts, x[0].src, x[1]))
+        assert lay.tensor(max(lay.ranks) + 1).sum() == sum(b.chunks * len(b.receivers)
+                                                            for b in blocks)
+    print("[4] uneven blocks: labels interleave, addresses tile 0..N-1 in (destinations, source) "
+          "order: 40 random layouts")
 
 
 def test_rooted_and_validation():
@@ -227,21 +231,28 @@ def test_rooted_and_validation():
     g = DemandLayout.uniform(GATHER, ranks, 2, root=4)
     assert g.destinations(2, 1) == (4,) and g.destinations(4, 0) == ()
     b = DemandLayout.uniform(BROADCAST, ranks, 2, root=4)
-    assert b.destinations(4, 1) == (2, 6) and b.destinations(6, 0) == ()
+    assert b.destinations(4, 1) == (2, 6) and b.num_labels(6) == 0 and b.ranks == ranks
     a = DemandLayout.uniform(ALLGATHER, ranks, 2)
     assert a.destinations(6, 0) == (2, 4)
     assert uniform_layout(Collective.REDUCE_SCATTER,
-                          TwoPodRail(TopologyParams(name="TwoPodRail", chunk_size=1)), 2).kind \
+                          TwoPodRail(TopologyParams(name="TwoPodRail", chunk_size=1)), 2).shape() \
         == ALLGATHER
+    assert (DemandLayout.uniform(ALLTOALL, ranks, 1).shape(), g.shape(), b.shape()) == (
+        ALLTOALL, ALLTOALL, ALLGATHER)
+    assert DemandLayout([Block(2, (4, 6), 1), Block(4, (6,), 1)]).shape() is None
+    assert DemandLayout([Block(2, (4, 6), 1)]).shape() is None              # its source left out
     bad = [
-        lambda: DemandLayout("alltoallw", ranks, [1, 1, 1]),
-        lambda: DemandLayout(ALLTOALL, (4, 2), [[1, 1], [1, 1]]),
-        lambda: DemandLayout(ALLTOALL, ranks, [1, 1, 1]),
-        lambda: DemandLayout(ALLGATHER, ranks, [1, -1, 1]),
-        lambda: DemandLayout(GATHER, ranks, [1, 1, 1], root=5),
-        lambda: DemandLayout(ALLGATHER, ranks, [1, 1, 1], root=2),
+        lambda: DemandLayout.uniform("alltoallw", ranks, 1),
+        lambda: DemandLayout([Block(2, (6, 4), 1)]),
+        lambda: DemandLayout([Block(2, (4, 4), 1)]),
+        lambda: DemandLayout([Block(2, (), 1)]),
+        lambda: DemandLayout([Block(2, (4,), -1)]),
+        lambda: DemandLayout([Block(2, (4,), 1), Block(2, (4,), 2)]),
+        lambda: DemandLayout.uniform(GATHER, ranks, 1, root=5),
+        lambda: DemandLayout.uniform(ALLGATHER, ranks, 1, root=2),
         lambda: a.block(2, 2),
         lambda: a.refined(0),
+        lambda: a.refine_label(2, 0, 2, 2),
         lambda: a.tensor(7, width=1),
     ]
     for i, f in enumerate(bad):
@@ -256,13 +267,30 @@ def test_rooted_and_validation():
         assert "not a participant" in str(e)
     else:
         raise AssertionError("a non-participant source was accepted")
-    print(f"[5] rooted destinations; {len(bad) + 1} invalid layouts and queries refused")
+    print(f"[5] rooted destinations, shapes; {len(bad) + 1} invalid layouts and queries refused")
+
+
+def test_records():
+    everyone = tuple(range(32))
+    assert write_record(3, everyone, COPY, bytes=5) == {"src": 3, "dst": ["0-31"], "bytes": 5}
+    assert write_record(3, everyone, REDUCE, bytes=5) == {"src": ["0-31"], "dst": 3, "bytes": 5}
+    assert write_record(3, (4,), COPY) == {"src": 3, "dst": 4}
+    assert write_record(3, (0, 1, 4, 5, 6, 9), COPY)["dst"] == [0, 1, "4-6", 9]
+    for op, (s, dsts) in itertools.product((COPY, REDUCE), [(3, everyone), (3, (4,)), (1, (0, 1, 5))]):
+        assert read_record(write_record(s, dsts, op), op) == (s, dsts)
+    blocks = [Block(0, (0, 1, 2), 3), Block(2, (0, 1, 2), 1)]
+    for op in (COPY, REDUCE):
+        section = {"op": op, "transfers": [write_record(b.src, b.dsts, op, bytes=1, chunks=b.chunks)
+                                           for b in blocks]}
+        assert section_layout(section) == DemandLayout(blocks)
+    print("[6] transfers as JSON: runs abbreviated, both ops read back, a section gives its layout")
 
 
 if __name__ == "__main__":
     test_tensors_match_legacy()
     test_addresses_match_legacy_ncclize()
     test_refinement()
-    test_nonuniform_alltoallv()
+    test_uneven_blocks()
     test_rooted_and_validation()
+    test_records()
     print("demand_layout_test: all passed")

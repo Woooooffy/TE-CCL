@@ -7,34 +7,7 @@ from typing import Dict, List, Optional, Tuple
 
 from teccl.hierarchy.cell import Cell
 from teccl.input_data import *
-
-
-def expand_index_list(entries, field: str = "node index list") -> List[int]:
-    """A node-id list as written by a user: each entry an int or an inclusive "lo-hi" string.
-
-    Expanded in order and NOT deduplicated -- a repeated id is the caller's to reject, since a
-    repeat (including two ranges that overlap) almost always means a typo in the input.
-    """
-    out: List[int] = []
-    for e in entries or ():
-        if isinstance(e, bool):
-            raise ValueError(f"{field}: {e!r} is not a node id")
-        if isinstance(e, int):
-            out.append(e)
-            continue
-        if isinstance(e, str):
-            lo, sep, hi = e.strip().partition("-")
-            if sep and lo.strip().isdigit() and hi.strip().isdigit():
-                lo, hi = int(lo), int(hi)
-                if lo > hi:
-                    raise ValueError(f"{field}: range {e!r} is empty (lo > hi)")
-                out.extend(range(lo, hi + 1))
-                continue
-            if e.strip().isdigit():
-                out.append(int(e))
-                continue
-        raise ValueError(f"{field}: {e!r} is neither a node id nor an inclusive 'lo-hi' range")
-    return out
+from teccl.node_ids import expand_index_list
 
 
 def validated_gpu_list(ids: List[int], gpus: List[int], field: str) -> List[int]:
@@ -383,7 +356,7 @@ class Topology(ABC):
         directly; see CoarseTopology.rescale_to_chunk, the integer-factor version a hierarchy level
         uses). Setting the size the topology already has is a no-op, so calling this twice, or with
         the default chunk, leaves every capacity bit-for-bit as built. `alpha` is a time and does
-        not change. The factor may be non-integer: a variable-size demand's unit comes from its
+        not change. The factor may be non-integer: a demand file's unit comes from its
         bytes (teccl/solvers/quantize.py), not from a multiple of chunk_size.
         """
         if chunk_bytes <= 0:

@@ -8,24 +8,14 @@
     },
     "GurobiParams": {},
     "InstanceParams": {
-        "collective": 9,
-        "demand": {
-            "source": "counts",
-            "counts": [
-                32882688, 32882688, 32882688, 32882688, 32882688, 32882688, 32882688, 32882688,
-                32882688, 32882688, 32882688, 32882688, 32882688, 32882688, 32882688, 32882688,
-                73986048, 73986048, 73986048, 73986048, 73986048, 73986048, 73986048, 73986048,
-                73986048, 73986048, 73986048, 73986048, 73986048, 73986048, 73986048, 73986048
-            ],
-            "chunk": {
-                "unit": {
-                    "bytes": 36993024
-                },
-                "rounding": "ceil"
-            }
+        "demand_file": "teccl/demands/hetero_case1_a_w1_reduce_scatterv.json",
+        "chunk": {
+            "unit": {
+                "bytes": 36993024
+            },
+            "rounding": "ceil"
         },
         "formulation": 1,
-        "num_chunks": 1,
         "dual_schedule_file": "Schedules/hetero_case1_a_n2_flat_w1_allgatherv_milp_nocopy.json",
         "schedule_output_file": "Schedules/hetero_case1_a_n2_flat_w1_reduce_scatterv_gpu_reversed.json"
     }

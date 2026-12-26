@@ -16,15 +16,14 @@ topology and the ChunkScale) in that unit. `quantize` is that operation, and eve
 the user's through `TECCLSolver`, a level's through `hierarchy.solve._solve_recursive` -- before
 handing the result to the same formulation entry (`scheduler.solve_on_topology`).
 
-A variable-size collective adds a fourth case, the ROOT's bytes -> chunks (`ByteRequest`): its
-classes are its blocks of bytes -- (source GPU, destination) for AllToAllV, one per source GPU for
-AllGatherV -- and the unit is a chunk size in bytes.
+A demand file adds a fourth case, the ROOT's bytes -> chunks (`ByteRequest`): its classes are its
+transfers, and the unit is a chunk size in bytes.
 
 Policies (`ChunkPolicy.unit`):
 
     "fine"     unit 1: one identity per chunk (levels only: at the root a byte is no chunk)
     "holder"   MILP: gcd of the (holder node, destination-cell set) class sizes;
-               root: gcd of the (source, destination) block bytes
+               root: gcd of the transfers' bytes
     "cell"     MILP: gcd of the (cell, destination-cell set) class sizes;
                LP:   gcd of the (cell, destination cell) volumes -- the LP cannot copy, so each
                      destination cell is its own commodity (this is abstract.level_chunk_units);
@@ -52,11 +51,13 @@ from typing import Any, Dict, Optional, Sequence, Tuple, Union
 import numpy as np
 
 from teccl.input_data import Formulation
-from teccl.solvers.demand import Demand
-from teccl.solvers.demand_layout import ALLGATHER, ALLTOALL, DemandLayout
+from teccl.solvers.demand import Demand, DemandRequest
+from teccl.solvers.demand_layout import REDUCE, Block, DemandLayout, write_record
 
 POLICY_NAMES = ("fine", "holder", "cell")
 ROUNDINGS = ("exact", "ceil")
+# A demand file's network chunks above this are refused: a chunk far too small for the sizes.
+MAX_CHUNKS = 65536
 
 
 def _positive_int(x) -> bool:
@@ -101,38 +102,26 @@ class ChunkPolicy:
 
 @dataclass(frozen=True)
 class ByteRequest:
-    """A variable-size collective's demand before it has a chunk size, over node ids `ranks` of a
-    topology with `num_nodes` nodes, in the shape of its layout kind's counts: AllToAll
-    `requested[s][t]` bytes from rank slot s to rank slot t (the diagonal is s's local copy);
-    AllGather `requested[s]` bytes of rank slot s, wanted by every other rank."""
-    kind: str
-    ranks: Tuple[int, ...]
-    requested: np.ndarray
+    """A demand file's request before it has a chunk size, on a topology of `num_nodes` nodes."""
+    request: DemandRequest
     num_nodes: int
-    max_identities: int = 65536
+    max_chunks: int = MAX_CHUNKS
 
 
 @dataclass(frozen=True, eq=False)
 class RootUnits:
-    """A ByteRequest in chunks: the chunk size, the layout (chunks per block), and what the
-    rounding cost. `padded` = layout counts x unit_bytes; padding = padded - requested."""
+    """A demand file's request in chunks: the chunk size, the layout (its blocks are the request's
+    transfers, in the same order), and what the rounding cost."""
     unit_bytes: int
     rounding: str
-    requested: np.ndarray
+    request: DemandRequest
     layout: DemandLayout
 
-    @property
-    def padded(self) -> np.ndarray:
-        return np.asarray(self.layout.counts, dtype=np.int64) * self.unit_bytes
-
-    def padding_bytes(self, network_only: bool = True) -> int:
-        """Bytes of padding, each padded chunk counted once (an AllGather chunk is delivered to
-        every other rank, but padded once). `network_only` leaves out AllToAll's diagonal, the
-        local copies."""
-        pad = self.padded - self.requested
-        if network_only and pad.ndim == 2:
-            np.fill_diagonal(pad, 0)
-        return int(pad.sum())
+    def padding_bytes(self) -> int:
+        """Bytes of padding in what crosses the network, each padded chunk counted once however
+        many GPUs receive it."""
+        return sum(b.chunks * self.unit_bytes - t.bytes
+                   for t, b in zip(self.request.transfers, self.layout.blocks) if t.network)
 
 
 @dataclass
@@ -167,14 +156,14 @@ def quantize(demand: Union[Demand, CollapsedDemand, ByteRequest], policy: ChunkP
              formulation: Optional[Formulation] = None) -> Quantized:
     """Express `demand` in the unit `policy` picks for `formulation`. See the module docstring.
     `formulation` decides a level's classes; a solve's own (fine) demand does not need it. For a
-    ByteRequest, `unit` is the chunk size in BYTES and `demand.request` the RootUnits."""
+    ByteRequest, `unit` is the chunk size in BYTES and `demand.units` the RootUnits."""
     if isinstance(demand, ByteRequest):
         return _quantize_bytes(demand, policy)
     if isinstance(demand, Demand):
         return _quantize_fine(demand, policy)
     if isinstance(policy.unit, dict) and "bytes" in policy.unit:
-        raise ValueError(f"chunk unit {policy.unit!r} is a byte size, which only the root's byte "
-                         f"request takes; a level's unit is in identities")
+        raise ValueError(f"chunk unit {policy.unit!r} is a byte size, which only the root's demand "
+                         f"file takes; a level's unit is in identities")
     if isinstance(demand, CollapsedDemand):
         if formulation == Formulation.MILP:
             return _quantize_collapsed_milp(demand, policy)
@@ -183,8 +172,8 @@ def quantize(demand: Union[Demand, CollapsedDemand, ByteRequest], policy: ChunkP
 
 
 def _quantize_fine(demand: Demand, policy: ChunkPolicy) -> Quantized:
-    """The user's own demand. Its identities ARE its chunks today; a coarser unit arrives with
-    byte-sized demand input (teccl/demand_input_design.md, phase P3)."""
+    """The user's own demand in chunks already: a uniform collective's, or a demand file's after
+    _quantize_bytes. Its identities ARE its chunks."""
     if policy.unit not in ("fine", 1):
         raise NotImplementedError(
             f"chunk unit {policy.unit!r} on a solve's own (fine) demand is not implemented yet; "
@@ -193,35 +182,22 @@ def _quantize_fine(demand: Demand, policy: ChunkPolicy) -> Quantized:
 
 
 def _quantize_bytes(req: ByteRequest, policy: ChunkPolicy) -> Quantized:
-    """The root of a variable-size collective: blocks of bytes -> chunks, for either layout kind.
+    """The root of a solve that reads a demand file: transfers in bytes -> blocks in chunks.
 
-    The CLASSES are the network blocks. AllToAll: the off-diagonal (source, destination) blocks --
-    the diagonal is s's local copy, never a network demand, so it neither shapes the unit nor has
-    to divide by it; it is always rounded up (its padding is a local copy's, and its labels are
-    dead slots the MILP never builds). AllGather: every source's block, which every other rank
-    wants. The rest -- the unit, the rounding, the guard -- is the same for both."""
-    B = np.asarray(req.requested, dtype=np.int64)
-    P = len(req.ranks)
-    if req.kind == ALLTOALL:
-        shape, network = (P, P), ~np.eye(P, dtype=bool)
-    elif req.kind == ALLGATHER:
-        shape, network = (P,), np.full(P, P > 1)
-    else:
-        raise NotImplementedError(f"byte requests of kind {req.kind!r} are not supported")
-    if B.shape != shape:
-        raise ValueError(f"a {req.kind} byte request over {P} ranks needs shape {shape}, got "
-                         f"{B.shape}")
-    if (B < 0).any():
-        raise ValueError("requested bytes must be non-negative")
-    classes = sorted({int(b) for b in B[network] if b > 0})
-    if not classes:
+    The CLASSES are the transfers that cross the network. One a GPU only keeps for itself neither
+    shapes the unit nor has to divide by it; it is always rounded up (its padding is a local copy's,
+    and its labels are dead slots the MILP never builds)."""
+    request = req.request
+    network = [t for t in request.transfers if t.network]
+    if not network:
         raise ValueError("the request has no traffic between different ranks; nothing to schedule")
+    gcd = reduce(math.gcd, (t.bytes for t in network))
 
     u = policy.unit
     if u in ("holder", "cell"):
-        unit = reduce(math.gcd, classes)
+        unit = gcd
     elif isinstance(u, dict) and "gcd_multiple" in u:
-        unit = u["gcd_multiple"] * reduce(math.gcd, classes)
+        unit = u["gcd_multiple"] * gcd
     elif isinstance(u, dict) and "bytes" in u:
         unit = u["bytes"]
     else:
@@ -229,26 +205,23 @@ def _quantize_bytes(req: ByteRequest, policy: ChunkPolicy) -> Quantized:
                          f"{{'gcd_multiple': k}} or {{'bytes': x}}")
 
     if policy.rounding == "exact":
-        bad = [tuple(req.ranks[i] for i in at) + (int(B[at]),)
-               for at in zip(*np.nonzero(network & (B % unit != 0)))]
+        bad = [write_record(t.src, t.dsts, request.op, bytes=t.bytes)
+               for t in network if t.bytes % unit]
         if bad:
-            what = ("(source, destination, bytes)" if req.kind == ALLTOALL
-                    else "(source, bytes)")
             raise ValueError(
-                f"a chunk of {unit} bytes does not divide {len(bad)} block(s) under exact "
-                f"rounding, e.g. {what} {bad[:5]}; use rounding 'ceil', or unit 'holder' (the "
-                f"gcd, {reduce(math.gcd, classes)} bytes)")
-    counts = -(-B // unit)                                           # ceil
-    chunks = int(counts[network].sum())
-    if chunks > req.max_identities:
+                f"a chunk of {unit} bytes does not divide {len(bad)} transfer(s) under exact "
+                f"rounding, e.g. {bad[:5]}; use rounding 'ceil', or unit 'holder' (the gcd, {gcd} "
+                f"bytes)")
+    chunks = sum(-(-t.bytes // unit) for t in network)
+    if chunks > req.max_chunks:
         raise ValueError(
-            f"a chunk of {unit} bytes makes {chunks} network chunks, above max_identities "
-            f"{req.max_identities}; pick a larger chunk (e.g. {{'gcd_multiple': k}}) or raise "
-            f"the guard")
-    layout = DemandLayout(req.kind, tuple(req.ranks), counts.tolist())
-    units = RootUnits(unit_bytes=int(unit), rounding=policy.rounding, requested=B, layout=layout)
+            f"a chunk of {unit} bytes makes {chunks} network chunks, above max_chunks "
+            f"{req.max_chunks}; pick a larger chunk (e.g. {{'gcd_multiple': k}}) or raise the guard")
+    layout = DemandLayout(Block(t.src, t.dsts, -(-t.bytes // unit)) for t in request.transfers)
+    units = RootUnits(unit_bytes=int(unit), rounding=policy.rounding, request=request, layout=layout)
     return Quantized(unit=int(unit),
-                     demand=Demand(layout.tensor(req.num_nodes), layout=layout, request=units))
+                     demand=Demand(layout.tensor(req.num_nodes), combining=request.op == REDUCE,
+                                   layout=layout, units=units, name=request.name))
 
 
 def _quantize_collapsed_lp(demand: CollapsedDemand, policy: ChunkPolicy) -> Quantized:

@@ -1658,19 +1658,10 @@ def ncclize(algorithm, remap_scratch = None, channel_policy=ChannelPolicy.MatchT
         algo_elem.set('proto', "Simple")
         algo_elem.set('maxBytes', str(2**63 - 1))
         algo_elem.set('minBytes', "0")
-        # The variable-size names first: "AlltoallV" also contains "Alltoall". AllGatherV and
-        # ReduceScatterV keep their base collective's in-place convention -- a rank's own block
-        # sits in its output at its displacement, which the layout sidecar gives.
-        if algorithm.name.startswith("AlltoallV("):
-            algo_elem.set('coll', "alltoallv")
-            algo_elem.set('inplace', "0")
-        elif algorithm.name.startswith("AllgatherV("):
-            algo_elem.set('coll', "allgatherv")
-            algo_elem.set('inplace', "1")
-        elif algorithm.name.startswith("ReduceScatterV("):
-            algo_elem.set('coll', "reduce_scatterv")
-            algo_elem.set('inplace', "1")
-        elif "Allgather" in algorithm.name:
+        # A demand file's collective (AlltoallV, AllgatherV, ReduceScatterV) keeps its base's
+        # in-place convention -- in AllGatherV and ReduceScatterV a rank's own block sits in its
+        # output at its displacement, which the layout sidecar gives.
+        if "Allgather" in algorithm.name:
             algo_elem.set('coll', "allgather")
             algo_elem.set('inplace', "1")
         elif "Alltoall" in algorithm.name:
@@ -1685,11 +1676,14 @@ def ncclize(algorithm, remap_scratch = None, channel_policy=ChannelPolicy.MatchT
         elif algorithm.name.startswith("Reduce("):
             algo_elem.set('coll', "reduce")
             algo_elem.set('inplace', "1")
+        # A demand file's own name for its collective; its shape alone set the rest.
+        if getattr(algorithm, 'coll', None) is not None:
+            algo_elem.set('coll', algorithm.coll)
         algo_elem.set('outofplace', "0" if algo_elem.get('inplace') == "1" else "1")
         algo_elem.set('redop', "nop")
         algo_elem.set('ngpus', str(len(gpus)))
-        # Bytes of one chunk, for a collective whose ranks' buffers differ in size (a
-        # variable-size one): buffer size / nchunksperloop no longer gives it. Absent otherwise.
+        # Bytes of one chunk, for a collective whose ranks' buffers may differ in size (a
+        # demand file's): buffer size / nchunksperloop no longer gives it. Absent otherwise.
         chunk_bytes = getattr(algorithm, 'chunk_bytes', None)
         if chunk_bytes is not None:
             algo_elem.set('chunkbytes', format(chunk_bytes, '.17g'))

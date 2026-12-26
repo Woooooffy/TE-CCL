@@ -114,21 +114,25 @@ def test_egress_bound():
     import os
     import tempfile
 
-    from teccl.input_data import (Collective, EpochType, Formulation, ObjectiveType,
-                                  TopologyParams, UserInputParams)
+    from teccl.demand_gen.basic import from_matrix
+    from teccl.input_data import (EpochType, Formulation, ObjectiveType, TopologyParams,
+                                  UserInputParams)
     from teccl.scheduler import TECCLSolver
+    from teccl.solvers.demand import write_demand
 
     S = 62_500_000                                 # one chunk at the star's chunk_size
     ui = UserInputParams()
     ui.topology = TopologyParams(name="Star", chassis=1, chunk_size=0.0625)
     ui.gurobi.log_file, ui.gurobi.log_to_console = "", 0
     i = ui.instance
-    i.collective, i.formulation, i.switch_copy = Collective.ALLTOALLV, Formulation.MILP, False
-    i.demand = {"source": "matrix", "matrix": [[S, 8 * S, 8 * S], [S, S, S], [S, S, S]]}
+    i.formulation, i.switch_copy = Formulation.MILP, False
+    demand = from_matrix([[S, 8 * S, 8 * S], [S, S, S], [S, S, S]], [0, 1, 2])
     i.epoch_type, i.epoch_duration, i.epoch_multiplier = EpochType.SLOWEST_LINK, -1, 1
     i.num_epochs, i.objective_type, i.hierarchical = 24, ObjectiveType.LEXICOGRAPHIC, False
     with tempfile.TemporaryDirectory() as d:
         i.schedule_output_file = os.path.join(d, "s.json")
+        i.demand_file = os.path.join(d, "demand.json")
+        write_demand(i.demand_file, demand)
         with contextlib.redirect_stdout(io.StringIO()):
             solver = TECCLSolver(ui)
             solver.solve()
@@ -145,6 +149,8 @@ def test_egress_bound():
     i.num_epochs = 10
     with tempfile.TemporaryDirectory() as d:
         i.schedule_output_file = os.path.join(d, "s.json")
+        i.demand_file = os.path.join(d, "demand.json")
+        write_demand(i.demand_file, demand)
         with contextlib.redirect_stdout(io.StringIO()):
             short = TECCLSolver(ui).solver
             status = short.encode_problem()

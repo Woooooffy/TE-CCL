@@ -275,7 +275,7 @@ def serialize(records: Sequence[Send],
         if dst not in layout.destinations(s, original):
             raise AssertionError(
                 f"chunk {original} of source {s} is wanted by {layout.destinations(s, original)} "
-                f"under its {layout.kind} layout, but a demand at {dst} is being served with it; "
+                f"under its layout, but a demand at {dst} is being served with it; "
                 f"the demand array and the layout disagree.")
         out = layout.refine_label(s, original, j, subdivision)
         prev = label_of.setdefault(identity, out)
@@ -543,8 +543,8 @@ def build_flat_schedule(res: IdentityResolution, intra_flows: Sequence[IntraFlow
     load at once, and none of that exists until `build_records`. The re-timed records go through the
     same capacity check and back-trace as the laid-out ones, and are what `serialize` writes.
 
-    `layout` names the fine demand's chunk labels (a variable-size demand's own); None derives
-    the uniform layout of `collective`, which is all a fixed-size collective has.
+    `layout` names the fine demand's chunk labels; None derives the uniform layout of `collective`
+    from the demand, for a caller that holds only the tensor.
 
     Returns (flow_str_info, records). The records keep every send's fan-out; the info dict is the
     per-branch projection ncclize reads today.
@@ -601,13 +601,16 @@ def build_flat_schedule(res: IdentityResolution, intra_flows: Sequence[IntraFlow
                       if any(fine_demand[s][t][ci]
                              for t in range(len(fine_demand))
                              for ci in range(len(fine_demand[s][t]))))
+    participants = getattr(fine_topology, "active_indices", None)
     if layout is None:
         layout = uniform_layout_of(kind_of(collective), participants_of(fine_topology),
                                    fine_demand)
     elif not np.array_equal(layout.tensor(len(fine_demand), len(fine_demand[0][0])),
                             np.asarray(fine_demand) != 0):
         raise AssertionError("the layout handed to the stitch does not build its fine demand")
+    else:
+        participants = layout.ranks
     info = serialize(records, paths, res.scale, delta, collective, num_sources, layout,
                      subdivision=res.subdivision,
-                     participants=getattr(fine_topology, "active_indices", None))
+                     participants=participants)
     return info, records

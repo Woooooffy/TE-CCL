@@ -65,7 +65,8 @@ except ImportError:                   # ... and as part of the teccl package
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
-from teccl.solvers.demand_layout import GATHER, ROOTED, DemandLayout, kind_of  # noqa: E402
+from teccl.solvers.demand_layout import (ALLGATHER, ALLTOALL, GATHER, REDUCE, ROOTED,  # noqa: E402
+                                         DemandLayout, kind_of, read_record, section_layout)
 import numpy as np  # noqa: E402  (a dependency of demand_layout already)
 
 FLOW_RE = re.compile(
@@ -117,7 +118,7 @@ def _parse_switch_path(switches):
 
 
 def _schedule_layout(collective_name, participants, max_label, root_raw=None, demands=()):
-    """The DemandLayout a fixed-size collective's schedule follows, recovered from its participants
+    """The DemandLayout a uniform collective's schedule follows, recovered from its participants
     and its largest chunk label (DemandLayout.uniform_from_max_label). The layout -- not this file
     -- knows how a label encodes its block: AllToAll interleaves destinations (`k * P + dst_slot`),
     the other collectives number a source's chunks in order.
@@ -138,41 +139,38 @@ def _schedule_layout(collective_name, participants, max_label, root_raw=None, de
     return DemandLayout.uniform_from_max_label(kind, participants, max_label, root)
 
 
-# Variable-size collectives (teccl/demand_input_design.md), by "0-Collective", and the fixed-size
-# collective each one decodes as: the same schedule format and chunk semantics, with the layout read
-# from the schedule's "12-Demand" section instead of recovered from its largest label.
-V_COLLECTIVES = {'alltoallv': 'alltoall', 'allgatherv': 'allgather',
-                 'reduce_scatterv': 'reduce_scatter'}
+def decode_demand(schedule, collective_name):
+    """(layout, base collective): what a schedule's chunk labels mean, and which uniform collective
+    its format and semantics are those of.
 
-
-def base_collective(collective_name):
-    """The fixed-size collective a schedule decodes as: a v-name's base, else the name itself."""
-    return V_COLLECTIVES.get(collective_name, collective_name)
-
-
-def demand_layout(schedule, collective_name):
-    """A variable-size schedule's DemandLayout, from its "12-Demand" section, refined by the
-    section's sub-chunk refinement Q (a hierarchical schedule's labels name sub-chunks: the stitch
-    writes them as labels of `layout.refined(Q)`). None for a fixed-size schedule, which carries no
-    such section and whose layout each parser recovers from its largest label (_schedule_layout).
+    A schedule solved from a demand file says both itself, in its "12-Demand" section
+    (teccl/solvers/demand_report.py): the layout is its transfers in chunks, refined by the section's
+    sub-chunk refinement Q (a hierarchical schedule's labels name sub-chunks: the stitch writes them
+    as labels of `layout.refined(Q)`), and the base follows from the transfers' shape and op, never
+    from the collective's name, which is the user's to choose. For a uniform collective the layout is
+    None -- each parser recovers it from the largest label (_schedule_layout) -- and the base is the
+    collective itself.
 
     The layout -- not the demands the schedule happens to contain -- decides the participants and
-    every address: a rank with no traffic at all (an AllToAllV row and column of zeros) still owns
-    its slot, and leaving it out would shift every later rank's addresses."""
+    every address: a rank that contributes nothing to an AllGatherV still has its output buffer."""
     section = schedule.get('12-Demand')
     if section is None:
-        if collective_name in V_COLLECTIVES:
-            raise ValueError(f'{collective_name} schedule has no "12-Demand" section: its chunk '
-                             f'layout cannot be recovered from the labels. Re-solve to write it.')
-        return None
-    if collective_name not in V_COLLECTIVES:
-        raise ValueError(f'"12-Demand" in a {collective_name!r} schedule; only '
-                         f'{sorted(V_COLLECTIVES)} carry one')
-    layout = DemandLayout.from_json(section['layout'])
-    if layout.kind != kind_of(collective_name):
-        raise ValueError(f'{collective_name} schedule has a {layout.kind!r} layout; expected '
-                         f'{kind_of(collective_name)!r}')
-    return layout.refined(int(section.get('refinement', 1)))
+        try:
+            kind_of(collective_name)
+        except ValueError as e:
+            raise ValueError(f'the schedule has no "12-Demand" section, and {e}; its chunk layout '
+                             f'cannot be recovered from the labels') from None
+        return None, collective_name
+    layout = section_layout(section)
+    shape, reducing = layout.shape(), section['op'] == REDUCE
+    if shape is None or (reducing and shape != ALLGATHER):
+        raise NotImplementedError(
+            f'{collective_name!r} is a {section["op"]} whose transfers are not '
+            + ('each from every GPU taking part to one owner' if reducing else
+               'all to one destination each, nor all to every GPU taking part')
+            + '. It can be solved, but ncclize has no buffer layout for it yet')
+    base = 'reduce_scatter' if reducing else shape
+    return layout.refined(int(section.get('refinement', 1))), base
 
 
 def parse_flows(schedule, collective_name='allgather', port_qualify=None, gpu_ranks=None):
@@ -234,8 +232,7 @@ def parse_flows(schedule, collective_name='allgather', port_qualify=None, gpu_ra
       destination GPU -- which is a port lookup on a RAW node id, so the dense
       id in the manifest is not enough to find it.
     """
-    v_layout = demand_layout(schedule, collective_name)
-    collective_name = base_collective(collective_name)
+    v_layout, collective_name = decode_demand(schedule, collective_name)
     parsed = []
     raw_ids = set(v_layout.ranks) if v_layout is not None else set()
     switch_raw_ids = set()
@@ -821,8 +818,7 @@ def parse_flows_lp(schedule, collective_name, port_qualify=None, gpu_ranks=None)
     layout): root_dense is the dense rank of the root for rooted collectives, else None; factor is
     the chunk_up factor on top of `layout` -- M, the volume pieces per layout chunk.
     """
-    v_layout = demand_layout(schedule, collective_name)
-    collective_name = base_collective(collective_name)
+    v_layout, collective_name = decode_demand(schedule, collective_name)
     if collective_name not in ('alltoall', 'gather', 'allgather', 'broadcast'):
         raise ValueError(f"Unknown LP collective {collective_name!r}")
     rooted = collective_name in ('gather', 'broadcast')
@@ -907,7 +903,7 @@ def parse_flows_lp(schedule, collective_name, port_qualify=None, gpu_ranks=None)
                 f"in the schedule; cannot map it to a dense rank.")
         root_dense = rank_map[root_raw]
 
-    # The layout's addresses are its chunks (for a fixed-size collective, S sub-chunks per block,
+    # The layout's addresses are its chunks (for a uniform collective, S sub-chunks per block,
     # read off the largest label); each is split into M volume pieces, so the chunk_up factor of the
     # collective built from the layout (build_algorithm) is M.
     layout = v_layout or _schedule_layout(collective_name, participants,
@@ -1086,8 +1082,7 @@ def parse_sends(schedule, collective_name, port_qualify=None, gpu_ranks=None, mu
     (step, sender, peer, route) with `peer` the receiver -- or, for a multicast, the sorted receiver
     tuple: one transmission, one entry in the send pool, one arrival per receiver.
     """
-    v_layout = demand_layout(schedule, collective_name)
-    collective_name = base_collective(collective_name)
+    v_layout, collective_name = decode_demand(schedule, collective_name)
     if collective_name not in ('alltoall', 'gather', 'allgather', 'broadcast'):
         raise ValueError(f"Unknown collective {collective_name!r}")
     rooted = collective_name in ('gather', 'broadcast')
@@ -1250,13 +1245,12 @@ def parse_reduces(schedule, collective_name, port_qualify=None, gpu_ranks=None, 
     point -- the reduction counterpart of --no-multicast.
 
     Addresses: ReduceScatter's shard chunk (owner, label) is its address in an AllGather-kind
-    layout over the participants -- uniform, owner_slot * S + label, for the fixed-size collective,
-    and the schedule's own per-owner shard sizes ("12-Demand") for ReduceScatterV; Reduce has one
+    layout over the participants -- uniform, owner_slot * S + label, for a uniform collective,
+    and the schedule's own per-owner shard sizes ("12-Demand") for one from a demand file; Reduce has one
     owner (the root), so the label alone. Pacing windows are (leg epoch, leg epoch + span), the
     occupancy of the leg's first link, exactly as parse_sends reads a send's.
     """
-    v_layout = demand_layout(schedule, collective_name)
-    collective_name = base_collective(collective_name)
+    v_layout, collective_name = decode_demand(schedule, collective_name)
     if collective_name not in REDUCING_COLLECTIVES:
         raise ValueError(f'"11-Reduces" in a {collective_name!r} schedule')
     records = schedule['11-Reduces']
@@ -1281,7 +1275,7 @@ def parse_reduces(schedule, collective_name, port_qualify=None, gpu_ranks=None, 
     # PARTICIPANTS: not every leg's sender. A passive GPU RELAYS partials (and merges the ones
     # that meet there) but owns no shard and contributes nothing, so counting it would make the
     # collective expect a shard and an input from it. The layout says who takes part for a
-    # v-collective, "0-Participants" for any schedule that records it; without either, every
+    # demand file, "0-Participants" for any schedule that records it; without either, every
     # ReduceScatter participant owns a shard, so the owners are the participants. Reduce (one
     # owner) falls back to owners | contributors, which is exact under full participation.
     if v_layout is not None:
@@ -1299,8 +1293,8 @@ def parse_reduces(schedule, collective_name, port_qualify=None, gpu_ranks=None, 
             raise ValueError(f"reduce schedule has no usable '0-Root' ({root_raw})")
         root_dense = rank_map[root_raw]
     # ReduceScatter: a shard is a block of an AllGather-kind layout over the participants (S
-    # chunks per owner for the fixed-size collective, the schedule's own per-owner counts for
-    # ReduceScatterV), and the collective built from it (build_algorithm) has one address per
+    # chunks per owner for the uniform collective, the schedule's own per-owner counts for a
+    # demand file's), and the collective built from it (build_algorithm) has one address per
     # shard chunk, so the factor is 1. Reduce has a single shard, addressed by its label alone:
     # reduce(N, root).chunk_up(S), as before.
     S = max(rec['chunk'] for rec in records) + 1 if records else 1
@@ -1817,8 +1811,9 @@ def _rank_space(raw_ids, gpu_ranks, where):
 
 
 def _build_collective(collective_name, num_nodes, root_dense, participants=None, layout=None,
-                      rank_map=None):
-    """The taccl collective for a schedule's collective identity.
+                      rank_map=None, explicit=False):
+    """The taccl collective for a schedule's collective identity: `collective_name` is the uniform
+    one it has the shape of (decode_demand), `explicit` whether its sizes came from a demand file.
 
     Kept separate from the parser so both format branches dispatch the same way:
     the format (LP vs MILP) and the collective identity are independent axes, and
@@ -1830,31 +1825,27 @@ def _build_collective(collective_name, num_nodes, root_dense, participants=None,
     TopologyParams.passive_node_indices). When it is a strict subset, the collective is built
     over the participants while the rank space stays the full machine, so GPU ids in the emitted
     XML remain the topology's own indices. participants == every rank reduces exactly to the
-    plain collective, so the ordinary full-participation path is unchanged. AllToAll(V),
-    AllGather(V) and ReduceScatter(V) have it; Gather, Broadcast and Reduce refuse it.
+    plain collective, so the ordinary full-participation path is unchanged. AllToAll, AllGather
+    and ReduceScatter have it; Gather, Broadcast and Reduce refuse it.
 
-    LAYOUT. AllToAll(V), AllGather(V) and ReduceScatter(V) are built from the chunk `layout` the
-    parser decoded the labels with (taccl_collectives.from_layout / reduce_scatter_from_layout):
-    one chunk per layout address, held and wanted by the ranks `rank_map` gives the layout's nodes.
-    A uniform layout gives exactly the chunks the per-rank collective chunked up by its block size
-    did, so a fixed-size schedule lowers as before; a variable-size one gets its own block sizes.
-    The parsers' chunk_up factor is relative to the layout (M volume pieces, or 1). Gather and
-    Broadcast are built from the layout too -- which fixes Broadcast from a root other than the
-    first participant, whose root block the layout (and so every parser) addresses at
-    root_slot * S, where broadcast(N, root) had 0. Reduce has no layout (its single shard is
-    addressed by its label) and keeps reduce(N, root), chunked up by the parser's factor.
+    LAYOUT. Every collective but Reduce is built from the chunk `layout` the parser decoded the
+    labels with (taccl_collectives.from_layout / reduce_scatter_from_layout): one chunk per layout
+    address, held and wanted by the ranks `rank_map` gives the layout's nodes. Uniform blocks give
+    exactly the chunks the per-rank collective chunked up by its block size did; a demand file's keep
+    their own sizes. The parsers' chunk_up factor is relative to the layout (M volume pieces, or 1).
+    Reduce has no layout (its single shard is addressed by its label) and keeps reduce(N, root),
+    chunked up by the parser's factor.
     """
     from taccl_collectives import from_layout, reduce, reduce_scatter_from_layout
 
-    v = collective_name in V_COLLECTIVES
-    collective_name = base_collective(collective_name)
+    v = 'V' if explicit else ''
     partial = participants is not None and len(participants) < num_nodes
-    if collective_name in ('alltoall', 'allgather'):
-        return from_layout(num_nodes, layout, rank_map, v=v)
+    if collective_name in (ALLTOALL, ALLGATHER):
+        return from_layout(num_nodes, layout, rank_map, f'{collective_name.capitalize()}{v}')
     if collective_name == 'reduce_scatter':
         # Over the layout's participants only; a passive GPU is a data-less rank that relays
         # (ncclize copies a relay's first partial into scratch, see taccl_ncclize `initialized`).
-        return reduce_scatter_from_layout(num_nodes, layout, rank_map, v=v)
+        return reduce_scatter_from_layout(num_nodes, layout, rank_map, f'ReduceScatter{v}')
     if partial:
         raise NotImplementedError(
             f"{collective_name} with partial participation ({len(participants)} of {num_nodes} "
@@ -1867,7 +1858,7 @@ def _build_collective(collective_name, num_nodes, root_dense, participants=None,
                 f"{collective_name} needs a root; the schedule has no '0-Root' field.")
         if collective_name == 'reduce':
             return reduce(num_nodes, root_dense)
-        return from_layout(num_nodes, layout, rank_map)
+        return from_layout(num_nodes, layout, rank_map, collective_name.capitalize(), root_dense)
     raise NotImplementedError(
         f"No taccl collective mapping for {collective_name!r}")
 
@@ -1953,6 +1944,8 @@ def build_algorithm(schedule, name='teccl', topology=None, multicast=True):
     # several collectives in one nested format, while the allgather MILP has its
     # own flat format.
     collective_name = detect_collective(schedule)
+    base = decode_demand(schedule, collective_name)[1]
+    explicit = '12-Demand' in schedule
     lp_format = is_lp_format(schedule)
     port_qualify, _port_assignment = _build_port_qualifier(schedule, topology, lp_format,
                                                               multicast=multicast)
@@ -1977,22 +1970,22 @@ def build_algorithm(schedule, name='teccl', topology=None, multicast=True):
          sorted_epochs, flow_completion_epochs, flow_rates, root_dense,
          pacing_gates, gpu_rank_map, participants, layout) = parse_reduces(
             schedule, collective_name, port_qualify, gpu_ranks, merge=multicast)
-        collective = _build_collective(collective_name, num_nodes, root_dense, participants,
-                                       layout, gpu_rank_map)
+        collective = _build_collective(base, num_nodes, root_dense, participants, layout,
+                                       gpu_rank_map, explicit)
     elif '10-Sends' in schedule:
         (num_nodes, factor, steps_in_order, flow_path_keys, switch_rank_map,
          sorted_epochs, flow_completion_epochs, flow_rates, root_dense,
          pacing_gates, gpu_rank_map, participants, layout) = parse_sends(
             schedule, collective_name, port_qualify, gpu_ranks, multicast=multicast)
-        collective = _build_collective(collective_name, num_nodes, root_dense, participants,
-                                       layout, gpu_rank_map)
+        collective = _build_collective(base, num_nodes, root_dense, participants, layout,
+                                       gpu_rank_map, explicit)
     elif lp_format:
         (num_nodes, factor, steps_in_order, flow_path_keys, switch_rank_map,
          sorted_epochs, flow_completion_epochs, flow_rates, root_dense,
          pacing_gates, gpu_rank_map, participants, layout) = parse_flows_lp(
             schedule, collective_name, port_qualify, gpu_ranks)
-        collective = _build_collective(collective_name, num_nodes, root_dense, participants,
-                                       layout, gpu_rank_map)
+        collective = _build_collective(base, num_nodes, root_dense, participants, layout,
+                                       gpu_rank_map, explicit)
     else:
         # parse_flows takes the collective for the same reason parse_flows_lp does:
         # it decides the chunk ADDRESSING (src-major vs alltoall's dst-major), which
@@ -2001,8 +1994,8 @@ def build_algorithm(schedule, name='teccl', topology=None, multicast=True):
          sorted_epochs, flow_completion_epochs, gpu_rank_map, participants,
          layout) = parse_flows(schedule, collective_name, port_qualify, gpu_ranks)
         flow_rates = {}
-        collective = _build_collective(collective_name, num_nodes,
-                                       schedule.get('0-Root'), participants, layout, gpu_rank_map)
+        collective = _build_collective(base, num_nodes, schedule.get('0-Root'), participants,
+                                       layout, gpu_rank_map, explicit)
         # Flat single-level schedule: every send occupies its epoch for exactly one
         # epoch, so the link-occupancy finish is start+1 for all of them. Same
         # finish-before-start rule as the LP path -> gate the first send of each epoch
@@ -2084,10 +2077,11 @@ def build_algorithm(schedule, name='teccl', topology=None, multicast=True):
 
 
 def _attach_demand(algo, schedule, collective_name, layout, factor, rank_map):
-    """Record on `algo` what a variable-size collective's XML needs beyond its ops: the layout its
-    chunks follow, the XML chunks per layout chunk (`factor`), the raw node -> XML rank map, and
-    the bytes of one XML chunk (`chunk_bytes`, the <algo chunkbytes> attribute). A fixed-size
-    schedule gets chunk_bytes None, so its XML is unchanged.
+    """Record on `algo` what the XML of a schedule from a demand file needs beyond its ops: the
+    layout its chunks follow, the XML chunks per layout chunk (`factor`), the raw node -> XML rank
+    map, the demand's own name (`coll`, the <algo coll> attribute) and the bytes of one XML chunk
+    (`chunk_bytes`, <algo chunkbytes>). A uniform collective's schedule gets None for both, so its
+    <algo> is named by its collective.
 
     One XML chunk is the root chunk (12-Demand unit_bytes) split by the sub-chunk refinement Q and
     by the M volume pieces, so it may be a fraction of a byte's multiple; the simulator takes it as
@@ -2096,9 +2090,10 @@ def _attach_demand(algo, schedule, collective_name, layout, factor, rank_map):
     algo.demand_layout = layout
     algo.xml_subdivision = factor
     algo.xml_rank_of = dict(rank_map)
-    algo.chunk_bytes = None
+    algo.chunk_bytes = algo.coll = None
     section = schedule.get('12-Demand')
     if section is not None:
+        algo.coll = collective_name
         refinement = int(section.get('refinement', 1))
         algo.chunk_bytes = section['unit_bytes'] / (refinement * factor)
         chunk_gb = schedule.get('9-Chunk_Size')
@@ -2110,29 +2105,38 @@ def _attach_demand(algo, schedule, collective_name, layout, factor, rank_map):
 
 
 def layout_sidecar(schedule, algo):
-    """The `<xml>.layout.json` written beside a variable-size collective's XML: per rank, how
+    """The `<xml>.layout.json` written beside the XML of a schedule from a demand file: per rank, how
     many XML chunks it sends to and receives from every other rank and where they sit in its
     buffers, in chunks and in requested bytes, plus the padding the rounding cost. The XML's own
     buffers follow it -- ncclize gives buffer slots in sorted-address order, and the layout's
     addresses are chosen so that order is send-buffer order and receive-buffer order -- and
     verify_ncclize's layout check recomputes it independently from the schedule. None for a
-    fixed-size collective."""
+    uniform collective."""
     section = schedule.get('12-Demand')
     if section is None:
         return None
     layout, F, rank_of = algo.demand_layout, algo.xml_subdivision, algo.xml_rank_of
     ranks = list(layout.ranks)
-    counts = np.asarray(layout.counts, dtype=np.int64) * F
-    requested = np.asarray(section['requested_bytes'], dtype=np.int64)
-    root_counts = np.asarray(DemandLayout.from_json(section['layout']).counts, dtype=np.int64)
-    padding = root_counts * section['unit_bytes'] - requested
+    kind = layout.shape()
+    size_of = {read_record(t, section['op']): (int(t['bytes']), int(t['chunks']))
+               for t in section['transfers']}
+    # Per block: one entry per (source, destination) for AllToAll, one per source for the rest.
+    slot = {r: i for i, r in enumerate(ranks)}
+    shape = (len(ranks),) * (2 if kind == ALLTOALL else 1)
+    counts, requested = np.zeros(shape, dtype=np.int64), np.zeros(shape, dtype=np.int64)
+    padding = 0
+    for b in layout.blocks:
+        at = (slot[b.src], slot[b.dsts[0]]) if kind == ALLTOALL else slot[b.src]
+        nbytes, chunks = size_of[(b.src, b.dsts)]
+        counts[at], requested[at] = b.chunks * F, nbytes
+        padding += (chunks * section['unit_bytes'] - nbytes) if b.receivers else 0
 
     def displs(c):
         return (np.cumsum(c) - c).tolist()
 
     per_rank = []
     for i, r in enumerate(ranks):
-        if layout.kind == 'alltoall':
+        if kind == ALLTOALL:
             send, recv = counts[i], counts[:, i]
             entry = {'send_chunks': send.tolist(), 'send_displs': displs(send),
                      'recv_chunks': recv.tolist(), 'recv_displs': displs(recv),
@@ -2144,7 +2148,7 @@ def layout_sidecar(schedule, algo):
         per_rank.append({'node': r, 'rank': rank_of[r], **entry})
     out = {
         'collective': algo.collective_name,
-        'kind': layout.kind,
+        'kind': kind,
         'ranks': ranks,
         'xml_ranks': [rank_of[r] for r in ranks],
         'unit_bytes': section['unit_bytes'],
@@ -2152,17 +2156,16 @@ def layout_sidecar(schedule, algo):
         'subdivision': F,
         'chunk_bytes': algo.chunk_bytes,
         'rounding': section.get('rounding'),
-        'padding_bytes': int(padding[~np.eye(len(ranks), dtype=bool)].sum()
-                             if padding.ndim == 2 else padding.sum()),
+        'padding_bytes': padding,
         'per_rank': per_rank,
     }
-    if layout.kind != 'alltoall':
+    if kind != ALLTOALL:
         out['displs'] = displs(counts)       # each block's offset in the concatenated buffer
     return out
 
 
 def write_layout_sidecar(xml_path, schedule, algo):
-    """Write layout_sidecar() to `<xml_path>.layout.json` (nothing for a fixed-size collective).
+    """Write layout_sidecar() to `<xml_path>.layout.json` (nothing for a uniform collective).
     Returns the path written, or None."""
     sidecar = layout_sidecar(schedule, algo)
     if sidecar is None:

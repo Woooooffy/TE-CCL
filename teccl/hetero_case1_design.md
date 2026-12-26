@@ -122,7 +122,7 @@ One FSDP unit = one layer, 1.71 GB, owned by the 32 ranks in proportion to their
 | 1c | 53.4 MB | 53.4 MB | 1 (uniform data; heterogeneity is in the NICs only) |
 
 Variant W1c: shards proportional to compute (1a 989 : 2250, 1c 312 : 989), the Whale-style split, as
-a sensitivity. Input: `ALLGATHERV` / `REDUCE_SCATTERV` with `counts` (§4.2 of the demand design).
+a sensitivity. Demand files: `teccl/demands/hetero_case1_<a|b|c>_w1_*.json` (generator `fsdp`).
 
 Expected bottlenecks on N1 (my fluid estimates, AllGather, one layer; to be checked against the
 solver's `lower_bound_s`):
@@ -148,18 +148,32 @@ Three topologies, three different bottlenecks for the same collective.
   GPU, split evenly over the two decode hosts.
 * **Variant W2-tp4:** decode runs TP4 (two replicas per decode host). Each decode GPU holds two KV
   heads and receives from two prefill GPUs (rails 2k and 2k+1), so half the traffic is cross-rail.
-* Input: `ALLTOALLV` from `matrix` (bytes only from prefill ranks to decode ranks).
+* Input: a demand file with one transfer per prefill -> decode pair (not generated yet).
 * On N2 every byte crosses the spine, so this is the taper test.
 
 ### W3. MoE dispatch between an attention pool and an expert pool (HeterMoE)
 
 * Attention on the new hosts' 16 GPUs, experts on the old hosts' 16 GPUs (HeterMoE's direction:
   newer GPUs gain most on attention).
-* `moe_expected` with `tokens_per_rank` = 4096 on attention ranks and 0 on expert ranks,
-  `placement` = 64 experts round-robin over the 16 expert ranks (4 each), `top_k` 8,
-  `bytes_per_token` 16384 (8192 x BF16), popularity zipf 0 and 1.2 (`spread` and `packed`).
-* That makes a bipartite A2AV with zero blocks inside each pool. Combine is its transpose: a second
-  A2AV, solved separately.
+* Generator `moe`: 4096 tokens on each attention GPU, 64 experts round-robin over the 16 expert GPUs
+  (4 each), top-8, 16384 bytes per token (8192 x BF16), zipf 0 and 1.2 (`spread` and `packed`). Demand
+  files `teccl/demands/hetero_case1_w3_*.json`, shared by 1a, 1b and 1c.
+* That makes a bipartite A2AV with zero blocks inside each pool. Combine is its transpose
+  (`--phase combine`): a second A2AV, solved separately.
+* Inputs: `teccl/examples/hetero_case1_w3_gen.py`, 102 files `*_w3_<dispatch|combine>_<load>.json`.
+  Bounds in ms, the same for both phases (host NICs, or the spine where larger), and what direct
+  sends take (the hot GPU's NIC):
+
+  | load | 1a, 1b: N1 / N2 | 1a, 1b: N2t | 1c: N1 / N2 | 1c: N2t | direct, 1a / 1b | direct, 1c |
+  |---|---|---|---|---|---|---|
+  | even | 10.7 | 21.5 | 21.5 | 42.9 | = bound | = bound |
+  | zipf 1.2 spread | 15.1 | 21.5 | 30.2 | 42.9 | 25.1 | 50.1 |
+  | zipf 1.2 packed | 18.4 | 21.5 | 36.8 | 42.9 | 62.5 | 125.0 |
+
+  `lower_bound_s` in the schedules misses the spine cut (it searches single nodes and hosts), so on
+  N2t compare with this table.
+* One copy per (token, expert), as HeterMoE's NCCL all-to-all sends. DeepEP-style kernels send one
+  copy per host: ~2 instead of 8 at even load, a 4x lower network bound. That is a multicast (P7).
 
 ### W4. Concurrent gradient sync with mismatched pipelines (AutoHet), a union
 
@@ -177,10 +191,10 @@ Hosts A and B carry both, which is the interference the union report shows.
 | step | workloads | topologies | needs |
 |---|---|---|---|
 | 1 | W0 | 1c-N1, then 1a/1b N1, then N2 | built; hierarchical runs blocked, §7 |
-| 2 | W1 AG/RS, then W1c | all | demand P6 (AGV/RSV) |
-| 3 | W2, W2-tp4 | all, N2 tapered (kept for 1a / 1b too, 2026-12-24) | demand P3 (A2AV `matrix`) |
-| 4 | W3 | all | demand P3 (`moe_expected` with per-rank token lists) |
-| 5 | W4 | 1a, 1c | demand P8 (union) + P6 |
+| 2 | W1 AG/RS, then W1c | all | built (demand files) |
+| 3 | W2, W2-tp4 | all, N2 tapered (kept for 1a / 1b too, 2026-12-24) | built; demand file to generate |
+| 4 | W3 | all | built (demand files) |
+| 5 | W4 | 1a, 1c | demand P8: one file can hold it, ncclize cannot lower it yet |
 
 1c first everywhere: it reproduces the literature's pairing, and flat ground truth is feasible at 32
 GPUs (our SyCCL 32-GPU flat runs are the reference for solve time).

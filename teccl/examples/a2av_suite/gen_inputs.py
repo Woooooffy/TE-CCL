@@ -1,10 +1,11 @@
 """Write the AllToAllV / AllGatherV test-case suite (teccl/demand_input_design.md §11) as solver
-input JSONs.
+input JSONs and the demand files they read.
 
     PYTHONPATH=. python -m teccl.examples.a2av_suite.gen_inputs [outdir]
 
 One input per (topology, pattern, formulation), named <topology>_<pattern>_<lp|milp>.json, in
-`outdir` (default teccl/examples/a2av_suite/inputs). Every pattern averages about one BASE block of
+`outdir` (default teccl/examples/a2av_suite/inputs), and one demand file per (topology, pattern) in
+`outdir`/demands. Every pattern averages about one BASE block of
 S bytes per ordered pair, so the patterns are comparable on one topology; the chunk is S / 2, so a
 generator's uneven blocks span a few chunks and the ceil rounding pads some of them.
 
@@ -23,11 +24,11 @@ Patterns (#: §11's numbering):
     5 hot_send             row 0 x 8
     6 local_x4 / remote_x4 intra-host blocks x 4 / inter-host blocks x 4 (hosts only: mini)
     7 permutation          rank r sends (P - 1) S to rank r + 1 only
-    8 moe_uniform          moe_expected, zipf 0 (= #1)
+    8 moe_uniform          expected MoE dispatch among all the GPUs, zipf 0 (= #1)
     9 moe_z08 / moe_z12    zipf 0.8 / 1.2, hot experts spread over ranks
    10 moe_z12_packed       zipf 1.2, hot experts packed on rank 0
 
-AllGatherV patterns (phase P6; collective 8; S is a rank's contribution):
+AllGatherV patterns (S is a rank's contribution):
       agv_uniform          every rank S (= ALLGATHER)
       agv_hot              rank 0 contributes 8 S
       agv_zero             the last rank contributes nothing (it only receives)
@@ -38,6 +39,11 @@ import json
 import os
 import sys
 
+from teccl.demand_gen.applications import moe
+from teccl.demand_gen.basic import from_counts, from_matrix
+from teccl.demand_gen.patterns import nccl_spread, rccl_rotated
+from teccl.solvers.demand import write_demand
+
 MINI = "teccl/topologies/topology-dsl-frontend/examples/mini_2gpu_1nic.topo"
 
 TOPOLOGIES = {
@@ -45,8 +51,7 @@ TOPOLOGIES = {
     #        formulations)
     "star": ({"name": "Star", "chassis": 1, "chunk_size": 0.0625},
              [0, 1, 2], 62_500_000, None, ("lp", "milp")),
-    "mini4": ({"topo_file": MINI, "name": "Mini2GPU1NIC", "chassis": 1, "chunk_size": 1,
-               "active_node_indices": [0, 2, 3, 5]},
+    "mini4": ({"topo_file": MINI, "name": "Mini2GPU1NIC", "chassis": 1, "chunk_size": 1},
               [0, 2, 3, 5], 1_000_000_000, lambda g: g // 2, ("lp", "milp")),
     "mini8": ({"topo_file": MINI, "name": "Mini2GPU1NIC", "chassis": 1, "chunk_size": 1},
               list(range(8)), 1_000_000_000, lambda g: g // 2, ("lp",)),
@@ -58,37 +63,32 @@ def _matrix(P, f):
 
 
 def patterns(P, S, gpus, host):
-    """pattern name -> the InstanceParams.demand block, without its chunk policy."""
-    out = {
-        "uniform": {"source": "matrix", "matrix": _matrix(P, lambda s, t: S)},
-        "spread05": {"source": "nccl_spread", "size_bytes": P * S, "spread": 0.5},
-        "spread10": {"source": "nccl_spread", "size_bytes": P * S, "spread": 1.0},
-        "rotated": {"source": "rccl_rotated", "count": S // 4},
-        "hot_recv": {"source": "matrix", "matrix": _matrix(P, lambda s, t: 8 * S if t == 0 else S)},
-        "hot_send": {"source": "matrix", "matrix": _matrix(P, lambda s, t: 8 * S if s == 0 else S)},
-        "permutation": {"source": "matrix",
-                        "matrix": _matrix(P, lambda s, t: (P - 1) * S if t == (s + 1) % P else 0)},
+    """AllToAllV pattern name -> its DemandRequest."""
+    matrices = {
+        "uniform": _matrix(P, lambda s, t: S),
+        "spread05": nccl_spread(P, P * S, spread=0.5),
+        "spread10": nccl_spread(P, P * S, spread=1.0),
+        "rotated": rccl_rotated(P, S // 4),
+        "hot_recv": _matrix(P, lambda s, t: 8 * S if t == 0 else S),
+        "hot_send": _matrix(P, lambda s, t: 8 * S if s == 0 else S),
+        "permutation": _matrix(P, lambda s, t: (P - 1) * S if t == (s + 1) % P else 0),
     }
     if host is not None:
         same = lambda s, t: host(gpus[s]) == host(gpus[t])
-        out["local_x4"] = {"source": "matrix",
-                           "matrix": _matrix(P, lambda s, t: 4 * S if same(s, t) else S)}
-        out["remote_x4"] = {"source": "matrix",
-                            "matrix": _matrix(P, lambda s, t: S if same(s, t) else 4 * S)}
-    # moe_expected: B[s][t] = tokens * top_k * p_rank[t] * bytes_per_token, = S on average for
-    # tokens * top_k * bytes_per_token = P * S. top_k 2, two experts per rank.
-    moe = {"source": "moe_expected", "tokens_per_rank": 1000, "top_k": 2,
-           "bytes_per_token": P * S // 2000, "num_experts": 2 * P}
-    out["moe_uniform"] = dict(moe, popularity={"zipf": 0.0})
-    out["moe_z08"] = dict(moe, popularity={"zipf": 0.8}, hot_order="spread")
-    out["moe_z12"] = dict(moe, popularity={"zipf": 1.2}, hot_order="spread")
-    out["moe_z12_packed"] = dict(moe, popularity={"zipf": 1.2}, hot_order="packed")
+        matrices["local_x4"] = _matrix(P, lambda s, t: 4 * S if same(s, t) else S)
+        matrices["remote_x4"] = _matrix(P, lambda s, t: S if same(s, t) else 4 * S)
+    out = {name: from_matrix(M, gpus) for name, M in matrices.items()}
+    # tokens * top_k * token_bytes = P * S per GPU, so a block averages S. Two experts per GPU.
+    for name, zipf, hot in (("moe_uniform", 0.0, "spread"), ("moe_z08", 0.8, "spread"),
+                            ("moe_z12", 1.2, "spread"), ("moe_z12_packed", 1.2, "packed")):
+        out[name] = moe(gpus, gpus, experts_per_gpu=2, tokens=1000, token_bytes=P * S // 2000,
+                        top_k=2, zipf=zipf, hot=hot)
     return out
 
 
 def agv_patterns(P, S, gpus, host):
-    """AllGatherV pattern name -> the InstanceParams.demand block, without its chunk policy."""
-    counts = lambda f: {"source": "counts", "counts": [int(f(r)) for r in range(P)]}
+    """AllGatherV pattern name -> its DemandRequest."""
+    counts = lambda f: from_counts([int(f(r)) for r in range(P)], gpus)
     out = {
         "agv_uniform": counts(lambda r: S),
         "agv_hot": counts(lambda r: 8 * S if r == 0 else S),
@@ -100,7 +100,7 @@ def agv_patterns(P, S, gpus, host):
     return out
 
 
-def make_input(topo_name, pattern, demand, formulation, outdir):
+def make_input(topo_name, pattern, demand_file, formulation, outdir):
     topo, gpus, S, _host, _forms = TOPOLOGIES[topo_name]
     unit = S // 2
     agv = pattern.startswith("agv_")
@@ -114,10 +114,10 @@ def make_input(topo_name, pattern, demand, formulation, outdir):
                          "output_flag": 1, "log_file": "", "log_to_console": 0,
                          "method": -1, "crossover": -1},
         "InstanceParams": {
-            "collective": 8 if agv else 7,
-            "demand": dict(demand, chunk={"unit": {"bytes": unit}, "rounding": "ceil"}),
+            "demand_file": demand_file,
+            "chunk": {"unit": {"bytes": unit}, "rounding": "ceil"},
             "formulation": 2 if formulation == "lp" else 1,
-            "switch_copy": False, "num_chunks": 1,
+            "switch_copy": False,
             "epoch_type": 2, "epoch_duration": -1, "epoch_multiplier": 1, "num_epochs": -1,
             "alpha_threshold": 0.1, "switch_pipeline": True, "symmetry": True,
             "objective_type": 6, "solution_method": 1, "hierarchical": False,
@@ -127,15 +127,17 @@ def make_input(topo_name, pattern, demand, formulation, outdir):
 
 
 def main(outdir):
-    os.makedirs(outdir, exist_ok=True)
+    os.makedirs(os.path.join(outdir, "demands"), exist_ok=True)
     written = []
     for topo_name, (_topo, gpus, S, host, forms) in TOPOLOGIES.items():
         every = dict(patterns(len(gpus), S, gpus, host), **agv_patterns(len(gpus), S, gpus, host))
-        for pattern, demand in every.items():
+        for pattern, request in every.items():
+            demand_file = os.path.join(outdir, "demands", f"{topo_name}_{pattern}.json")
+            write_demand(demand_file, request, "python -m teccl.examples.a2av_suite.gen_inputs")
             for formulation in forms:
                 path = os.path.join(outdir, f"{topo_name}_{pattern}_{formulation}.json")
                 with open(path, "w") as f:
-                    json.dump(make_input(topo_name, pattern, demand, formulation, outdir), f,
+                    json.dump(make_input(topo_name, pattern, demand_file, formulation, outdir), f,
                               indent=1)
                 written.append(path)
     print(f"wrote {len(written)} inputs to {outdir}")
