@@ -194,6 +194,29 @@ def test_tree_precedence_schedule():
     print(f"  [2d] tree fan-out respects precedence, {rounds} rounds (log2 depth) OK")
 
 
+def test_tree_waits_for_multi_round_parent():
+    """A host at half the round rate (port_cap 0.5) holds a chunk for 2 rounds. A child whose
+    parent is the only other job has nothing ready while the parent is in flight: the band idles a
+    round and goes on, rather than reporting a stall (hetero Case 1a W1, H100 hosts)."""
+    def job(src, dst, pred=None):
+        return _Job(identity=(0, 0), src=src, dst=dst, volume=1.0, release_gap=0,
+                    deadline_gap=float("inf"), hard=False, kind="ingress_distribution",
+                    predecessor=pred)
+    parent = job(0, 1)
+    flows = _schedule_band([parent, job(1, 2, parent)], [0, 1, 2], switch=3, band=0, port_cap=0.5)
+    _assert_ports(flows, port_cap=0.5)
+    assert [(f.sender, f.local_round, f.span) for f in flows] == [(0, 0, 2), (1, 2, 2)], flows
+    cyclic = job(0, 1)
+    cyclic.predecessor = cyclic                              # a real stall is still an error
+    try:
+        _schedule_band([cyclic], [0, 1], switch=3, band=0)
+    except RuntimeError as e:
+        assert "stalled" in str(e)
+    else:
+        raise AssertionError("a cyclic precedence did not raise")
+    print("  [2e] a tree edge waits for its 2-round parent; a cycle still raises OK")
+
+
 def test_direct_beats_trees_on_even_landing():
     """The rail256 dual-plane b4 epilogue shape: 28 network chunks land 4/3/4/3/... on an 8-GPU
     cell and each must reach the other 7. The 4-chunk GPUs send 28 against a max recv of 25, so the
@@ -273,6 +296,7 @@ def main():
     test_relay_priority()
     test_fractional_pack()
     test_tree_precedence_schedule()
+    test_tree_waits_for_multi_round_parent()
     test_direct_beats_trees_on_even_landing()
     test_schedule_cell_hostB_combined()
     print("intra-solve step-1/2/3 tests OK")
