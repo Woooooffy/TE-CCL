@@ -237,8 +237,12 @@ threadblock, `remotedep` honoured; "stock" ignores it):
   The 18 W1 RS schedules and their XML are regenerated: same planned makespans, no staggered overlap, all
   pass `verify_ncclize`, and the longest threadblock's send time drops from 1.8-29.5 ms to 1.2-6.4 ms,
   below the plan. The W1 RS rows of the table above are from BEFORE this fix; the new XML has not been
-  simulated. The 4 N2t cases (1a / 1b / 1c GPUs only, 1c in-network) still crash in `port_split` on main;
-  their XML in `patched_packing/` was built with the uncommitted fix of branch `port-split-exact`.
+  simulated. Superseded by the next bullet for the N2t crashes.
+* **Current set, 2026-12-26** (branch `grouped-left-shift` merged with main 4aaef55, so the exact port split
+  and the grouped shift together): `xml/hetero_case1/` holds 63 XMLs, 1a / 1b / 1c x N1 / N2 / N2t x W1 AG
+  (`ag_copy`, `ag_nocopy`), W1 RS (`rs_innet`, `rs_gpu`) and W0 (`a2a_w0`, `ag_w0`, `rs_w0`). All 63 lower
+  and pass `verify_ncclize`; not simulated yet. `patched_packing/` and `w1_rs_no_left_shift/` are gone. The
+  four missing W0 AllToAlls were solved: 1b 0.4844 s (N2) and 0.6444 s (N2t), 1c 0.9667 s and 1.2867 s.
 * What is left without the shift: the first network sends wait only for their data, which arrives
   early, so they fire early (0.04 for 0.47 ms on 1a) and links are asked for up to 2x their rate.
 * W0 RS on 1b / 1c: NVLink sends carry no rate or order, so a GPU's 7 start together, share the link and
