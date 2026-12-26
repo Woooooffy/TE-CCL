@@ -1,5 +1,5 @@
 {
-    "_comment": "Hetero Case 1a W0 (uniform control), 2 x DGX H100 + 2 x DGX B200, network N1 (one shared switch); teccl/hetero_case1_design.md. NVSwitch 450 / 900 GB/s per GPU, NIC 50 / 50 GB/s per GPU (old / new), per direction. GPUs 0-15 old, 16-31 new. Hierarchical MILP reduce_scatter, settings as syccl_a100_32gpu_hierarchical_reduce_scatter_milp_holder.json: 1 GB chunk per GPU, SLOWEST_LINK epoch = 1 GB / 50 GB/s NIC port = 0.02 s, so a faster port carries more than one chunk per epoch; switch_copy [true, false] (network switches copy, NVSwitches do not), switch_no_drop, objective 6 (lexicographic tiers). ReduceScatter is solved as its dual AllGather (teccl/reduction.py); switches do not reduce, so the dual copies nowhere and is a different problem from the AllGather input.",
+    "_comment": "Hetero Case 1a W0 (uniform control), 2 x DGX H100 + 2 x DGX B200, network N1 (one shared switch); teccl/hetero_case1_design.md. NVSwitch 450 / 900 GB/s per GPU, NIC 50 / 50 GB/s per GPU (old / new), per direction. GPUs 0-15 old, 16-31 new. Hierarchical MILP reduce_scatter, settings as syccl_a100_32gpu_hierarchical_reduce_scatter_milp_holder.json: 1 GB chunk per GPU, root epoch pinned at 0.02 s = 1 GB on a 50 GB/s NIC port (SLOWEST_LINK is wrong here: the coarse graph merges a host's 8 NICs into one link, 400 GB/s on the old hosts, giving 0.0025 s, and 8 such epochs cannot hold the 0.06 s ingress bound), so a host link carries at least 8 chunks per epoch; switch_copy [true, false] (network switches copy, NVSwitches do not), switch_no_drop, objective 6 (lexicographic tiers). ReduceScatter is solved as its dual AllGather (teccl/reduction.py); switches do not reduce, so the dual copies nowhere and is a different problem from the AllGather input.",
     "TopologyParams": {
         "topo_file": "teccl/topologies/hetero_case1_a_n1.topo",
         "name": "HeteroCase1AN1",
@@ -21,9 +21,15 @@
         "collective": 5,
         "formulation": 1,
         "num_chunks": 1,
-        "epoch_type": 2,
+        "epoch_type": [
+            3,
+            2
+        ],
         "epoch_multiplier": 1,
-        "epoch_duration": -1,
+        "epoch_duration": [
+            0.02,
+            -1
+        ],
         "num_epochs": 8,
         "alpha_threshold": 0.1,
         "switch_copy": [

@@ -549,6 +549,10 @@ def _schedule_band(jobs: List[_Job], gpus: Sequence[int], switch: int, band: int
                  or (j.predecessor.completion_round is not None
                      and j.predecessor.completion_round < r)]
         if not ready:
+            if any(j.predecessor.completion_round is not None for j in pending):
+                # A predecessor is placed but still in flight: a chunk that spans several rounds
+                # (port_cap < 1, a host slower than the round rate) lands after this one. Idle.
+                continue
             # Every remaining job waits on a predecessor that will never complete -- only possible
             # if a precedence chain is cyclic (never emitted here). Surface it loudly.
             raise RuntimeError(

@@ -12,7 +12,8 @@ real endpoints has nothing left to collapse, so it is solved rather than decompo
 in the dispatch table is a degenerate or optimized instance of that:
 
     degenerate     no demand, or <= 1 data-bearing node        -> nothing
-    crossbar memo  one switch, every data node hanging off it  -> closed form, no Gurobi
+    crossbar memo  one switch, every data node hanging off it  -> closed form, no Gurobi (a LEVEL
+                   whose chunks go to several cells goes to the MILP instead, see _level_row)
     flat           no sub-cells, not a crossbar                -> a real formulation (Gurobi)
     recursive      topology.cells non-empty                    -> abstract, solve, lower, recurse
 
@@ -50,7 +51,7 @@ from collections import defaultdict
 from typing import Callable, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
 from teccl.hierarchy import crossbar_solve, ring_solve
-from teccl.hierarchy.abstract import abstract, lift_demand
+from teccl.hierarchy.abstract import abstract, classify_identities, lift_demand
 from teccl.hierarchy.bands import assign_bands
 from teccl.hierarchy.crossbar_solve import IntraFlow
 from teccl.hierarchy.problem import CoarseSolution, LevelDemand, LevelSolution, Subproblem
@@ -167,6 +168,9 @@ class _MemoRow(NamedTuple):
     matches: Callable[..., bool]          # (topology, cell_fabric: bool) -> bool
     routing: Callable[..., object]
     schedule_cell: Callable[..., List[IntraFlow]]
+    # The row only sends a chunk straight from its cell to each cell that wants it: no copy at the
+    # switch, no relay through a third cell. See _level_row for when that is as good as a solve.
+    direct_only: bool = False
 
 
 # ORDER IS SIGNIFICANT, and only for one case: with the algorithm flag set, `should_use_ring` claims
@@ -177,16 +181,8 @@ _MEMOIZED_ROWS: Tuple[_MemoRow, ...] = (
     _MemoRow("ring", ring_solve.should_use_ring, ring_solve.ring_routing,
              ring_solve.schedule_cell),
     _MemoRow("crossbar", lambda topo, cell_fabric=False: crossbar_solve.is_crossbar(topo),
-             crossbar_solve.crossbar_routing, crossbar_solve.schedule_cell),
+             crossbar_solve.crossbar_routing, crossbar_solve.schedule_cell, direct_only=True),
 )
-
-
-def _uses_milp(ctx: LevelContext, depth: int, coarse) -> bool:
-    """Whether this level's coarse graph goes to the MILP: the user asked for it at this depth and
-    no closed-form row claims the graph first (a memoized row needs no solver at all)."""
-    from teccl.input_data import Formulation
-    return (_memoized_row(coarse) is None
-            and level_formulation(ctx, depth) == Formulation.MILP)
 
 
 def _memoized_row(topology, cell_fabric: bool = False) -> Optional[_MemoRow]:
@@ -201,6 +197,35 @@ def _memoized_row(topology, cell_fabric: bool = False) -> Optional[_MemoRow]:
         if row.matches(topology, cell_fabric):
             return row
     return None
+
+
+def _replicates(fine_tensor, mapping) -> bool:
+    """Whether some chunk of this level's demand is wanted by more than one cell besides its own."""
+    return any(len(wanters.keys() - {cell}) > 1
+               for _identity, _holder, cell, wanters in classify_identities(fine_tensor, mapping))
+
+
+def _level_row(ctx: LevelContext, depth: int, coarse, mapping, fine_tensor) -> Optional[_MemoRow]:
+    """The closed-form row that routes this LEVEL (a graph of cells), or None for a real formulation.
+
+    A row must match the graph AND answer the same question the level's formulation would. The
+    crossbar row sends every chunk directly (`direct_only`). With one destination cell per chunk
+    (AllToAll and its variable-size form) nothing beats that on one switch: a relay only adds load,
+    and there is nothing to copy. A chunk wanted by several cells (AllGather, Broadcast, and
+    ReduceScatter as its dual) can instead be copied at the switch or relayed by a cell that has
+    it, which takes load off a cell that sends more than it receives; the MILP models both, so a
+    level the user gave to the MILP goes to it. The LP keeps the row: it cannot copy, and treats
+    each destination as its own commodity, so direct is as good as it gets.
+
+    Decided once per level and passed to `solve_flat` and `_lower`. A bottom cell's INTERIOR does
+    not come here: it has no formulation to go to (see _solve_base).
+    """
+    row = _memoized_row(coarse)
+    if (row is not None and row.direct_only
+            and level_formulation(ctx, depth) == Formulation.MILP
+            and _replicates(fine_tensor, mapping)):
+        return None
+    return row
 
 
 
@@ -252,26 +277,27 @@ def level_epoch_duration(topo, ctx: LevelContext, depth: int) -> float:
 # The base case: solve one level's routing, by whichever solver its shape calls for
 # ------------------------------------------------------------------------------------------------
 def solve_flat(problem: Subproblem, ctx: LevelContext,
-               mapping=None, quantized: Optional[Quantized] = None) -> CoarseSolution:
+               mapping=None, quantized: Optional[Quantized] = None,
+               row: Optional[_MemoRow] = None) -> CoarseSolution:
     """Route this level's demand on this level's graph. The base-case dispatch table.
 
     `quantized` is the level's demand already in the level's own chunk unit (quantize), which is
     what a real formulation is handed; a closed-form row reads the identities off the mapping
-    instead.
+    instead. `row` is the level's closed-form row (_level_row), None for a real formulation.
 
     Returns a `CoarseSolution` whatever ran, so the lowering half never learns which solver it was
     -- only whether the solver kept chunk identity, which decides the step-A variant.
     """
     topo = problem.topology
-    if _memoized_row(topo) is not None:
+    if row is not None:
         return CoarseSolution(per_chunk_flow_paths=None, topology=topo,
                               epoch_duration=level_epoch_duration(topo, ctx, problem.depth),
                               step_a="closed_form")
     if ctx.solve_flat_hook is not None:
         return ctx.solve_flat_hook(problem, ctx, mapping, quantized)
     raise NotImplementedError(
-        f"level depth={problem.depth} on a {len(topo.capacity)}-node topology is neither a "
-        f"crossbar nor degenerate, so it needs a real formulation, but no solver hook was supplied. "
+        f"level depth={problem.depth} on a {len(topo.capacity)}-node topology has no closed form "
+        f"for its graph and demand, so it needs a real formulation, but no solver hook was supplied. "
         f"Pass LevelContext(solve_flat_hook=gurobi_level_solver) -- see solve_hierarchical -- or "
         f"declare the level's structure with Cell.subcells so it decomposes instead.")
 
@@ -506,7 +532,8 @@ def _solve_recursive(problem: Subproblem, ctx: LevelContext) -> LevelSolution:
     # whole depends on the formulation that will see them: the MILP's (holder, destination set)
     # columns, or the LP's (cell, destination cell) volumes -- the LP also serves a closed-form
     # row, which reads identities off the mapping and needs no tensor at all.
-    milp = _uses_milp(ctx, problem.depth, coarse)
+    row = _level_row(ctx, problem.depth, coarse, mapping, fine_tensor)
+    milp = row is None and level_formulation(ctx, problem.depth) == Formulation.MILP
     policy = level_chunk_policy(ctx, problem.depth, milp)
     quantized = quantize(
         CollapsedDemand(fine_tensor, mapping,
@@ -528,10 +555,10 @@ def _solve_recursive(problem: Subproblem, ctx: LevelContext) -> LevelSolution:
     solution = solve_flat(Subproblem(topology=coarse, demands=problem.demands,
                                      scale=problem.scale.coarsen(g), depth=problem.depth,
                                      band=problem.band, cell_id=problem.cell_id),
-                          ctx, mapping=mapping, quantized=quantized)
+                          ctx, mapping=mapping, quantized=quantized, row=row)
 
     res = _lower(solution, problem, coarse, mapping, fine_tensor, g, level_demand,
-                 padded=quantized.padding > 0)
+                 padded=quantized.padding > 0, row=row)
     if solution.integral and res.subdivision != 1:
         raise AssertionError(
             f"an integral level ({solution.step_a}) refined by Q={res.subdivision}; it should "
@@ -590,7 +617,8 @@ def _solve_recursive(problem: Subproblem, ctx: LevelContext) -> LevelSolution:
 
 
 def _lower(solution: CoarseSolution, problem: Subproblem, coarse, mapping, fine_tensor,
-           g: int, level_demand, padded: bool = False) -> IdentityResolution:
+           g: int, level_demand, padded: bool = False,
+           row: Optional[_MemoRow] = None) -> IdentityResolution:
     """Steps A and B for this level: recover identity, then build the child problems.
 
     Which step-A variant runs is the ONLY thing that depends on which solver produced the routing,
@@ -615,14 +643,10 @@ def _lower(solution: CoarseSolution, problem: Subproblem, coarse, mapping, fine_
             solution, mapping, fine_tensor, problem.topology, level_chunk=g,
             relabel=relabel, holder_of=holder, padded=padded)
     else:
-        # The same row `solve_flat` picked, asked for the other half of what it owes. Re-deriving it
-        # from `coarse` rather than threading it through keeps `_lower` a pure function of its
-        # arguments, and the two calls cannot disagree because they test the identical predicate on
-        # the identical graph.
-        row = _memoized_row(coarse)
+        # The row `solve_flat` was given (_level_row), asked for the other half of what it owes.
         assert row is not None, (
-            "a closed_form solution came from a graph that matches no closed-form row; only a "
-            "memoized row sets that step A")
+            "a closed_form solution came from a level with no closed-form row; only a memoized row "
+            "sets that step A")
         id_sets, targets = identity_sets(fine_tensor, mapping, relabel=relabel)
         # The row packs as many identities into a port's epoch as the port carries, which it can
         # only work out from the epoch and the level's unit (a level chunk is g identities).

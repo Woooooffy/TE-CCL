@@ -10,6 +10,8 @@ Gurobi-free:
   [4e] with switch copy, a cell's NVSwitch fan-out is one multicast transfer
   [4] occupancy pacing, and the rate check counting a multi-epoch send in every epoch it covers
   [5] a hierarchical level defaults to LP; per-level formulation / chunking lists resolve by depth
+  [5b] a single-switch level keeps its closed form unless it is a MILP level whose chunks go to
+      several cells (hierarchy.solve._level_row)
 
 Gurobi (size-limited license is enough; SKIPPED if the model does not fit):
   [6] end to end on the bridged-islands pair, co-located and RELAYED transit, through ncclize's
@@ -330,6 +332,34 @@ def test_level_policy():
     print("  [5] hierarchical default LP; per-level formulation / chunking lists resolve by depth")
 
 
+def test_level_row():
+    """A single-switch level: the crossbar row only sends directly, so it stands in for a solve only
+    when each chunk has one destination cell, or the level is an LP (which cannot copy)."""
+    from teccl.hierarchy.solve import LevelContext, _level_row, _memoized_row
+    from teccl.topologies.nested_cluster import NestedCluster
+
+    topo = NestedCluster(TopologyParams(name="NestedCluster", chunk_size=1))
+    coarse, mapping = abstract(topo)
+    assert _memoized_row(coarse).name == "crossbar"
+    n = len(topo.capacity) - len(topo.switch_indices)
+    tensors = {"allgather": build_demand(Collective.ALLGATHER, topo, 1),
+               "alltoall": build_demand(Collective.ALLTOALL, topo, n)}
+
+    def row(formulation, name):
+        ui = UserInputParams()
+        ui.instance = InstanceParams(formulation=formulation)
+        got = _level_row(LevelContext(user_input=ui), 0, coarse, mapping, tensors[name])
+        return got and got.name
+
+    assert row(Formulation.MILP, "allgather") is None
+    assert row(Formulation.MILP, "alltoall") == "crossbar"
+    assert row(Formulation.LP, "allgather") == "crossbar"
+    assert row(None, "allgather") == "crossbar"                 # an unset level is an LP level
+    assert row([Formulation.LP, Formulation.MILP], "allgather") == "crossbar"     # by depth
+    print("  [5b] single-switch level: AllGather on the MILP is solved; AllToAll and the LP keep the "
+          "closed form")
+
+
 def _ui(coll, chunking, switch_copy=False, reduction_dual=False):
     ui = UserInputParams()
     ui.instance = InstanceParams(
@@ -436,6 +466,7 @@ if __name__ == "__main__":
     test_crossbar_multicast()
     test_occupancy_pacing()
     test_level_policy()
+    test_level_row()
     if "--no-gurobi" not in sys.argv:
         test_end_to_end()
         test_relays_everywhere()

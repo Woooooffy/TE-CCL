@@ -237,9 +237,10 @@ the new argument):
 Every landing is on its target GPU and no link is over capacity. The hierarchy tests pass (crossbar,
 recursion, ring, stitch, milp, pipeline replay, roundtrip, identity resolution, switch-copy, DSL).
 Still open: the ring row has the same one-identity-per-edge rule (it accepts `timing` and ignores
-it), and a crossbar level is never given to the MILP, so on N1 the hierarchical AllGather /
-ReduceScatter root has no switch copy. That costs nothing on uniform W0 (the network part hits the
-ingress bound) but will matter for W1, where big-shard hosts are egress-bound without copy.
+it). A crossbar level was also never given to the MILP, so N1's AllGather / ReduceScatter root had no
+switch copy or relay. FIXED 2026-12-25 (`hierarchy.solve._level_row`): the row now serves a level
+only when each chunk has one destination cell or the level is an LP; otherwise the MILP solves it. W1
+on 1a-N1 went from 5.12 to 4.46 ms. To force the row, set that level's `formulation` to LP.
 
 ### B1. One fine epoch for hosts with different NVLink speeds: FIXED by per-cell rounds (uncommitted, 2026-12-24)
 

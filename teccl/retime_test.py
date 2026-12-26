@@ -13,6 +13,13 @@ Gurobi-free tests of the left shift (teccl/retime.py).
      ledger.
   5. Order and ties are deterministic: the same input gives the same output, and input order does
      not matter.
+  6. Network sends that start together on one connection move together, at the time the LAST one's
+     data allows; unpaced (non-network) sends still move one by one.
+  7. A group waits for the group before it on its connection, even where the link has room.
+  8. An input that already overlaps sends on a connection at different starts is still accepted, and
+     nothing starts later.
+  9. Random schedules: no overlap at different starts appears on a connection, starts that were
+     equal stay equal, nothing is late, over budget or ahead of its data.
 
 Run from the repo root (in the teccl env):
     python -m teccl.retime_test
@@ -101,6 +108,88 @@ def test_deterministic_and_order_free():
     print("  [5] deterministic, independent of input order, within budget, nothing later")
 
 
+def staggered(sends):
+    """Pairs that overlap on one connection without starting together."""
+    lines = {}
+    for s in sends:
+        if s.kind == "network":
+            lines.setdefault((s.sender, tuple((b.receiver, b.via) for b in s.fanout)), []).append(s)
+    return sum(a.epoch < b.epoch < a.epoch + a.span
+               for line in lines.values() for a in line for b in line)
+
+
+def arrivals(kind, start=20):
+    """Three chunks reach GPU 1 over one link at epochs 1, 2, 3; GPU 1 sends all three on to GPU 2 at
+    `start`, each at a third of the link."""
+    first = [one_hop((0, c), 0, 1, epoch=c) for c in range(3)]
+    return first + [Send((0, c), 1, start, (Branch(2, (), start + 3),), span=3, kind=kind)
+                    for c in range(3)]
+
+
+def test_group_moves_together():
+    out, _ = left_shift(arrivals("network"), unit)
+    assert [s.epoch for s in out] == [0, 1, 2, 3, 3, 3] and not staggered(out), out
+    out, _ = left_shift(arrivals("ingress"), unit)
+    assert [s.epoch for s in out] == [0, 1, 2, 1, 2, 3], out
+    print("  [6] sends of one connection start together, at the last one's data (3, 3, 3); "
+          "unpaced ones at their own (1, 2, 3)")
+
+
+def test_group_waits_for_the_previous_one():
+    # Two groups on one connection, half the link each: the second would fit beside the first.
+    a = one_hop((0, 0), 0, 1, epoch=4, span=4)
+    b = one_hop((0, 1), 0, 1, epoch=8, span=4)
+    hold = one_hop((2, 0), 2, 0, epoch=0, span=2)
+    late = one_hop((2, 0), 0, 1, epoch=12, span=4)
+    out, _ = left_shift([a, b, hold, late], unit)
+    assert [s.epoch for s in out] == [0, 4, 0, 8] and not staggered(out), out
+    print("  [7] a later group starts when the one before it on the connection ends")
+
+
+def test_staggered_input():
+    # b starts inside a's window in the input; there is no room to end the overlap, so it stays.
+    a = one_hop((0, 0), 0, 1, epoch=0, span=4)
+    b = one_hop((0, 1), 0, 1, epoch=2, span=4)
+    out, report = left_shift([a, b], unit)
+    assert report.applied and [s.epoch for s in out] == [0, 2], out
+    # Mixed spans in one group: they stay together, and the ledger sees both loads.
+    c, d = one_hop((0, 2), 0, 1, epoch=9, span=1), one_hop((0, 3), 0, 1, epoch=9, span=3)
+    out, report = left_shift([c, d], lambda link: 1.5)
+    assert report.applied and [s.epoch for s in out] == [0, 0], out
+    print("  [8] an already staggered input is accepted and nothing starts later")
+
+
+def test_random_groups():
+    kept = 0
+    for seed in range(200):
+        r = random.Random(seed)
+        span, share = 4, 4                      # a window of 4 epochs, 4 chunks fill the link
+        sends, chunk = [], 0
+        for window in range(1, 5):
+            for _ in range(r.randint(1, share)):
+                # The chunk reaches its sender one epoch at a time, then goes to a random GPU.
+                sender, receiver = r.choice([(1, 3), (1, 4), (2, 3), (2, 4)])
+                sends.append(Send((0, chunk), 0, chunk, (Branch(sender, (), chunk + 1),),
+                                  kind="ingress"))
+                sends.append(one_hop((0, chunk), sender, receiver, 16 + span * window, span, (9,)))
+                chunk += 1
+        out, report = left_shift(sends, unit)
+        assert report.applied and not staggered(sends) and not staggered(out), seed
+        assert all(b.epoch <= a.epoch for a, b in zip(sends, out)), seed
+        assert all(v <= 1 + 1e-9 for v in loads(out).values()), seed
+        landed = {(s.identity, s.fanout[0].receiver): s.fanout[0].ready for s in out}
+        assert all(s.epoch >= landed[(s.identity, s.sender)] for s in out if s.sender), seed
+        network = [(a, b) for a, b in zip(sends, out) if a.kind == "network"]
+        for a, b in network:
+            for c, d in network:
+                if (a.sender, a.fanout, a.epoch) == (c.sender, c.fanout, c.epoch):
+                    assert b.epoch == d.epoch, seed
+                    kept += a is not c
+    assert kept > 100, kept
+    print(f"  [9] 200 random schedules: no staggered overlap, {kept // 2} pairs that shared a start "
+          f"still do, nothing late, over budget or ahead of its data")
+
+
 if __name__ == "__main__":
     print("retime (left shift):")
     test_worked_example()
@@ -108,4 +197,8 @@ if __name__ == "__main__":
     test_switch_copy_moves_as_one()
     test_declines_outside_its_guarantee()
     test_deterministic_and_order_free()
+    test_group_moves_together()
+    test_group_waits_for_the_previous_one()
+    test_staggered_input()
+    test_random_groups()
     print("retime tests OK")

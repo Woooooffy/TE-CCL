@@ -1,0 +1,54 @@
+{
+    "_comment": "Hetero Case 1a W1 (FSDP ReduceScatterV), 2 x DGX H100 + 2 x DGX B200, network N2t (one leaf per generation + spine, 2:1 taper); teccl/hetero_case1_design.md section 4. One Llama-3-70B layer (1.71 GB) sharded over the 32 GPUs by HBM, 80 : 180 GB = 4 : 9: 32.9 MB per H100 GPU (0-15), 74.0 MB per B200 GPU (16-31); demand.counts has one row per host. Same settings as the generated W1 inputs (teccl/examples/hetero_case1_w1_gen.py): chunk 2.74 MB (12 and 27 per GPU, no padding), one coarse chunk = 8 fine ones, root epoch 11 coarse chunks = 0.6028 ms, so H100 host ingress (66 coarse chunks, 3.62 ms) is exactly 6 epochs. Solved directly, as a cross-check of the reversed schedule.",
+    "TopologyParams": {
+        "topo_file": "teccl/topologies/hetero_case1_a_n2t.topo",
+        "name": "HeteroCase1AN2T",
+        "chassis": 1,
+        "chunk_size": 1
+    },
+    "GurobiParams": {
+        "time_limit": 2,
+        "output_flag": 1,
+        "log_to_console": 0,
+        "log_file": "_hetero_case1_a_n2t_hierarchical_w1_reduce_scatterv_milp",
+        "mip_gap": 0.0001,
+        "mip_focus": 1,
+        "feasibility_tol": 0.0001,
+        "intfeas_tol": 0.0001,
+        "optimality_tol": 0.0001
+    },
+    "InstanceParams": {
+        "collective": 9,
+        "demand": {
+            "source": "counts",
+            "counts": [
+                32882688, 32882688, 32882688, 32882688, 32882688, 32882688, 32882688, 32882688,
+                32882688, 32882688, 32882688, 32882688, 32882688, 32882688, 32882688, 32882688,
+                73986048, 73986048, 73986048, 73986048, 73986048, 73986048, 73986048, 73986048,
+                73986048, 73986048, 73986048, 73986048, 73986048, 73986048, 73986048, 73986048
+            ],
+            "chunk": {"unit": {"bytes": 2740224}, "rounding": "exact"}
+        },
+        "formulation": 1,
+        "num_chunks": 1,
+        "epoch_type": 2,
+        "epoch_multiplier": 11,
+        "epoch_duration": -1,
+        "num_epochs": 9,
+        "alpha_threshold": 0.1,
+        "switch_copy": [
+            true,
+            false
+        ],
+        "switch_pipeline": true,
+        "symmetry": false,
+        "switch_no_drop": true,
+        "objective_type": 6,
+        "solution_method": 1,
+        "hierarchical": true,
+        "hierarchy_prefix": "hetero_case1_a_n2t_hierarchical_w1_reduce_scatterv_milp",
+        "hierarchy_side_outputs": true,
+        "schedule_output_file": "Schedules/hetero_case1_a_n2t_hierarchical_w1_reduce_scatterv_milp_flat.json",
+        "level_chunking": 8
+    }
+}
