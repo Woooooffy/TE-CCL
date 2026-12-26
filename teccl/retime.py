@@ -12,13 +12,24 @@ the same volume units. That is the MILP's own capacity row (a class-b send strea
 epoch) and, at the stitch, the fine-link row at delta -- which on a single-NVSwitch cell is also the
 crossbar's one-chunk-per-port-per-round rule, so intra-cell and network records share one ledger.
 
-THE ORDER. Records are placed one at a time in nondecreasing ORIGINAL start; ties go to the longest
-remaining tail (the time from the record's own landing to the last landing it feeds), then to
-(sender, identity, receivers, kind) so the output is deterministic.
+THE GROUP. What moves is a group: the network records on one connection (same sender, same receivers,
+same routes) that start in the same epoch. They were sized to run side by side, each at its share of
+the link, but the runtime sends one connection's records strictly in order; the lowering makes up for
+that by running a group back to back at its total rate, which it can only do while the group still
+starts together (ncclize, _widen_rates_for_tb_serialization). Shifted one by one, records whose data
+lands a few epochs apart would start a few epochs apart, and queue at their small shares. Any other
+record (kind != "network": intra-cell, unpaced) is a group of its own.
+
+THE ORDER. Groups are placed one at a time in nondecreasing ORIGINAL start; ties go to the longest
+remaining tail (the time from a record's own landing to the last landing it feeds; a group's is its
+longest), then to (sender, identity, receivers, kind) so the output is deterministic.
 
 THE STEP. A record may start once some already-placed delivery of its identity has landed at its
-sender (a source holds its own identities from epoch 0). It takes the first start in
-[data-ready, original start] at which every row it touches stays within budget.
+sender (a source holds its own identities from epoch 0); a group once all of its records may, and
+once the groups placed before it on its connection are over -- or at its original start, if the input
+overlaps them there. It takes the first start in [that, original start] at which every row it touches
+stays within budget. So two records overlap on a connection without starting together only if they
+already did in the input.
 
 JOINS. A reduction combines before it forwards: a node sends its partial only once EVERY partial
 addressed to it has landed. The caller says so with `joins` -- per record, the records it must wait
@@ -31,8 +42,9 @@ placed records and satisfies every row, so capacity holds for any order. If ever
 record starts at the record's own start, then in this order a record's original start always still
 fits at its turn: everything placed before it started no later than it did and only moved earlier,
 and a window that slides left frees load only at epochs at or after its old start, which is where
-this record's windows lie. So the search never fails and no record starts later than before; the
-makespan and every landing time can only improve.
+this record's windows lie. A group's records share one original start, so the argument covers them
+together, and the wait for the connection is capped at that start. So the search never fails and no
+record starts later than before; the makespan and every landing time can only improve.
 
 THE PRECONDITION is checked here, from the records alone: every branch must land exactly `span`
 epochs after its send starts (`ready == epoch + span`). That is what zero propagation delay and
@@ -116,6 +128,19 @@ def _tails(sends: Sequence[Send], preds: Sequence[Sequence[int]]) -> List[int]:
     return [below[i] - end[i] for i in range(len(sends))]
 
 
+def _connection(s: Send) -> Tuple:
+    """What the runtime serializes: the sends from one node to the same receivers by the same routes."""
+    return s.sender, tuple((b.receiver, b.via) for b in s.fanout)
+
+
+def _groups(sends: Sequence[Send]) -> List[List[int]]:
+    """The records that move together (module docstring, THE GROUP), as lists of indices."""
+    groups: Dict[Tuple, List[int]] = defaultdict(list)
+    for i, s in enumerate(sends):
+        groups[(_connection(s), s.epoch) if s.kind == "network" else (i,)].append(i)
+    return list(groups.values())
+
+
 def left_shift(sends: Sequence[Send], budget: Callable[[Link], float],
                joins: Optional[Sequence[Sequence[int]]] = None
                ) -> Tuple[List[Send], RetimeReport]:
@@ -176,16 +201,21 @@ def left_shift(sends: Sequence[Send], budget: Callable[[Link], float],
                         f"causal")
     tails = _tails(sends, preds)
 
-    order = sorted(range(len(sends)), key=lambda i: (
-        sends[i].epoch, -tails[i], sends[i].sender, sends[i].identity,
-        tuple(b.receiver for b in sends[i].fanout), sends[i].kind))
+    def rank(i: int) -> Tuple:
+        s = sends[i]
+        return s.sender, s.identity, tuple(b.receiver for b in s.fanout), s.kind
+
+    order = sorted(_groups(sends), key=lambda group: (
+        sends[group[0]].epoch, -max(tails[i] for i in group), min(rank(i) for i in group)))
 
     ledger: Dict[Tuple[Link, int], float] = defaultdict(float)
     # (identity, node) -> earliest landing among PLACED deliveries
     held: Dict[Tuple[Identity, int], int] = {}
+    # connection -> end of the last network record PLACED on it
+    busy: Dict[Tuple, int] = defaultdict(int)
     out: List[Optional[Send]] = [None] * len(sends)
-    moved = gained = 0
-    for i in order:
+
+    def data_ready(i: int) -> int:
         s = sends[i]
         if joins is not None:
             if any(out[j] is None for j in preds[i]):
@@ -202,37 +232,53 @@ def left_shift(sends: Sequence[Send], budget: Callable[[Link], float],
         if ready > s.epoch:
             raise AssertionError(f"send of {s.identity} from {s.sender} at epoch {s.epoch} has its "
                                  f"data only from {ready}")
-        links = list(link_windows(s))
-        per = s.volume / s.span
+        return ready
+
+    moved = gained = 0
+    for group in order:
+        first = sends[group[0]]
+        network = first.kind == "network"
+        connection = _connection(first)
+        # One connection, so every record holds the same links; the load at each offset from the
+        # group's start differs only if the spans do.
+        links = list(link_windows(first))
         caps = [budget(link) * (1 + REL_TOL) + 1e-12 for link in links]
-        e = ready
+        load = [0.0] * max(sends[i].span for i in group)
+        for i in group:
+            for t in range(sends[i].span):
+                load[t] += sends[i].volume / sends[i].span
+        e = max(data_ready(i) for i in group)
+        if network:
+            e = max(e, min(busy[connection], first.epoch))
         while True:
-            # Scan the window right to left: a conflict at t rules out every start in
-            # (t - span, t], so the next candidate is t + 1.
-            conflict = None
-            for t in range(e + s.span - 1, e - 1, -1):
-                if any(ledger[(link, t)] + per > cap for link, cap in zip(links, caps)):
-                    conflict = t
-                    break
+            # Scan the window right to left. A conflict at offset t rules out this start; when the
+            # load is flat it rules out every start up to e + t, so the next candidate is past it.
+            conflict = next((t for t in range(len(load) - 1, -1, -1)
+                             if any(ledger[(link, e + t)] + load[t] > cap
+                                    for link, cap in zip(links, caps))), None)
             if conflict is None:
                 break
-            e = conflict + 1
-            if e > s.epoch:
+            e += conflict + 1 if load[0] == load[-1] else 1
+            if e > first.epoch:
                 raise AssertionError(
-                    f"send of {s.identity} from {s.sender} no longer fits at its own start "
-                    f"{s.epoch}; Theorem 3's precondition was checked, so this is a bug")
-        d = e - s.epoch
-        shifted = s if d == 0 else replace(
-            s, epoch=e, fanout=tuple(replace(b, ready=b.ready + d) for b in s.fanout))
-        _charge(ledger, shifted, e)
-        for b in shifted.fanout:
-            key = (shifted.identity, b.receiver)
-            if key not in held or b.ready < held[key]:
-                held[key] = b.ready
-        if d:
-            moved += 1
-            gained -= d
-        out[i] = shifted
+                    f"send of {first.identity} from {first.sender} no longer fits at its own start "
+                    f"{first.epoch}; Theorem 3's precondition was checked, so this is a bug")
+        d = e - first.epoch
+        for i in group:
+            s = sends[i]
+            shifted = s if d == 0 else replace(
+                s, epoch=e, fanout=tuple(replace(b, ready=b.ready + d) for b in s.fanout))
+            _charge(ledger, shifted, e)
+            for b in shifted.fanout:
+                key = (shifted.identity, b.receiver)
+                if key not in held or b.ready < held[key]:
+                    held[key] = b.ready
+            if d:
+                moved += 1
+                gained -= d
+            out[i] = shifted
+        if network:
+            busy[connection] = max(busy[connection], e + len(load))
 
     result = [x for x in out if x is not None]
     return result, RetimeReport(

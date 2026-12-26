@@ -637,6 +637,15 @@ schedule, after the records exist and before any output is built:
 - **skipped:** flat LP (no records), with a warning. Opt-in via `InstanceParams.left_shift`
   (default off); hierarchy levels always run with it off.
 
+**What moves is a group (2026-12-26).** Network records on one connection (same sender, receivers and
+routes) that start in the same epoch move together, and a group waits for the one before it on its
+connection. The runtime sends one connection's records in order, and ncclize makes up for that by
+widening the rates of records with EQUAL starts only. Moved one by one, a reduction's records start a
+few epochs apart (their inputs land over NVLink one after another) and each queues at its small share
+of the link: the 18 hetero W1 ReduceScatterVs had 85-981 such overlaps each, now 0, at the same planned
+makespan and nearly the same landings (1b N1, GPUs only: 4.91M of 4.93M epochs of the shift kept).
+Theorem 3 is unchanged: a group shares one original start, and its wait is capped there.
+
 **Precondition, checked from the records.** Every branch lands exactly `span` epochs after its send
 starts (`ready == epoch + span`), which is what alpha = 0 with cut-through switches produces.
 Otherwise (alpha > 0, a store-and-forward switch on a path), or if the input already exceeds its

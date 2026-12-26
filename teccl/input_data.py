@@ -320,7 +320,8 @@ class InstanceParams:
     # teccl/solvers/symmetrize.py for the correctness argument and the limits.
     symmetry_average: bool = False
     # Re-time the finished schedule so every send starts as early as its data and the links allow,
-    # with routes, spans and fan-outs unchanged (teccl/retime.py); no send starts later, so the
+    # with routes, spans and fan-outs unchanged (teccl/retime.py). Network sends that start together
+    # on one connection move together, so ncclize can still widen their rates; no send starts later, so the
     # makespan and every landing can only improve. Applied to the FINAL schedule only: the flat
     # MILP's records between extraction and output, and the hierarchical stitch's records (never a
     # level of the hierarchy, whose timing the stitch re-lays). Skipped with a warning where there
