@@ -228,14 +228,20 @@ first target (decision O4).
   * `num_experts`;
   * `placement`: the expert -> rank list. Default is round-robin contiguous: `E/P` experts per
     rank.
-  * `popularity`: an explicit length-E probability vector (from profiling, or EPLB's history), or
-    `{"zipf": alpha}` with p_e ∝ (e+1)^-alpha. The ordering of experts is a parameter:
+  * `popularity`: an explicit length-E load vector (from profiling, or EPLB's history: expert e's
+    share of all picks; a share above 1/top_k is impossible and refused), or `{"zipf": alpha}`, the
+    weights (e+1)^-alpha of a token's draws. The ordering of experts is a parameter:
     `"hot_order": "spread" | "packed"` puts the hot experts on different ranks or on the same rank.
 * **Formula:**
   ```
-  p_rank[t] = sum of p_e over experts e placed on t
-  B[s][t]   = round(tokens_s * top_k * p_rank[t] * bytes_per_token)
+  picks_e  = P(a token's top_k DIFFERENT experts include e), <= 1, summing to top_k
+             (zipf: draws without replacement, computed exactly; a list: top_k * share_e)
+  picks[t] = sum of picks_e over experts e placed on t
+  B[s][t]  = round(tokens_s * picks[t] * bytes_per_token)
   ```
+  Until 2026-12-26 zipf used top_k * p_e, i.e. draws WITH replacement: 2.34 picks of the hottest of
+  64 experts per token at top-8, alpha 1.2, where the most possible is 1 (now 0.97).
+  * `phase`: `"dispatch"` (default) or `"combine"`, the transpose: outputs return to the tokens' ranks.
 * **What it is:** an expectation, not a sample, so it is the "typical predicted matrix" a schedule
   would be built for.
 * **Not included:** per-node dedup, i.e. a token sent once per node even when several of its top-k

@@ -158,8 +158,22 @@ Three topologies, three different bottlenecks for the same collective.
 * `moe_expected` with `tokens_per_rank` = 4096 on attention ranks and 0 on expert ranks,
   `placement` = 64 experts round-robin over the 16 expert ranks (4 each), `top_k` 8,
   `bytes_per_token` 16384 (8192 x BF16), popularity zipf 0 and 1.2 (`spread` and `packed`).
-* That makes a bipartite A2AV with zero blocks inside each pool. Combine is its transpose: a second
-  A2AV, solved separately.
+* That makes a bipartite A2AV with zero blocks inside each pool. Combine is its transpose
+  (`"phase": "combine"`): a second A2AV, solved separately.
+* Inputs: `teccl/examples/hetero_case1_w3_gen.py`, 102 files `*_w3_<dispatch|combine>_<load>.json`.
+  Bounds in ms, the same for both phases (host NICs, or the spine where larger), and what direct
+  sends take (the hot GPU's NIC):
+
+  | load | 1a, 1b: N1 / N2 | 1a, 1b: N2t | 1c: N1 / N2 | 1c: N2t | direct, 1a / 1b | direct, 1c |
+  |---|---|---|---|---|---|---|
+  | even | 10.7 | 21.5 | 21.5 | 42.9 | = bound | = bound |
+  | zipf 1.2 spread | 15.1 | 21.5 | 30.2 | 42.9 | 25.1 | 50.1 |
+  | zipf 1.2 packed | 18.4 | 21.5 | 36.8 | 42.9 | 62.5 | 125.0 |
+
+  `lower_bound_s` in the schedules misses the spine cut (it searches single nodes and hosts), so on
+  N2t compare with this table.
+* One copy per (token, expert), as HeterMoE's NCCL all-to-all sends. DeepEP-style kernels send one
+  copy per host: ~2 instead of 8 at even load, a 4x lower network bound. That is a multicast (P7).
 
 ### W4. Concurrent gradient sync with mismatched pipelines (AutoHet), a union
 

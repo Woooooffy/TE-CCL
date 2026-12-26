@@ -21,7 +21,8 @@ Sources (`demand.source`), by the layout kind they describe:
     matrix        the same, inline (a list of P lists)
     nccl_spread   nccl-tests' generated pattern (src/alltoallv.cu), bit for bit
     rccl_rotated  rccl-tests' alltoallv pattern (src/alltoallv.cu)
-    moe_expected  the expected MoE dispatch traffic for a known or predicted expert popularity
+    moe_expected  the expected MoE dispatch (or combine) traffic for a known or predicted expert
+                  popularity
   AllGatherV and ReduceScatterV (a length-P vector; one block per rank, wanted by -- or, for
   ReduceScatterV, reduced from -- every other rank):
     counts_file   whitespace-separated integers, entry s = rank s's bytes, exactly P of them (one
@@ -51,7 +52,7 @@ SOURCE_FIELDS = {
     "nccl_spread": ({"size_bytes"}, {"elt_size", "spread"}),
     "rccl_rotated": ({"count"}, {"elt_size"}),
     "moe_expected": ({"tokens_per_rank", "bytes_per_token", "top_k", "num_experts"},
-                     {"placement", "popularity", "hot_order"}),
+                     {"placement", "popularity", "hot_order", "phase"}),
     "counts_file": ({"counts_file"}, set()),
     "counts": ({"counts"}, set()),
 }
@@ -222,36 +223,85 @@ def rccl_rotated(P: int, count: int, elt_size: int = 4) -> np.ndarray:
     return out
 
 
-def moe_popularity(num_experts: int, popularity) -> np.ndarray:
-    """Per-expert routing probability, by POPULARITY RANK (index 0 = hottest) for {"zipf": a},
-    p ∝ (r + 1)^-a, or by expert id for an explicit list."""
+def distinct_topk_probability(weights: np.ndarray, top_k: int) -> np.ndarray:
+    """Per expert, the probability that a token picks it when the token draws `top_k` DIFFERENT
+    experts one after another, each draw proportional to `weights` over the experts not drawn yet.
+    Every entry is at most 1 and they sum to top_k; top_k * weights would be the draw WITH
+    replacement, which sends a token to a hot expert several times.
+
+    Computed, not sampled: give expert e an arrival time T_e ~ Exp(w_e). The order of arrival is
+    that draw, so e is picked iff fewer than top_k others arrive before it:
+        P(e) = integral over t of  w_e exp(-w_e t) * P(at most top_k - 1 others arrive by t) dt
+    by the trapezoid rule in x = log t. The count of arrivals is a sum of independent 0/1 variables,
+    built up one expert at a time."""
+    w = np.asarray(weights, dtype=np.float64)
+    out = np.zeros(len(w))
+    live = np.flatnonzero(w > 0)
+    if len(live) < top_k:
+        raise ValueError(f"top_k {top_k} needs that many experts with non-zero popularity, got "
+                         f"{len(live)}")
+    w = w[live] / w[live].sum()
+    n, step = len(w), 0.05
+    t = np.exp(np.arange(np.log(1e-14 / w.max()), np.log(50.0 / w.min()) + step, step))
+    count = np.zeros((n, len(t), top_k))     # count[e, i, c] = P(c experts other than e by t[i])
+    count[:, :, 0] = 1.0
+    for j in range(n):
+        others = np.arange(n) != j
+        arrived = -np.expm1(-w[j] * t)[None, :, None]
+        before = count[others]
+        after = before * (1.0 - arrived)
+        after[:, :, 1:] += before[:, :, :-1] * arrived
+        count[others] = after
+    rate = w[:, None] * t * np.exp(-w[:, None] * t)              # density of T_e in log t
+    out[live] = (rate * count.sum(axis=2)).sum(axis=1) * step
+    if abs(out.sum() - top_k) > 1e-6 * top_k:
+        raise ArithmeticError(f"distinct top-k probabilities sum to {out.sum()}, not {top_k}")
+    return np.minimum(out, 1.0)
+
+
+def moe_picks(num_experts: int, popularity, top_k: int) -> np.ndarray:
+    """Expected picks of each expert by one token: at most 1 each (a token's top_k experts are
+    different ones), top_k in all. {"zipf": a} gives the picks by POPULARITY RANK (index 0 =
+    hottest), drawn without replacement with weights (r + 1)^-a. An explicit list is by expert id
+    and is the measured LOAD: expert e's share of all picks, in any scale; a share above 1 / top_k
+    is impossible and refused."""
     if isinstance(popularity, dict):
         if set(popularity) != {"zipf"}:
             raise ValueError(f"popularity must be a list or {{'zipf': alpha}}, got {popularity!r}")
         a = float(popularity["zipf"])
         if a < 0:
             raise ValueError(f"zipf alpha must be >= 0, got {a}")
-        w = np.array([(r + 1.0) ** -a for r in range(num_experts)])
-    else:
-        w = np.asarray(popularity, dtype=np.float64)
-        if w.shape != (num_experts,) or (w < 0).any() or w.sum() <= 0:
-            raise ValueError(f"popularity must be {num_experts} non-negative weights, not all 0")
-    return w / w.sum()
+        return distinct_topk_probability(
+            np.array([(r + 1.0) ** -a for r in range(num_experts)]), top_k)
+    w = np.asarray(popularity, dtype=np.float64)
+    if w.shape != (num_experts,) or (w < 0).any() or w.sum() <= 0:
+        raise ValueError(f"popularity must be {num_experts} non-negative weights, not all 0")
+    picks = top_k * w / w.sum()
+    if (picks > 1 + 1e-9).any():
+        e = int(picks.argmax())
+        raise ValueError(f"popularity gives expert {e} {picks[e]:.3f} picks per token, but a token "
+                         f"picks an expert at most once: with top_k {top_k} no expert's share of "
+                         f"the load can exceed 1/{top_k}")
+    return picks
 
 
 def moe_expected(P: int, tokens_per_rank, bytes_per_token: int, top_k: int, num_experts: int,
                  placement: Optional[Sequence[int]] = None, popularity=None,
-                 hot_order: Optional[str] = None) -> np.ndarray:
-    """The EXPECTED dispatch bytes for top-k routing: B[s][t] = tokens_s * top_k * p_rank[t] *
-    bytes_per_token, with p_rank[t] the routing probability of the experts placed on rank t. An
-    expectation, not a sample: the typical predicted matrix a schedule would be built for. Per-node
-    dedup (a token sent once per node) makes it a multicast and is not modelled here (phase P7).
+                 hot_order: Optional[str] = None, phase: str = "dispatch") -> np.ndarray:
+    """The EXPECTED bytes of top-k routing. Dispatch: B[s][t] = tokens_s * picks[t] *
+    bytes_per_token, with picks[t] the expected picks per token of the experts placed on rank t
+    (`moe_picks`). `phase` "combine" is its transpose: every expert output returns to the token's
+    rank. An expectation, not a sample: the typical predicted matrix a schedule would be built for.
+    One copy per (token, expert): per-node dedup (a token sent once per node) makes it a multicast
+    and is not modelled here (phase P7).
 
     `placement[e]` is expert e's rank slot (default: E/P contiguous experts per rank). For a zipf
     popularity, `hot_order` places the popularity ranks: "spread" (default) deals them round-robin
     over the ranks, so the hottest experts sit on different ranks; "packed" fills each rank's
     experts in order, so rank 0 holds the hottest. An explicit popularity list is by expert id and
     takes no hot_order."""
+    if phase not in ("dispatch", "combine"):
+        raise ValueError(f"phase must be 'dispatch' or 'combine', got {phase!r}")
     if top_k < 1 or top_k > num_experts:
         raise ValueError(f"top_k must be in [1, num_experts={num_experts}], got {top_k}")
     tokens = (np.full(P, tokens_per_rank, dtype=np.float64) if np.isscalar(tokens_per_rank)
@@ -269,7 +319,7 @@ def moe_expected(P: int, tokens_per_rank, bytes_per_token: int, top_k: int, num_
                          f"0..{P - 1}")
     if popularity is None:
         popularity = {"zipf": 0.0}
-    p_rank_order = moe_popularity(num_experts, popularity)
+    picks = moe_picks(num_experts, popularity, top_k)
     if isinstance(popularity, dict):
         hot_order = hot_order or "spread"
         if hot_order not in ("spread", "packed"):
@@ -280,16 +330,16 @@ def moe_expected(P: int, tokens_per_rank, bytes_per_token: int, top_k: int, num_
         else:
             order = [experts[i] for i in range(max(map(len, per_rank)))
                      for experts in per_rank if i < len(experts)]
-        p = np.zeros(num_experts)
-        p[order] = p_rank_order
-    else:
-        if hot_order is not None:
-            raise ValueError("hot_order applies to a zipf popularity, not an explicit list")
-        p = p_rank_order
-    p_rank = np.zeros(P)
+        by_id = np.zeros(num_experts)
+        by_id[order] = picks
+        picks = by_id
+    elif hot_order is not None:
+        raise ValueError("hot_order applies to a zipf popularity, not an explicit list")
+    picks_on = np.zeros(P)
     for e, r in enumerate(placement):
-        p_rank[r] += p[e]
-    return tokens[:, None] * top_k * p_rank[None, :] * bytes_per_token
+        picks_on[r] += picks[e]
+    B = tokens[:, None] * picks_on[None, :] * bytes_per_token
+    return B if phase == "dispatch" else B.T
 
 
 # --- solve-side ----------------------------------------------------------------------------------

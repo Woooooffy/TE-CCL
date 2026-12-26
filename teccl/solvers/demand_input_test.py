@@ -3,7 +3,8 @@ bytes -> chunks, and AllToAllV through the real formulations.
 
   [1] T3 generators against hand-computed matrices: nccl_spread at spread 0 / 0.5 / 1,
       rccl_rotated, moe_expected (uniform popularity = a uniform matrix; an explicit list on 4
-      ranks x 8 experts; zipf with the hot experts spread and packed)
+      ranks x 8 experts; zipf with the hot experts spread and packed; a token's top-k experts are
+      distinct, against every ordered draw enumerated; combine = the transpose)
   [2] the matrix-file format round-trips through the replay writer; bad files are refused
   [3] T7 root rounding: ceil pads exactly the hand count and never rounds a non-zero block to 0;
       exact names the blocks a unit does not divide; holder = the gcd; gcd_multiple; the diagonal
@@ -28,6 +29,7 @@ bytes -> chunks, and AllToAllV through the real formulations.
     PYTHONPATH=. python -m teccl.solvers.demand_input_test
 """
 import copy
+import itertools
 import json
 import logging
 import os
@@ -37,7 +39,8 @@ import numpy as np
 
 from teccl.input_data import (Collective, EpochType, Formulation, ObjectiveType, TopologyParams,
                               UserInputParams)
-from teccl.solvers.demand_input import (DemandInput, cut_bound, moe_expected, nccl_spread,
+from teccl.solvers.demand_input import (DemandInput, cut_bound, distinct_topk_probability,
+                                        moe_expected, nccl_spread,
                                         read_counts_file, read_matrix_file, rccl_rotated, v_demand,
                                         write_replay)
 from teccl.solvers.demand_layout import ALLGATHER, ALLTOALL
@@ -82,13 +85,35 @@ def test_generators():
     assert np.allclose(spread[0], [16, 9]) and np.allclose(packed[0], [18, 7])
     tokens = moe_expected(2, [10, 30], 1, 1, 2)
     assert np.allclose(tokens, [[5, 5], [15, 15]])
+
+    # Distinct picks: against the enumeration of every ordered draw of k different experts.
+    for w, k in (([12, 6, 4, 3], 2), ([9, 1, 1, 1, 0.01], 3), ([1, 1, 1], 3), ([5, 0, 2, 1], 2)):
+        exact = np.zeros(len(w))
+        for draw in itertools.permutations([e for e in range(len(w)) if w[e]], k):
+            prob, left = 1.0, float(sum(w))
+            for e in draw:
+                prob, left = prob * w[e] / left, left - w[e]
+            exact[list(draw)] += prob
+        assert np.allclose(distinct_topk_probability(w, k), exact, atol=1e-8)
+    hot = moe_expected(1, 1, 1, 8, 64, placement=[0] * 64, popularity={"zipf": 1.2})
+    picks = distinct_topk_probability(np.arange(1, 65) ** -1.2, 8)
+    assert np.isclose(hot[0, 0], 8) and picks.max() < 1 and (np.diff(picks) < 0).all()
+    pools = dict(tokens_per_rank=[0, 0, 10, 30], bytes_per_token=2, top_k=2, num_experts=4,
+                 placement=[0, 0, 1, 1], popularity={"zipf": 1.0}, hot_order="packed")
+    out = moe_expected(4, **pools)
+    assert not out[:2].any() and not out[:, 2:].any() and np.allclose(out.sum(axis=1), [0, 0, 40, 120])
+    assert (moe_expected(4, phase="combine", **pools) == out.T).all()
+
     for bad in (lambda: moe_expected(3, 1, 1, 1, 4),                      # 4 experts on 3 ranks
+                lambda: moe_expected(2, 1, 1, 2, 4, popularity=[3, 1, 1, 0]),   # 1.2 picks of one
+                lambda: moe_expected(2, 1, 1, 2, 4, popularity=[1, 0, 0, 0]),
+                lambda: moe_expected(2, 1, 1, 1, 2, phase="gather"),
                 lambda: moe_expected(2, 1, 1, 3, 2),                      # top_k > experts
                 lambda: moe_expected(2, 1, 1, 1, 2, popularity=[1, 1], hot_order="spread"),
                 lambda: nccl_spread(4, 4096, 3)):
         _refused(bad)
     print("[1] generators match the hand-computed matrices: nccl_spread x3, rccl_rotated, "
-          "moe_expected x5")
+          "moe_expected x5, distinct top-k x4, combine")
 
 
 def test_matrix_file():

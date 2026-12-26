@@ -1153,7 +1153,8 @@ class LPFormulation(BaseFormulation):
                         path.append(
                             (sending_epoch, f'{start_node}->{end_node} with volume {volume} in epoch {sending_epoch}'))
                     start = next = next + 1
-                chunk_flow_paths[(s, d, c)].append(path)
+                if path:        # every hop rounded to zero above: solver noise, not a route
+                    chunk_flow_paths[(s, d, c)].append(path)
             # Order a demand's multipath branches by their start epoch so the
             # emitted "8-Chunk paths" is canonical. teccl_ncclize's
             # parse_flows_alltoall assigns sub-chunk piece indices in path-list
