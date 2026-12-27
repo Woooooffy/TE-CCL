@@ -23,11 +23,15 @@ Gurobi-free (fixtures replayed into a model-less formulation):
   [0] the validator itself rejects forged bad paths (sourceless, late switch hop, no-copy fan-out)
   [1] phantom: a chunk that appears from a same-epoch T0 <-> T1 loop is REFUSED, not traced
   [2] switch copy: one switch in-flow feeding two out-flows traces BOTH demands
+  [2b] switch copy, two copies on ONE link (two receivers behind a NIC that cannot copy): each is
+       traced to its own arrival, as two sends; with a single arrival only one copy exists
   [3] no copy: the same flows trace only ONE of them -- the other is a second copy that the
       switch never received
   [3b] no copy, but B sent TWO copies into T0: both demands traced, as two sends with the same
       sender, epoch and first link (two transmissions, not one)
 Gurobi (size-limited license is enough; SKIPPED if the model does not fit):
+  [2c] the solver's side of [2b]: two copies on that link are infeasible with one arrival at the
+       switch and feasible with two
   [4] real solves, switch_copy on and off, every demand traced and every path valid -- including
       the coarse hetero instance whose switch-copy solve used to deliver 2 demands via a phantom
       (fixed by switch_acyclicity_constraints, which the trace correctly refused to paper over)
@@ -120,7 +124,7 @@ def validate_paths(f, raw_flows, demand_met):
 
 def validate_sends(f, demand_met):
     """Every problem with `f.sends` as a forest of transmissions, as strings; [] means valid."""
-    from teccl.sends import delivery_index
+    from teccl.sends import delivery_index, switch_out
 
     problems = []
     seen = defaultdict(int)
@@ -129,6 +133,10 @@ def validate_sends(f, demand_met):
             seen[(send.identity, b.receiver)] += 1
         if not f.switch_copy and len(send.fanout) > 1:
             problems.append(f"no-copy send {send} has {len(send.fanout)} branches")
+        programmable = f.topology.programmable_switch_indices
+        problems += [f"send {send} splits at {sw}, which cannot copy"
+                     for sw, outs in switch_out(send).items()
+                     if len(outs) > 1 and sw not in programmable]
     problems += [f"{key} delivered {n} times" for key, n in seen.items() if n > 1]
     index = delivery_index(f.sends)
     for send in f.sends:
@@ -252,6 +260,77 @@ def test_switch_copy_fanout():
           "-- as ONE send with two branches")
 
 
+def _shared_nic():
+    """two_arrivals_shared_nic.topo as a level, with its node numbers (n0, n1, n2, sw)."""
+    from teccl.solvers.demand import build_demand
+    from teccl.topologies.dsl_topology import DslTopology
+
+    topo = DslTopology(TopologyParams(
+        name="TwoArrivals", chunk_size=1,
+        topo_file="teccl/topologies/dsl_test_files/two_arrivals_shared_nic.topo"))
+    [sw] = topo.programmable_switch_indices
+    [n2] = [n for n in topo.switch_indices if topo.capacity[1][n] > 0]
+    n0, n1 = [n for n in topo.switch_indices if topo.capacity[0][n] > 0]
+    demand = build_demand(Collective.ALLGATHER, topo, 1)
+    return (topo, demand if isinstance(demand, Demand) else Demand(np.asarray(demand))), (n0, n1, n2, sw)
+
+
+def test_two_copies_on_one_link():
+    """gpu0's chunk reaches sw through both its NICs, and sw sends it to n2 twice, for gpu1 and gpu2.
+    Tracing both copies to one arrival made a send that splits at n2, which cannot copy, and charged
+    sw -> n2 once (hetero Case 2b, 2026-12-27)."""
+    level, (n0, n1, n2, sw) = _shared_nic()
+    up = [(0, 0, n0, 0, 0), (0, n0, sw, 0, 0), (0, 0, n1, 0, 0), (0, n1, sw, 0, 0)]
+    down = [(0, sw, n2, 0, 0), (0, n2, 1, 0, 0), (0, n2, 2, 0, 0)]
+    met = {(0, 1, 0): 0, (0, 2, 0): 0}
+    buffers = {(0, 0, 0): 0, (0, 1, 0): 1, (0, 2, 0): 1}
+
+    def replay(flows):
+        f = _replay(level, True, flows, met, buffers, copies={(0, sw, n2, 0, 0): 2})
+        problems = validate_paths(f, flows, met) + validate_sends(f, met)
+        assert not problems, problems
+        return f, [x for x in f.sends if x.identity == (0, 0)]
+
+    f, sends = replay(up + down)
+    assert not {(0, 1, 0), (0, 2, 0)} & set(f.untraced_demands), f.untraced_demands
+    assert sorted((x.sender, len(x.fanout), x.fanout[0].via) for x in sends) == sorted(
+        (0, 1, (n, sw, n2)) for n in (n0, n1)), sends
+    assert {x.fanout[0].receiver for x in sends} == {1, 2}, sends
+
+    # one arrival: the second copy never existed (and [2c] shows the solver cannot return this)
+    f, sends = replay(up[:2] + down)
+    assert len({(0, 1, 0), (0, 2, 0)} & set(f.untraced_demands)) == 1 and len(sends) == 1, sends
+    print("  [2b] two copies on one link: one send per arrival, neither splitting at the shared NIC; "
+          "a single arrival feeds it once")
+
+
+def test_solver_needs_two_arrivals():
+    import gurobipy as gp
+    from teccl.gurobi_env import get_gurobi_env
+    from teccl.solvers.milp_formulation import MILPFormulation
+
+    (topo, demand), (n0, n1, n2, sw) = _shared_nic()
+    for no_drop in (True, False):
+        ui = _ui(True, num_epochs=5)
+        ui.instance.epoch_type, ui.instance.epoch_duration = EpochType.USER_INPUT, 0.04
+        ui.instance.switch_no_drop = no_drop
+        for arrivals, feasible in (((1, 0), False), ((1, 1), True)):
+            f = MILPFormulation(ui, topo, demand)
+            f.model = gp.Model("two_arrivals", env=get_gurobi_env())
+            f.model.Params.OutputFlag = 0
+            f.initialize_variables()
+            f.destination_constraints()
+            f.node_constraints()
+            f.capacity_constraints()
+            f.model.addConstr(f.flow[0][sw][n2][0][0] == 2)
+            for n, copies in zip((n0, n1), arrivals):
+                f.model.addConstr(f.flow[0][n][sw][0][0] == copies)
+            f.model.optimize()
+            want = (gp.GRB.OPTIMAL,) if feasible else (gp.GRB.INFEASIBLE, gp.GRB.INF_OR_UNBD)
+            assert f.model.Status in want, (no_drop, arrivals, f.model.Status)
+    print("  [2c] solver: two copies on that link need two arrivals at the switch")
+
+
 def test_no_copy_single_copy():
     f = _replay(_hetero_coarse(), False, FANOUT_FLOWS, FANOUT_MET, FANOUT_BUF)
     assert len(f.untraced_demands) == 1 and len(f.per_demand_paths) == 1, (
@@ -354,8 +433,10 @@ if __name__ == "__main__":
     test_validator_rejects_bad_paths()
     test_phantom_refused()
     test_switch_copy_fanout()
+    test_two_copies_on_one_link()
     test_no_copy_single_copy()
     test_no_copy_two_copies()
     if "--no-gurobi" not in sys.argv:
+        test_solver_needs_two_arrivals()
         test_real_solves()
     print("MILP trace tests OK")

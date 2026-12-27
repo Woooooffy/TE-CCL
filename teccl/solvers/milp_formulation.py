@@ -1692,7 +1692,8 @@ class MILPFormulation(BaseFormulation):
             `out_flow`, the switch output this call traces the input of: a switch forwards in the
             class it received. At a switch the forest decides which inputs are free:
               * switch copy: an input already on the forest is JOINED -- the switch replicates it,
-                so a second output reuses it rather than tracing another transmission;
+                so a second output reuses it rather than tracing another transmission. It feeds
+                each out-link once: a second copy on the same out-link is another input's (_feeds);
               * no copy: each copy of an input feeds one output, so an input whose copies are all
                 committed is not a candidate (this replaced the per-flow `claims` map).
             A GPU already on the forest is a join too: it holds the chunk, and the stream that
@@ -1753,6 +1754,9 @@ class MILPFormulation(BaseFormulation):
             elif out_flow is not None:
                 used = forest.used.get((f, f_pace), 0)
                 if copy and used:
+                    if self._feeds(forest, (f, f_pace, 0), out_flow, out_pace):
+                        # A second copy on this out-link needs a second arrival (see _feeds).
+                        continue
                     return [], (f, f_pace, 0)
                 if not copy and used >= self.stream_copies(f, f_pace):
                     continue
@@ -1779,6 +1783,16 @@ class MILPFormulation(BaseFormulation):
             if sub is not None:
                 return [hop] + sub[0], sub[1]
         return None
+
+    @staticmethod
+    def _feeds(forest: SimpleNamespace, stream: Tuple, out_flow: Tuple, out_pace: int) -> bool:
+        """Whether `stream`, entering a copying switch, already feeds a copy of `out_flow`.
+
+        An out-link carries at most as many copies as arrive (_switch_egress_constr: inflow >= out),
+        and an in-link of a copying switch brings one per class (class_copies). So two copies on one
+        out-link, for two receivers behind a switch that cannot copy, are two arrivals over different
+        in-links. An arrival not yet feeding the link is always left for each copy."""
+        return any(child[:2] == (out_flow, out_pace) for child in forest.children[stream])
 
     def _commit(self, forest: SimpleNamespace, s: int, c: int, hops: List, anchor) -> None:
         """Add a traced path's new streams to the forest, source side first.
@@ -1808,7 +1822,11 @@ class MILPFormulation(BaseFormulation):
         """One Send per committed stream leaving a non-switch node, with every stream it reaches
         through switches as its tree. Under cut-through a switch forwards in the class it received,
         so the whole tree is one class and one span; a store-and-forward fabric (switch_pipeline
-        off) holds each hop at its own beta and the send is charged its slowest."""
+        off) holds each hop at its own beta and the send is charged its slowest.
+
+        Checked: a switch that cannot copy continues each stream on one link, and one that can puts
+        it at most once on each link. So every link of a send carries exactly one copy, which is what
+        a send's paths mean and what every later stage charges (teccl.sends.links)."""
         sends = []
         for head in forest.parent:
             f, b, _ = head
@@ -1821,7 +1839,15 @@ class MILPFormulation(BaseFormulation):
                 g, gb, _n = stream
                 classes.add(gb)
                 if g[2] in self.topology.switch_indices:
-                    stack.extend((child, via + (g[2],)) for child in forest.children[stream])
+                    children = forest.children[stream]
+                    onto = [child[0][2] for child in children]
+                    if len(set(onto)) != len(onto) or (len(onto) > 1 and not self.copies_at(g[2])):
+                        rule = ("copies at most once per link" if self.copies_at(g[2])
+                                else "that cannot copy forwards it once")
+                        raise AssertionError(
+                            f"chunk {(f[0], f[3])} sent by {f[1]} in epoch {f[4]} arrives at switch "
+                            f"{g[2]} once and leaves it toward {sorted(onto)}: a switch {rule}")
+                    stack.extend((child, via + (g[2],)) for child in children)
                 else:
                     branches.append(Branch(g[2], via, g[4] + self.hop_timing(g[1], g[2], gb)[0]))
             if self.user_input.instance.switch_pipeline and len(classes) != 1:

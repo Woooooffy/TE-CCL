@@ -16,8 +16,8 @@ class HierarchyMapping:
     coarse solution can be lowered back to fine GPUs.
 
     fine_to_coarse:     every fine node index -> its coarse node index.
-    coarse_cells:       coarse id -> Cell, for the coarse nodes that are collapsed cells
-                        (the data-bearing "host" nodes).
+    coarse_cells:       coarse id -> Cell, for the data-bearing coarse nodes: the collapsed cells
+                        ("hosts"), and each GPU outside them as a cell of one.
     coarse_passthrough: coarse id -> fine id, for the coarse nodes that are un-collapsed
                         fine nodes carried through verbatim (leaves, spines).
     boundary_gpu:       (coarse_cell_id, coarse_neighbor_id) -> the fine gpu(s) inside the
@@ -123,11 +123,12 @@ def abstract(topology: Topology) -> Tuple[CoarseTopology, HierarchyMapping]:
     Collapse each declared cell of `topology` into a single coarse node and return the coarse
     topology plus a HierarchyMapping.
 
-    Coarse node numbering: the cells get ids 0..C-1 (in declaration order), then every
-    un-collapsed fine node gets a subsequent id (in ascending fine order). Cells become
-    data-bearing GPU nodes; un-collapsed switches stay switches. Intra-cell edges are dropped
-    (they live in the cell's internal topology, used later by phase 3); inter-cell edges are
-    aggregated into coarse links, with the owning fine gpu recorded in boundary_gpu.
+    Coarse node numbering: the cells get ids 0..C-1 (in declaration order), then every data-bearing
+    GPU outside them (each a cell of one), then every un-collapsed switch or passive node, both in
+    ascending fine order. Cells become data-bearing GPU nodes; un-collapsed switches stay switches.
+    Intra-cell edges are dropped (they live in the cell's internal topology, used later by phase 3);
+    inter-cell edges are aggregated into coarse links, with the owning fine gpu recorded in
+    boundary_gpu.
     """
     assert topology.cells, "topology declares no cells; nothing to abstract"
     n_fine = len(topology.capacity)
@@ -148,6 +149,17 @@ def abstract(topology: Topology) -> Tuple[CoarseTopology, HierarchyMapping]:
         coarse_cells[next_id] = cell
         for m in cell.members:
             fine_to_coarse[m] = next_id
+        next_id += 1
+    # A GPU no cell covers is a cell of one. It holds data like any other cell, so it needs the
+    # same port map, identity lifting and forwarding rules; it has no interior, so nothing is ever
+    # solved inside it.
+    relays = set(topology.switch_indices) | set(topology.passive_indices)
+    for f in range(n_fine):
+        if f in covered or f in relays:
+            continue
+        covered.add(f)
+        coarse_cells[next_id] = Cell(members=[f], gpus=[f])
+        fine_to_coarse[f] = next_id
         next_id += 1
     for f in range(n_fine):
         if f in covered:

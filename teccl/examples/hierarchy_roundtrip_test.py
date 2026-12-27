@@ -11,6 +11,7 @@ Run from the repo root (in the teccl env):
 """
 from teccl.hierarchy.abstract import abstract, lift_demand
 from teccl.input_data import TopologyParams
+from teccl.topologies.dsl_topology import DslTopology
 from teccl.topologies.rail_optimized_spine_leaf import RailOptimizedSpineLeaf
 
 
@@ -81,5 +82,31 @@ def main() -> None:
           "capacities, boundary port map, symmetry, lift_demand all correct.")
 
 
+def loose_gpus() -> None:
+    """GPUs outside every cell are cells of one, beside the declared cells: hetero Case 2b, whose two
+    RTX PRO servers (GPUs 24-39, two per ConnectX-8) are not folded."""
+    topo = DslTopology(TopologyParams(name="case2b", chassis=1, chunk_size=1,
+                                      topo_file="teccl/topologies/hetero_case2_b_n1.topo"))
+    coarse, m = abstract(topo)
+    declared = len(topo.cells)
+    loose = list(range(24, 40))
+    assert declared == 5 and [m.coarse_cells[c] for c in range(declared)] == topo.cells
+    assert [m.coarse_cells[declared + n].gpus for n in range(len(loose))] == [[g] for g in loose]
+    assert set(m.coarse_passthrough.values()) <= set(topo.switch_indices)
+    assert set(m.coarse_passthrough) == set(coarse.switch_indices)
+    assert coarse.node_per_chassis == declared + len(loose)
+    for g in loose:
+        cid = m.fine_to_coarse[g]
+        (nic,) = [v for v, cap in enumerate(topo.capacity[g]) if cap > 0]
+        nb = m.fine_to_coarse[nic]
+        assert m.boundary_gpu[(cid, nb)] == [g]            # the GPU is its own port
+        assert coarse.forward_bridges[(cid, nb)] == {nb}   # and re-sends what it receives
+        assert coarse.capacity[cid][nb] == topo.capacity[g][nic]
+    lift_demand(m)
+    assert sorted(m.chunk_origin.values()) == list(range(48))
+    print(f"GPUs outside a cell OK: {declared} cells + {len(loose)} single GPUs, each with its port")
+
+
 if __name__ == "__main__":
     main()
+    loose_gpus()
