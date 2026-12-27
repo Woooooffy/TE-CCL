@@ -749,6 +749,11 @@ def is_crossbar(topology: "Topology") -> bool:
     return True
 
 
+class CrossbarMisfit(ValueError):
+    """The level's epoch is too short for the closed form: some port cannot carry one whole identity
+    in it. A level that can be solved goes to its formulation instead (hierarchy.solve)."""
+
+
 @dataclass(frozen=True)
 class LevelTiming:
     """What a closed-form LEVEL needs to know to size its epochs, which its graph alone does not say.
@@ -764,12 +769,16 @@ class LevelTiming:
       holder          identity -> the GPU holding it at this level (None = identity[0], the root)
       targets         (identity, destination cell) -> the fine GPUs there that want it, as
                       `reconstruct.identity_sets` returns it
+      strict          raise CrossbarMisfit where a single GPU's link cannot carry one identity per
+                      epoch, instead of routing without that link's budget: the epochs the row
+                      reports are then epochs every link can really keep
     """
     epoch_duration: float
     unit: int = 1
     fine_topology: Optional[object] = None
     holder: Optional[Dict[Identity, int]] = None
     targets: Optional[Dict[Tuple[Identity, int], Tuple[int, ...]]] = None
+    strict: bool = False
 
 
 def _per_epoch(capacity: float, epoch: float, unit: int = 1) -> int:
@@ -858,7 +867,7 @@ def crossbar_routing(coarse, mapping,
         recv_budget = {v: _per_epoch(coarse.capacity[coarse_sw][v], epoch, unit) for v in nodes}
         starved = sorted({n for n in nodes if send_budget[n] < 1 or recv_budget[n] < 1})
         if starved:
-            raise ValueError(
+            raise CrossbarMisfit(
                 f"crossbar level: coarse node(s) {starved} cannot carry one whole identity per "
                 f"epoch ({epoch:g} s, {unit} identities per level chunk; send budgets "
                 f"{send_budget}, receive budgets {recv_budget}). The ports differ in speed by "
@@ -883,6 +892,10 @@ def crossbar_routing(coarse, mapping,
                     lane_budget.setdefault(("in", t), _per_epoch(fine.capacity[fine_sw][t], epoch))
                 lanes.append(tuple(mine))
             short = sorted(lane for lane, b in lane_budget.items() if b < 1)
+            if short and timing.strict:
+                raise CrossbarMisfit(
+                    f"crossbar level: the link(s) of GPU(s) {sorted({g for _way, g in short})} "
+                    f"cannot carry one whole identity per epoch ({epoch:g} s)")
             if short:
                 # A lane that cannot carry one identity per epoch would stall first-fit forever.
                 # Drop its budget: the identity still lands (the landing step splits or moves it),
@@ -897,6 +910,33 @@ def crossbar_routing(coarse, mapping,
                         via_switches=(fine_sw,), volume=1.0,
                         send_epoch=k, arrival_epoch=k), ident)
             for (u, v), ident, k in zip(pairs, carried, epochs)]
+
+
+def network_epoch_bound(coarse, id_sets: Dict[Tuple[int, int], List[Identity]],
+                        timing: LevelTiming, copies: bool) -> int:
+    """The fewest epochs in which ANY schedule can carry this level's demand on this epoch grid.
+
+    Everything a cell sends to other cells leaves through its own ports, and everything it wants
+    from them arrives through its own ports, however it is routed. So no schedule beats the busiest
+    cell's bytes over its bandwidth, rounded up to whole epochs. The capacity is the coarse port's,
+    i.e. ALL of the cell's NICs together: inside a cell, data may move to any of them first.
+
+    `copies`: the level's formulation can copy a chunk (the MILP), so an identity wanted by several
+    cells must leave its own cell only ONCE; a switch or another cell can make the rest. Without
+    (the LP), it leaves once per destination cell.
+
+    It is a true lower bound on the network time of any solve of the level, so a closed form that
+    needs exactly this many epochs cannot be beaten, whichever assumptions made it so."""
+    (sw,) = coarse.switch_indices
+    out: Dict[int, object] = defaultdict(set if copies else list)
+    into: Dict[int, int] = defaultdict(int)
+    for (u, v), idents in id_sets.items():
+        out[u].update(idents) if copies else out[u].extend(idents)
+        into[v] += len(idents)
+    per_epoch = timing.epoch_duration * timing.unit
+    loads = [len(ids) / (coarse.capacity[u][sw] * per_epoch) for u, ids in out.items()]
+    loads += [n / (coarse.capacity[sw][v] * per_epoch) for v, n in into.items()]
+    return math.ceil(max(loads, default=0.0) - 1e-6)
 
 
 def _colour_epochs(pairs: Sequence[Tuple[int, int]],

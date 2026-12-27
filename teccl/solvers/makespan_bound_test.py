@@ -110,6 +110,52 @@ def test_feasibility_tier():
           f"in epoch {f.find_demand_satisfied_k()}; tier-1 settings: {text}")
 
 
+def test_short_estimate_is_extended():
+    """An ESTIMATED horizon that is too short grows until the solve fits; one the user gave does not."""
+    import logging
+    import os
+    import tempfile
+    from unittest import mock
+
+    from teccl.demand_gen.basic import from_matrix
+    from teccl.input_data import (EpochType, Formulation, ObjectiveType, TopologyParams,
+                                  UserInputParams)
+    from teccl.scheduler import TECCLSolver
+    from teccl.solvers.demand import write_demand
+
+    S = 62_500_000
+    demand = from_matrix([[S, 8 * S, 8 * S], [S, S, S], [S, S, S]], [0, 1, 2])
+
+    def solve(num_epochs, estimate=None):
+        ui = UserInputParams()
+        ui.topology = TopologyParams(name="Star", chassis=1, chunk_size=0.0625)
+        ui.gurobi.log_file, ui.gurobi.log_to_console = "", 0
+        i = ui.instance
+        i.formulation, i.switch_copy, i.num_epochs = Formulation.LP, False, num_epochs
+        i.epoch_type, i.objective_type = EpochType.SLOWEST_LINK, ObjectiveType.LEXICOGRAPHIC
+        with tempfile.TemporaryDirectory() as d:
+            i.schedule_output_file = os.path.join(d, "s.json")
+            i.demand_file = os.path.join(d, "demand.json")
+            write_demand(i.demand_file, demand)
+            search = lambda self, _ui, _topo, epoch: (estimate * epoch, estimate)
+            with contextlib.redirect_stdout(io.StringIO()), \
+                    mock.patch.object(TECCLSolver, "feasible_solution_search", search):
+                solver = TECCLSolver(ui)
+                solver.solve()
+        return getattr(solver, "best_solver", None)
+
+    logging.disable(logging.ERROR)
+    try:
+        need = solve(24).find_demand_satisfied_k() + 1
+        for short in (1, 4):
+            f = solve(-1, estimate=need - short)
+            assert f is not None and f.find_demand_satisfied_k() + 1 == need, (need, short)
+        assert solve(need - 1) is None, "a horizon the user gave must stay as given"
+    finally:
+        logging.disable(logging.NOTSET)
+    print(f"  estimates 1 and 4 epochs short of the {need} needed are extended; a user's is not")
+
+
 def test_egress_bound():
     import os
     import tempfile
@@ -165,5 +211,6 @@ if __name__ == "__main__":
     print("makespan lower bound:")
     test_all()
     test_feasibility_tier()
+    test_short_estimate_is_extended()
     test_egress_bound()
     print("makespan bound tests OK")

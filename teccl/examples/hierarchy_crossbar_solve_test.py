@@ -245,6 +245,69 @@ def test_direct_beats_trees_on_even_landing():
 
 
 # ------------------------------------------------------------------------------------------
+def test_overfull_band_is_spread():
+    """The MoE combine shape: GPU 0 holds most of the host's data and hands it to its neighbours
+    before their network sends. All of it is ready at the start, so readiness puts 40 rounds in band
+    0, where 8 fit; spread_over_bands moves each hand-off to a band that has room and still ends
+    before the send that needs it."""
+    from teccl.hierarchy.bands import PROLOGUE_BAND, release_of, spread_over_bands
+    from teccl.hierarchy.cell import Cell
+    from teccl.hierarchy.crossbar_solve import band_rounds
+    cell = Cell(members=list(range(9)), gpus=list(range(8)), internal_switches=[8])
+
+    def stage(ci, dst, epoch):
+        return IntraCellDemand(cell=0, kind="egress_stage", identity=(0, ci), src_gpu=0,
+                               dst_gpus=(dst,), volume=1.0, deadline_epoch=epoch)
+
+    # sends of epochs 2..6 each need 8 chunks from GPU 0, on the other GPUs; listed latest first
+    dem = [stage(8 * e + i, 1 + i % 7, e) for e in range(6, 1, -1) for i in range(8)]
+    assert band_rounds(schedule_cell(0, cell, dem)) == {(0, 0): 40}
+    moved = spread_over_bands(dem, budget=8, num_epochs=7)
+    flows = schedule_cell(0, cell, moved)
+    rounds = band_rounds(flows)
+    assert max(rounds.values()) <= 8 and PROLOGUE_BAND not in {b for _c, b in rounds}, rounds
+    need = {d.identity: (d.dst_gpus[0], d.deadline_epoch) for d in dem}
+    assert len(flows) == len(dem) and all(
+        f.receiver == need[f.identity][0] and f.band < need[f.identity][1] for f in flows)
+
+    # Three epochs' worth due by epoch 2: two bands take 16, the other 8 go before the first send.
+    tight = [stage(i, 1 + i % 7, 2) for i in range(24)]
+    rounds = band_rounds(schedule_cell(0, cell, spread_over_bands(tight, 8, num_epochs=7)))
+    assert rounds == {(0, PROLOGUE_BAND): 8, (0, 0): 8, (0, 1): 8}, rounds
+
+    # Fan-outs of arrivals have no deadline: they wait for room, and only the rest runs at the end.
+    # The hand-offs, which a send waits for, keep their bands.
+    soft = [IntraCellDemand(cell=0, kind="ingress_distribution", identity=(99, i), src_gpu=0,
+                            dst_gpus=(1 + i % 7,), volume=1.0, deadline_epoch=1) for i in range(20)]
+    out = spread_over_bands(dem[-8:] + soft, 8, num_epochs=4)
+    at = [release_of(d) for d in out if d.kind == "ingress_distribution"]
+    assert sorted(set(at)) == [2, 3, 4] and at.count(4) == 4, at
+    assert all(release_of(d) < 2 for d in out if d.kind == "egress_stage")
+    print("  [2f] hand-offs that overfill a band are spread before their sends, prologue only if forced OK")
+
+
+def test_network_epoch_bound():
+    """Two hosts of two GPUs, one NIC each at 1 chunk/epoch (the host's port carries 2). Direct
+    sends meet the bound when both NICs are used alike, and not when one GPU holds everything."""
+    from teccl.hierarchy.crossbar_solve import LevelTiming, network_epoch_bound
+    from types import SimpleNamespace
+    coarse = SimpleNamespace(switch_indices=[3], capacity=[[0, 0, 0, 2], [0, 0, 0, 2], [0, 0, 0, 2],
+                                                           [2, 2, 2, 0]])
+    ids = [(0, i) for i in range(8)]
+    t = LevelTiming(epoch_duration=1.0)
+    assert network_epoch_bound(coarse, {(0, 1): ids}, t, copies=False) == 4
+    assert network_epoch_bound(coarse, {(0, 1): ids[:7]}, t, copies=False) == 4       # rounds up
+    # every chunk wanted by both other hosts: leaves twice without copies, once with
+    both = {(0, 1): ids, (0, 2): ids}
+    assert network_epoch_bound(coarse, both, t, copies=False) == 8
+    assert network_epoch_bound(coarse, both, t, copies=True) == 4
+    # the receiving side binds too
+    assert network_epoch_bound(coarse, {(0, 2): ids, (1, 2): [(1, i) for i in range(8)]}, t,
+                               copies=True) == 8
+    print("  [2g] epoch bound: busiest cell in or out, copies counted once only where they exist OK")
+
+
+# ------------------------------------------------------------------------------------------
 def _check_fanout_delivery(flows, demands, cell_gpus):
     """Every wanter of every fan-out demand receives exactly the demanded volume (once)."""
     for d in demands:
@@ -298,6 +361,8 @@ def main():
     test_tree_precedence_schedule()
     test_tree_waits_for_multi_round_parent()
     test_direct_beats_trees_on_even_landing()
+    test_overfull_band_is_spread()
+    test_network_epoch_bound()
     test_schedule_cell_hostB_combined()
     print("intra-solve step-1/2/3 tests OK")
 

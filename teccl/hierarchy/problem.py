@@ -249,7 +249,7 @@ class CoarseSolution:
                  step_a: str = "free",
                  feasibility_tol: Optional[float] = None,
                  max_denom: Optional[int] = None,
-                 sends=None, milp_demand=None) -> None:
+                 sends=None, milp_demand=None, routed=None) -> None:
         if step_a not in self.STEP_A:
             raise ValueError(f"step_a must be one of {self.STEP_A}, got {step_a!r}")
         self.per_chunk_flow_paths = per_chunk_flow_paths
@@ -273,6 +273,9 @@ class CoarseSolution:
         # stand for (milp_routing.PreservingDemand). None for every other step A.
         self.sends = sends
         self.milp_demand = milp_demand
+        # A closed-form row's routing: ((coarse piece, identity) pairs, targets), the targets as
+        # reconstruct.identity_sets returns them. None for every other step A.
+        self.routed = routed
 
     # free         identity-free routing (the LP): assign_identities_free recovers identity, and
     #              the lowering may refine (Q > 1).

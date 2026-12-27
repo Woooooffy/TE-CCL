@@ -11,7 +11,7 @@ Gurobi-free:
   [4] occupancy pacing, and the rate check counting a multi-epoch send in every epoch it covers
   [5] a hierarchical level defaults to LP; per-level formulation / chunking lists resolve by depth
   [5b] a single-switch level keeps its closed form unless it is a MILP level whose chunks go to
-      several cells (hierarchy.solve._level_row)
+      several cells (hierarchy.solve._closed_form_level)
 
 Gurobi (size-limited license is enough; SKIPPED if the model does not fit):
   [6] end to end on the bridged-islands pair, co-located and RELAYED transit, through ncclize's
@@ -26,6 +26,8 @@ import os
 import sys
 import tempfile
 from types import SimpleNamespace
+
+import numpy as np
 
 from teccl.hierarchy.abstract import abstract, coarsify_demand
 from teccl.hierarchy.milp_routing import (MilpGroup, PreservingDemand, _place_column,
@@ -332,32 +334,53 @@ def test_level_policy():
     print("  [5] hierarchical default LP; per-level formulation / chunking lists resolve by depth")
 
 
-def test_level_row():
-    """A single-switch level: the crossbar row only sends directly, so it stands in for a solve only
-    when each chunk has one destination cell, or the level is an LP (which cannot copy)."""
-    from teccl.hierarchy.solve import LevelContext, _level_row, _memoized_row
+def test_closed_form_level():
+    """A single-switch level keeps the closed form (every chunk sent directly) only when it takes no
+    more epochs than any schedule must, and copying at the switch could not save traffic."""
+    from teccl.hierarchy.problem import Subproblem
+    from teccl.hierarchy.scale import ChunkScale
+    from teccl.hierarchy.solve import (LevelContext, _closed_form_level, _memoized_row,
+                                       gurobi_level_solver)
     from teccl.topologies.nested_cluster import NestedCluster
 
     topo = NestedCluster(TopologyParams(name="NestedCluster", chunk_size=1))
     coarse, mapping = abstract(topo)
     assert _memoized_row(coarse).name == "crossbar"
     n = len(topo.capacity) - len(topo.switch_indices)
-    tensors = {"allgather": build_demand(Collective.ALLGATHER, topo, 1),
+    uniform = {"allgather": build_demand(Collective.ALLGATHER, topo, 1),
                "alltoall": build_demand(Collective.ALLTOALL, topo, n)}
 
-    def row(formulation, name):
+    def keeps(formulation, tensor, hook=gurobi_level_solver, **instance):
         ui = UserInputParams()
-        ui.instance = InstanceParams(formulation=formulation)
-        got = _level_row(LevelContext(user_input=ui), 0, coarse, mapping, tensors[name])
-        return got and got.name
+        ui.instance = InstanceParams(formulation=formulation, **instance)
+        problem = Subproblem(topology=topo, demands=[], root_tensor=tensor,
+                             scale=ChunkScale(bytes_per_chunk=1, num_chunks=len(tensor[0][0])))
+        got = _closed_form_level(problem, LevelContext(user_input=ui, solve_flat_hook=hook),
+                                 coarse, mapping, tensor, unit=lambda: 1)
+        return got is not None
 
-    assert row(Formulation.MILP, "allgather") is None
-    assert row(Formulation.MILP, "alltoall") == "crossbar"
-    assert row(Formulation.LP, "allgather") == "crossbar"
-    assert row(None, "allgather") == "crossbar"                 # an unset level is an LP level
-    assert row([Formulation.LP, Formulation.MILP], "allgather") == "crossbar"     # by depth
-    print("  [5b] single-switch level: AllGather on the MILP is solved; AllToAll and the LP keep the "
-          "closed form")
+    M, L = Formulation.MILP, Formulation.LP
+    # Even loads: direct sends meet the bound, whatever the formulation...
+    assert keeps(M, uniform["alltoall"]) and keeps(L, uniform["alltoall"])
+    assert keeps(L, uniform["allgather"]) and keeps(None, uniform["allgather"])
+    # ... but a copying switch would halve AllGather's uplink traffic at the same finish time.
+    assert not keeps(M, uniform["allgather"], switch_copy=True)
+    assert keeps([L, M], uniform["allgather"], switch_copy=True)        # by depth: an LP root
+    print("  [5b] single-switch level: the closed form is kept where it meets the epoch bound")
+
+    # One cell holds everything and every other cell wants it. Without copies in the model (LP),
+    # direct is the best there is. The MILP can relay, so its bound counts each chunk once leaving.
+    cells = mapping.fine_to_coarse
+    one = np.zeros_like(np.asarray(uniform["allgather"]))
+    root = [g for g in range(len(one)) if cells[g] == cells[0] and g not in topo.switch_indices]
+    for s in root:
+        for t in range(len(one)):
+            if t not in topo.switch_indices and cells[t] != cells[0]:
+                one[s][t][:] = 1
+    assert keeps(L, one) and not keeps(M, one, switch_copy=False)
+    # No solver to go to: the closed form stays, whatever it costs.
+    assert keeps(M, one, hook=None, switch_copy=False)
+    print("  [5c] ... and refused where relaying a chunk could save epochs, if there is a solver")
 
 
 def _ui(coll, chunking, switch_copy=False, reduction_dual=False):
@@ -466,7 +489,7 @@ if __name__ == "__main__":
     test_crossbar_multicast()
     test_occupancy_pacing()
     test_level_policy()
-    test_level_row()
+    test_closed_form_level()
     if "--no-gurobi" not in sys.argv:
         test_end_to_end()
         test_relays_everywhere()

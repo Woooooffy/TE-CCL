@@ -25,8 +25,9 @@ Same rule, two granularities. Keeping `band_of` as the single implementation is 
 from drifting.
 """
 from collections import defaultdict
+from dataclasses import replace
 from math import inf
-from typing import Dict, List, Sequence
+from typing import Dict, List, Sequence, Tuple
 
 from teccl.hierarchy.reconstruct import IntraCellDemand, demand_is_hard
 
@@ -56,6 +57,10 @@ def band_of(release_gap: int, deadline_gap: float, hard: bool, what: str = "work
     ambiguous downstream -- an epoch-0 staging relay and a self_distribution both landed in band 0
     while belonging on opposite sides of the first network send -- and it delayed staging for no
     gain, since the data was available all along.
+
+    Readiness does have one failure: a GPU that must hand off more than one epoch's worth of its own
+    data puts all of it in band 0, where it does not fit. `spread_over_bands` handles that case by
+    giving the overflow a later release.
     """
     # As early as ready, but not into the prologue merely because the data was always there -- the
     # prologue is reserved for work a deadline actually forces before the collective's first network
@@ -114,3 +119,61 @@ def assign_bands(demands: Sequence[IntraCellDemand]) -> Dict[int, List[IntraCell
         what = f"{d.kind} {d.src_gpu}->{d.dst_gpus} (identity {d.identity})"
         by_band[band_of(release_of(d), deadline, hard, what)].append(d)
     return dict(by_band)
+
+
+def spread_over_bands(demands: Sequence[IntraCellDemand], budget: float, num_epochs: int,
+                      subdivision: int = 1, switch_copy: bool = False) -> List[IntraCellDemand]:
+    """The same demands with releases moved later, so that no GPU port is asked for more than
+    `budget` (chunks one internal port carries in one band) in any band that runs under a network
+    epoch (0..num_epochs-1).
+
+    For a cell whose readiness placement overruns a band. Work waiting on nothing but its own
+    readiness can run in any band before it is needed, so this places it one unit at a time in the
+    EARLIEST band of its window with room at both of its ports:
+
+      hard  staging for the send of epoch d: bands release..d-1, earliest deadline first. A native
+            chunk with no room before its deadline goes to the prologue, which has no limit but
+            delays the first network send by its length (stated as a deadline of 0: "before epoch
+            0"). A transit forward has no such way out and is left where it was.
+      soft  everything else, after the hard work, in order of readiness: any band from its release
+            on. What does not fit under a network epoch goes to the epilogue, after the last one.
+
+    Only `release_band` (and that one deadline) changes, never what is delivered, so every later
+    step -- dedup, trees, rounds -- sees ordinary demands through `release_of`. The sub-chunks of
+    one refined chunk that make the same move stay together, because they are one transfer
+    (crossbar_solve._coalesce_subchunks)."""
+    groups: Dict[Tuple, List[IntraCellDemand]] = defaultdict(list)
+    out: List[IntraCellDemand] = []
+    for d in demands:
+        if is_hard(d) and d.deadline_epoch <= 0 or release_of(d) >= num_epochs:
+            out.append(d)                    # prologue or epilogue already: no limit there
+            continue
+        first = max(release_of(d), 0)
+        order = (0, d.deadline_epoch, first) if is_hard(d) else (1, first, 0)
+        s, ci = d.identity
+        groups[order + (s, ci // max(subdivision, 1), d.src_gpu, tuple(d.dst_gpus),
+                        d.kind)].append(d)
+
+    used: Dict[Tuple[int, str, int], float] = defaultdict(float)
+    for key, group in sorted(groups.items(), key=lambda kv: kv[0]):
+        d = group[0]
+        hard, first = is_hard(d), max(release_of(d), 0)
+        volume = sum(x.volume for x in group)
+        wanters = [t for t in d.dst_gpus if t != d.src_gpu]
+        load = {("in", t): volume for t in wanters}
+        load["out", d.src_gpu] = volume * (1 if switch_copy else len(wanters))
+        last = min(int(d.deadline_epoch), num_epochs) if hard else num_epochs
+        band = next((b for b in range(first, last)
+                     if all(used[(b,) + port] + v <= budget + 1e-9 for port, v in load.items())),
+                    None)
+        if band is not None:
+            for port, v in load.items():
+                used[(band,) + port] += v
+            out += [replace(x, release_band=band) for x in group]
+        elif not hard:
+            out += [replace(x, release_band=num_epochs) for x in group]
+        elif release_of(d) == PROLOGUE_BAND:
+            out += [replace(x, deadline_epoch=0) for x in group]
+        else:
+            out += group
+    return out

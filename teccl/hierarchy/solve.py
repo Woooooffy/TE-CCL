@@ -13,7 +13,7 @@ in the dispatch table is a degenerate or optimized instance of that:
 
     degenerate     no demand, or <= 1 data-bearing node        -> nothing
     crossbar memo  one switch, every data node hanging off it  -> closed form, no Gurobi (a LEVEL
-                   whose chunks go to several cells goes to the MILP instead, see _level_row)
+                   keeps it only if it is as fast as any solve could be, see _closed_form_level)
     flat           no sub-cells, not a crossbar                -> a real formulation (Gurobi)
     recursive      topology.cells non-empty                    -> abstract, solve, lower, recurse
 
@@ -53,8 +53,8 @@ from typing import Callable, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
 from teccl.hierarchy import crossbar_solve, ring_solve
 from teccl.hierarchy.abstract import abstract, classify_identities, lift_demand
-from teccl.hierarchy.bands import assign_bands
-from teccl.hierarchy.crossbar_solve import IntraFlow
+from teccl.hierarchy.bands import PROLOGUE_BAND, assign_bands, release_of, spread_over_bands
+from teccl.hierarchy.crossbar_solve import IntraFlow, band_rounds
 from teccl.hierarchy.problem import CoarseSolution, LevelDemand, LevelSolution, Subproblem
 from teccl.hierarchy.reconstruct import (IdentityResolution, IntraCellDemand,
                                          assign_identities_free, assign_identities_preserving,
@@ -62,7 +62,7 @@ from teccl.hierarchy.reconstruct import (IdentityResolution, IntraCellDemand,
                                          snap_tolerance)
 from teccl.hierarchy.scale import ChunkScale
 from teccl.hierarchy.flat_schedule import build_flat_schedule
-from teccl.hierarchy.flatten import (assert_bands_fit, cell_port_cap, derive_grid, rebase,
+from teccl.hierarchy.flatten import (assert_bands_fit, bands_over, cell_port_cap, derive_grid, rebase,
                                      round_rate)
 from teccl.hierarchy.subtopology import induce
 from teccl.input_data import Formulation
@@ -138,7 +138,8 @@ def _memo_key(problem: Subproblem) -> Tuple:
     topo = problem.topology
     cap = tuple(tuple(row) for row in topo.capacity)
     shape = tuple(sorted((d.src_gpu, tuple(sorted(d.dst_gpus)), d.identity, d.kind,
-                          round(d.volume, 9), d.deadline_epoch - problem.band)
+                          round(d.volume, 9), d.deadline_epoch - problem.band,
+                          release_of(d) - problem.band)
                          for d in problem.demands))
     # The base-case ALGORITHM is part of the fingerprint. The same cell with the same demands has a
     # different schedule under the crossbar row than under the ring row, so a key without it would
@@ -173,7 +174,7 @@ class _MemoRow(NamedTuple):
     routing: Callable[..., object]
     schedule_cell: Callable[..., List[IntraFlow]]
     # The row only sends a chunk straight from its cell to each cell that wants it: no copy at the
-    # switch, no relay through a third cell. See _level_row for when that is as good as a solve.
+    # switch, no relay. See _closed_form_level for the check that this is as good as a solve.
     direct_only: bool = False
 
 
@@ -209,28 +210,91 @@ def _replicates(fine_tensor, mapping) -> bool:
                for _identity, _holder, cell, wanters in classify_identities(fine_tensor, mapping))
 
 
-def _level_row(ctx: LevelContext, depth: int, coarse, mapping, fine_tensor) -> Optional[_MemoRow]:
-    """The closed-form row that routes this LEVEL (a graph of cells), or None for a real formulation.
+def _switches_copy(ctx: LevelContext, depth: int, coarse) -> bool:
+    """Whether some switch of this level may copy a chunk: the rule of MILPFormulation.copy_switches."""
+    if not level_switch_copy(ctx, depth):
+        return False
+    instance = getattr(getattr(ctx, "user_input", None), "instance", None)
+    declared = getattr(coarse, "programmable_switch_indices", None)
+    switches = set(coarse.switch_indices if declared is None else declared)
+    if getattr(instance, "reduction_dual", False):
+        switches &= set(getattr(coarse, "reducing_switch_indices", ()) or ())
+    return bool(switches)
 
-    A row must match the graph AND answer the same question the level's formulation would. The
-    crossbar row sends every chunk directly (`direct_only`). With one destination cell per chunk
-    (AllToAll and AllToAllV) nothing beats that on one switch: a relay only adds load,
-    and there is nothing to copy. A chunk wanted by several cells (AllGather, Broadcast, and
-    ReduceScatter as its dual) can instead be copied at the switch or relayed by a cell that has
-    it, which takes load off a cell that sends more than it receives; the MILP models both, so a
-    level the user gave to the MILP goes to it. The LP keeps the row: it cannot copy, and treats
-    each destination as its own commodity, so direct is as good as it gets.
 
-    Decided once per level and passed to `solve_flat` and `_lower`. A bottom cell's INTERIOR does
-    not come here: it has no formulation to go to (see _solve_base).
+def _can_solve(ctx: LevelContext) -> bool:
+    """Whether a level can go to a real formulation at all (a Gurobi-free run cannot)."""
+    return ctx.solve_flat_hook is not None and not (
+        ctx.solve_flat_hook is gurobi_level_solver and ctx.user_input is None)
+
+
+def _closed_form_level(problem: Subproblem, ctx: LevelContext, coarse, mapping, fine_tensor,
+                       unit: Callable[[], int], level_demand=None) -> Optional[CoarseSolution]:
+    """This LEVEL (a graph of cells) routed by a closed-form row, or None when it needs a real
+    formulation. `unit()` is the level's chunk unit under a closed-form row.
+
+    The crossbar row sends every chunk straight from the GPU that holds it, through the level's one
+    switch, to each cell that wants it (`direct_only`). Whether that is as good as a solve depends
+    on the demand, and rather than list the demands it suits, this CHECKS THE RESULT: the row is
+    kept only if it needs no more epochs than the busiest cell's bytes over that cell's whole
+    bandwidth (crossbar_solve.network_epoch_bound), which no schedule on this epoch grid can beat.
+    That catches every way direct sends can lose time, among them:
+
+      * a cell that sends more than it receives, whose chunks a switch or another cell could copy
+        (AllGatherV; only the MILP copies, and the bound knows which formulation it stands for);
+      * a GPU whose own NIC is busier than its host's NICs are on average, so that handing data to
+        the other GPUs of the host first would be faster (AllToAllV under skew);
+      * chunks that do not pack into the epoch.
+
+    What the check cannot see is stated separately:
+
+      * the graph must be one switch with every cell on it (`is_crossbar`), and every link must
+        carry at least one identity per epoch (CrossbarMisfit), or the row does not apply;
+      * the row never copies at the switch, which costs traffic even where it costs no time. So a
+        MILP level whose switch copies goes to the solver if any chunk has several destination
+        cells.
+
+    With no solver to go to (_can_solve) the row is kept whatever it costs. The bound covers this
+    level's NETWORK time only. A bottom cell's INTERIOR does not come here: it has no formulation to
+    go to (see _solve_base).
     """
     row = _memoized_row(coarse)
-    if (row is not None and row.direct_only
-            and level_formulation(ctx, depth) == Formulation.MILP
+    if row is None:
+        return None
+    checked = row.direct_only and _can_solve(ctx)
+    milp = level_formulation(ctx, problem.depth) == Formulation.MILP
+    if (checked and milp and _switches_copy(ctx, problem.depth, coarse)
             and _replicates(fine_tensor, mapping)):
         return None
-    return row
 
+    g = unit()
+    coarse = copy.deepcopy(coarse)       # the caller's keeps its own unit: a solve may need another
+    apply_unit(coarse, g, scale=problem.scale)
+    epoch = level_epoch_duration(coarse, ctx, problem.depth)
+    id_sets, targets = identity_sets(
+        fine_tensor, mapping, relabel=level_demand.relabel if level_demand is not None else None)
+    # The row packs as many identities into a port's epoch as the port carries, which it can only
+    # work out from the epoch and the level's unit (a level chunk is g identities).
+    timing = crossbar_solve.LevelTiming(
+        epoch_duration=epoch, unit=g, fine_topology=problem.topology,
+        holder=level_demand.holders if level_demand is not None else None,
+        targets=targets, strict=checked)
+    where = f"[hierarchy] level depth={problem.depth} cell={problem.cell_id}"
+    try:
+        carried = row.routing(coarse, mapping, id_sets, timing=timing)
+    except crossbar_solve.CrossbarMisfit as e:
+        if not checked:
+            raise
+        print(f"{where}: solving it, the closed form does not apply ({e})")
+        return None
+    if checked and carried:
+        used = 1 + max(piece.arrival_epoch for piece, _identity in carried)
+        bound = crossbar_solve.network_epoch_bound(coarse, id_sets, timing, copies=milp)
+        if used > bound:
+            print(f"{where}: solving it, direct sends need {used} epochs and the bound is {bound}")
+            return None
+    return CoarseSolution(per_chunk_flow_paths=None, topology=coarse, epoch_duration=epoch,
+                          step_a="closed_form", routed=(carried, targets))
 
 
 def level_epoch_duration(topo, ctx: LevelContext, depth: int) -> float:
@@ -281,22 +345,16 @@ def level_epoch_duration(topo, ctx: LevelContext, depth: int) -> float:
 # The base case: solve one level's routing, by whichever solver its shape calls for
 # ------------------------------------------------------------------------------------------------
 def solve_flat(problem: Subproblem, ctx: LevelContext,
-               mapping=None, quantized: Optional[Quantized] = None,
-               row: Optional[_MemoRow] = None) -> CoarseSolution:
-    """Route this level's demand on this level's graph. The base-case dispatch table.
+               mapping=None, quantized: Optional[Quantized] = None) -> CoarseSolution:
+    """Route this level's demand on this level's graph with a real formulation. (A level whose
+    closed form is as good never gets here: _closed_form_level.)
 
-    `quantized` is the level's demand already in the level's own chunk unit (quantize), which is
-    what a real formulation is handed; a closed-form row reads the identities off the mapping
-    instead. `row` is the level's closed-form row (_level_row), None for a real formulation.
+    `quantized` is the level's demand already in the level's own chunk unit (quantize).
 
     Returns a `CoarseSolution` whatever ran, so the lowering half never learns which solver it was
     -- only whether the solver kept chunk identity, which decides the step-A variant.
     """
     topo = problem.topology
-    if row is not None:
-        return CoarseSolution(per_chunk_flow_paths=None, topology=topo,
-                              epoch_duration=level_epoch_duration(topo, ctx, problem.depth),
-                              step_a="closed_form")
     if ctx.solve_flat_hook is not None:
         return ctx.solve_flat_hook(problem, ctx, mapping, quantized)
     raise NotImplementedError(
@@ -516,6 +574,41 @@ def _solve_base(problem: Subproblem, ctx: LevelContext) -> LevelSolution:
     return LevelSolution(flows=flows, scale=problem.scale)
 
 
+# How full _solve_cell_in_budget packs a band, tried in order. The round scheduler is greedy, so work
+# that exactly fills a port may take a little longer than the port's own load.
+_BAND_FILLS = (1.0, 0.95, 0.9, 0.8, 0.7)
+
+
+def _solve_cell_in_budget(child: Subproblem, ctx: LevelContext, num_epochs: int) -> LevelSolution:
+    """Solve a bottom cell, and if some band under a network epoch needs more rounds than the epoch
+    holds (`budget_rounds`), again with the overflow moved to bands that have room
+    (bands.spread_over_bands). Work runs as early as it is ready (bands.band_of) whenever that fits,
+    so nothing changes for a cell that never overruns. If no attempt fits, the first is returned and
+    the caller's assert_bands_fit reports it."""
+    def fits(sol: LevelSolution) -> bool:
+        return not bands_over(sol.flows, child.budget_rounds, num_epochs)
+
+    first = solve_level(child, ctx)
+    if fits(first):
+        return first
+    cell = child.topology.cell
+    port_cap = (cell_port_cap(child.topology, cell, ctx.round_rate)
+                if ctx.round_rate is not None else 1.0)
+    for fill in _BAND_FILLS:
+        moved = spread_over_bands(child.demands, fill * child.budget_rounds * port_cap, num_epochs,
+                                  subdivision=_subdivision_of(child.scale),
+                                  switch_copy=cell_switch_copy(ctx, child))
+        sol = solve_level(replace(child, demands=moved), ctx)
+        if fits(sol):
+            before = max(r for _c, _b, r in bands_over(first.flows, child.budget_rounds, num_epochs))
+            early = band_rounds(sol.flows).get((child.cell_id, PROLOGUE_BAND), 0)
+            print(f"[hierarchy] cell {child.cell_id}: work ready in one band needed {before} rounds "
+                  f"and an epoch holds {child.budget_rounds}; spread over the bands with room (fill "
+                  f"{fill:g}, {early} rounds before the first network send)")
+            return sol
+    return first
+
+
 def _solve_recursive(problem: Subproblem, ctx: LevelContext) -> LevelSolution:
     """A level that declares cells: collapse, solve, lower, then recurse into each cell."""
     topo = problem.topology
@@ -537,13 +630,22 @@ def _solve_recursive(problem: Subproblem, ctx: LevelContext) -> LevelSolution:
     # whole depends on the formulation that will see them: the MILP's (holder, destination set)
     # columns, or the LP's (cell, destination cell) volumes -- the LP also serves a closed-form
     # row, which reads identities off the mapping and needs no tensor at all.
-    row = _level_row(ctx, problem.depth, coarse, mapping, fine_tensor)
-    milp = row is None and level_formulation(ctx, problem.depth) == Formulation.MILP
+    cache: Dict[bool, Quantized] = {}
+
+    def quantized_for(milp: bool) -> Quantized:
+        if milp not in cache:
+            cache[milp] = quantize(
+                CollapsedDemand(fine_tensor, mapping,
+                                relabel=level_demand.relabel if level_demand is not None else None),
+                level_chunk_policy(ctx, problem.depth, milp),
+                Formulation.MILP if milp else Formulation.LP)
+        return cache[milp]
+
+    closed = _closed_form_level(problem, ctx, coarse, mapping, fine_tensor,
+                                unit=lambda: quantized_for(False).unit, level_demand=level_demand)
+    milp = closed is None and level_formulation(ctx, problem.depth) == Formulation.MILP
     policy = level_chunk_policy(ctx, problem.depth, milp)
-    quantized = quantize(
-        CollapsedDemand(fine_tensor, mapping,
-                        relabel=level_demand.relabel if level_demand is not None else None),
-        policy, Formulation.MILP if milp else Formulation.LP)
+    quantized = quantized_for(milp)
     g = quantized.unit
     ctx.level_units.append({"depth": problem.depth, "cell": problem.cell_id,
                             "formulation": "MILP" if milp else "LP", "policy": policy.unit,
@@ -557,13 +659,13 @@ def _solve_recursive(problem: Subproblem, ctx: LevelContext) -> LevelSolution:
     if problem.depth == 0:
         ctx.root_g = g
 
-    solution = solve_flat(Subproblem(topology=coarse, demands=problem.demands,
-                                     scale=problem.scale.coarsen(g), depth=problem.depth,
-                                     band=problem.band, cell_id=problem.cell_id),
-                          ctx, mapping=mapping, quantized=quantized, row=row)
+    solution = closed if closed is not None else solve_flat(
+        Subproblem(topology=coarse, demands=problem.demands, scale=problem.scale.coarsen(g),
+                   depth=problem.depth, band=problem.band, cell_id=problem.cell_id),
+        ctx, mapping=mapping, quantized=quantized)
 
     res = _lower(solution, problem, coarse, mapping, fine_tensor, g, level_demand,
-                 padded=quantized.padding > 0, row=row)
+                 padded=quantized.padding > 0)
     if solution.integral and res.subdivision != 1:
         raise AssertionError(
             f"an integral level ({solution.step_a}) refined by Q={res.subdivision}; it should "
@@ -582,6 +684,7 @@ def _solve_recursive(problem: Subproblem, ctx: LevelContext) -> LevelSolution:
     for d in res.intra_demands:
         by_cell[d.cell].append(d)
 
+    num_epochs = max((p.epoch for p in res.pieces), default=-1) + 1
     for cid in sorted(mapping.coarse_cells):
         cell = mapping.coarse_cells[cid]
         demands = by_cell.get(cid, [])
@@ -594,7 +697,7 @@ def _solve_recursive(problem: Subproblem, ctx: LevelContext) -> LevelSolution:
             child = Subproblem(topology=_CellView(topo, cell), demands=demands,
                                scale=res.scale, depth=problem.depth + 1, band=problem.band,
                                budget_rounds=m, cell_id=cid)
-            sol = solve_level(child, ctx)
+            sol = _solve_cell_in_budget(child, ctx, num_epochs)
             flows += sol.flows
             net_scale = _max_refined(net_scale, sol.scale)
             continue
@@ -613,8 +716,7 @@ def _solve_recursive(problem: Subproblem, ctx: LevelContext) -> LevelSolution:
     # makes this level's `m` a legitimate stride for its caller: a band that overruns its epoch
     # would, once folded, overlap the next one. Failing here names the level and the cell, instead
     # of surfacing as an unattributable overrun in the final schedule.
-    assert_bands_fit(flows, m, num_coarse_epochs=max((p.epoch for p in res.pieces),
-                                                     default=-1) + 1)
+    assert_bands_fit(flows, m, num_coarse_epochs=num_epochs)
 
     return LevelSolution(flows=flows, pieces=res.pieces, scale=net_scale,
                          resolution=res, epoch_duration=solution.epoch_duration,
@@ -622,8 +724,7 @@ def _solve_recursive(problem: Subproblem, ctx: LevelContext) -> LevelSolution:
 
 
 def _lower(solution: CoarseSolution, problem: Subproblem, coarse, mapping, fine_tensor,
-           g: int, level_demand, padded: bool = False,
-           row: Optional[_MemoRow] = None) -> IdentityResolution:
+           g: int, level_demand, padded: bool = False) -> IdentityResolution:
     """Steps A and B for this level: recover identity, then build the child problems.
 
     Which step-A variant runs is the ONLY thing that depends on which solver produced the routing,
@@ -648,17 +749,8 @@ def _lower(solution: CoarseSolution, problem: Subproblem, coarse, mapping, fine_
             solution, mapping, fine_tensor, problem.topology, level_chunk=g,
             relabel=relabel, holder_of=holder, padded=padded)
     else:
-        # The row `solve_flat` was given (_level_row), asked for the other half of what it owes.
-        assert row is not None, (
-            "a closed_form solution came from a level with no closed-form row; only a memoized row "
-            "sets that step A")
-        id_sets, targets = identity_sets(fine_tensor, mapping, relabel=relabel)
-        # The row packs as many identities into a port's epoch as the port carries, which it can
-        # only work out from the epoch and the level's unit (a level chunk is g identities).
-        timing = crossbar_solve.LevelTiming(epoch_duration=solution.epoch_duration, unit=g,
-                                            fine_topology=problem.topology, holder=holder,
-                                            targets=targets)
-        carried = row.routing(coarse, mapping, id_sets, timing=timing)
+        # A closed-form row routed each identity itself (_closed_form_level): nothing to recover.
+        carried, targets = solution.routed
         assignments = assign_identities_preserving(
             carried, holder or {}, targets, mapping, problem.topology, solution.epoch_duration)
         epoch = solution.epoch_duration

@@ -160,7 +160,8 @@ Three topologies, three different bottlenecks for the same collective.
   files `teccl/demands/hetero_case1_w3_*.json`, shared by 1a, 1b and 1c.
 * That makes a bipartite A2AV with zero blocks inside each pool. Combine is its transpose
   (`--phase combine`): a second A2AV, solved separately.
-* Inputs: `teccl/examples/hetero_case1_w3_gen.py`, 102 files `*_w3_<dispatch|combine>_<load>.json`.
+* Inputs: `teccl/examples/hetero_case1_w3_gen.py`, 54 hierarchical files
+  `*_hierarchical_w3_<dispatch|combine>_<load>.json`.
   Bounds in ms, the same for both phases (host NICs, or the spine where larger), and what direct
   sends take (the hot GPU's NIC):
 
@@ -252,9 +253,12 @@ Every landing is on its target GPU and no link is over capacity. The hierarchy t
 recursion, ring, stitch, milp, pipeline replay, roundtrip, identity resolution, switch-copy, DSL).
 Still open: the ring row has the same one-identity-per-edge rule (it accepts `timing` and ignores
 it). A crossbar level was also never given to the MILP, so N1's AllGather / ReduceScatter root had no
-switch copy or relay. FIXED 2026-12-25 (`hierarchy.solve._level_row`): the row now serves a level
-only when each chunk has one destination cell or the level is an LP; otherwise the MILP solves it. W1
-on 1a-N1 went from 5.12 to 4.46 ms. To force the row, set that level's `formulation` to LP.
+switch copy or relay. FIXED 2026-12-25: a MILP level whose chunks go to several cells was solved. W1
+on 1a-N1 went from 5.12 to 4.46 ms. Replaced 2026-12-27 by a check of the result
+(`hierarchy.solve._closed_form_level`): the row is kept only if it needs no more epochs than the
+busiest host's bytes over that host's bandwidth, which no schedule can beat, and never on a MILP level
+whose switch could copy a chunk for several hosts. The old rule still kept it on W3's N1 root, where
+the hot GPU's own NIC is the bottleneck: 1.7x (spread) and 3.4x (packed) the bound.
 
 ### B1. One fine epoch for hosts with different NVLink speeds: FIXED by per-cell rounds (uncommitted, 2026-12-24)
 

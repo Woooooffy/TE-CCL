@@ -395,6 +395,27 @@ class TECCLSolver(object):
             "Unable to find a solution in the initial feasible search algorithm (try with factor > 1)")
 
 
+    def _extend_horizon(self, solver: BaseFormulation, user_input: UserInputParams) -> Dict:
+        """Solve again with more epochs when the ESTIMATED horizon proved infeasible: 1 more, then
+        3, 7, ..., up to twice the estimate plus one.
+
+        The estimate is a time that is feasible on the search's own epoch grid
+        (feasible_solution_search), divided by the epoch. On this solve's grid the same time can be
+        a little short, because data waits for a whole epoch at every relay. A horizon the user
+        gave, or a solve that stopped for any other reason (a time limit), is left as it is."""
+        estimate, extra, found = user_input.instance.num_epochs, 1, {}
+        while (not found and extra <= estimate + 1
+               and user_input.instance.solution_method == SolutionMethod.ONE_SHOT
+               and solver.model.Status in (GRB.INFEASIBLE, GRB.INF_OR_UNBD)):
+            user_input.instance.num_epochs = estimate + extra
+            logging.info("no schedule in %d epochs (an estimate); trying %d",
+                         solver.num_epochs, estimate + extra)
+            solver = self.get_solver(copy.deepcopy(user_input), self.topology_obj)
+            solver.set_num_epochs(user_input.instance.num_epochs)
+            found = self.get_schedules(solver, user_input, self.topology_obj)
+            extra = 2 * extra + 1
+        return found
+
     def get_schedules(self, initial_solver: BaseFormulation, user_input: UserInputParams, topology_obj: Topology) -> Dict:
         """
             Finds the optimal schedule for the collective either directly or iteratively.
@@ -544,7 +565,8 @@ class TECCLSolver(object):
                 f"solve; the schedule is written as solved")
             user_input.instance.left_shift = False
 
-        if user_input.instance.num_epochs == -1:
+        estimated = user_input.instance.num_epochs == -1
+        if estimated:
             # Search for a feasible time to estimate the number of epochs
             feasible_time, _ = self.feasible_solution_search(
                 user_input, self.topology_obj, solver.epoch_duration)
@@ -554,6 +576,8 @@ class TECCLSolver(object):
 
         epoch_result_schedule_solver = self.get_schedules(
             solver, user_input, self.topology_obj)
+        if estimated and not epoch_result_schedule_solver:
+            epoch_result_schedule_solver = self._extend_horizon(solver, user_input)
         timestamp = int(time())
 
         if epoch_result_schedule_solver:

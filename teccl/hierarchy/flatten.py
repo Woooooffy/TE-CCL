@@ -183,6 +183,13 @@ def aligned_band(band: int, num_coarse_epochs: int) -> bool:
     return 0 <= band < num_coarse_epochs
 
 
+def bands_over(intra_flows: Sequence[IntraFlow], m: int, num_coarse_epochs: int
+               ) -> List[Tuple[int, int, int]]:
+    """The (cell, band, rounds) that need more than the m rounds of the epoch they run under."""
+    return [(c, b, r) for (c, b), r in sorted(band_rounds(intra_flows).items())
+            if aligned_band(b, num_coarse_epochs) and r > m]
+
+
 def assert_bands_fit(intra_flows: Sequence[IntraFlow], m: int, num_coarse_epochs: int) -> None:
     """The feasibility certificate: a band aligned to a coarse epoch must fit inside it.
 
@@ -192,8 +199,7 @@ def assert_bands_fit(intra_flows: Sequence[IntraFlow], m: int, num_coarse_epochs
     intra solver would be the fallback. The prologue and epilogue are exempt: they have no send to
     align to and are charged their true length instead.
     """
-    over = [(c, b, r) for (c, b), r in sorted(band_rounds(intra_flows).items())
-            if aligned_band(b, num_coarse_epochs) and r > m]
+    over = bands_over(intra_flows, m, num_coarse_epochs)
     if over:
         raise AssertionError(
             f"intra-cell work does not fit the coarse epoch it runs under, on {len(over)} "

@@ -52,7 +52,7 @@ H = hierarchical, F = flat. W0 is AG (AllGather MILP), RS (ReduceScatter MILP) a
 | G3 | 1c | N1, N2, N2t | W0 | 18 built | none |
 | G4 | 1a, 1b, 1c | all | W1, W1c | to generate | P4 for XML |
 | G5 | 1a, 1b, 1c | all, N2t focus | W2, W2-tp4 | to generate | P4 for XML |
-| G6 | 1a, 1b, 1c | all | W3 dispatch and combine | generated 2026-12-26 (`hetero_case1_w3_gen.py`, 102 files) | - |
+| G6 | 1a, 1b, 1c | all | W3 dispatch and combine | generated 2026-12-26 (`hetero_case1_w3_gen.py`, 54 hierarchical files since 2026-12-27) | - |
 | G7 | 1a, 1c | all | W4 | to generate | P8 |
 | G8 | 2a | N1, N2, N2t | W0 | topologies and inputs to build | none |
 | G9 | 2a | all | W1-W3 (proposed, §5) | to generate | P4 for XML |
@@ -108,8 +108,9 @@ link-capacity check clean; N1 AG / RS rerun with the root on the MILP, see below
 
 AG's network part is 0.06 s on every network; the rest is the H100 fan-out of the last landing
 (7 GB / 450 GB/s = 15.6 ms). N1's root used to take the closed-form crossbar row (direct sends only);
-since 2026-12-25 a MILP level whose chunks go to several cells is solved instead
-(`hierarchy.solve._level_row`). For AG that is 40 network sends, 32 of them multicast, against 96.
+since 2026-12-25 a MILP level whose chunks go to several cells was solved instead, and since
+2026-12-27 any level is where direct sends miss the epoch bound or a switch could save traffic by
+copying (`hierarchy.solve._closed_form_level`). For AG that is 40 network sends, 32 of them multicast, against 96.
 The N2 / N2t AG and RS inputs first failed (no schedule in the
 horizon): SLOWEST_LINK on the coarse graph is 0.0025 s, not 0.02 s, because a host's 8 NICs become
 one 400 GB/s link. Their root epoch is now pinned at 0.02 s, and all other 1a / 1b / 1c
@@ -257,9 +258,22 @@ compare N2 against N2t. W2-tp4 makes half the traffic cross-rail.
 ### G6. W3: MoE dispatch and combine
 
 Demand files `teccl/demands/hetero_case1_w3_*.json` (Case 1 §4 W3: 16 attention ranks, 64 experts on 16 expert ranks, top-8, zipf 0
-and 1.2). Dispatch and combine are separate A2AV solves. Hierarchical N1 sends direct (the
-closed-form root does not relay), so under skew only its flat run can reach the bound; hierarchical
-combine + packed on N2 / N2t does not run and is not generated.
+and 1.2). Dispatch and combine are separate A2AV solves.
+
+Hierarchical on 1a, 2026-12-27 (laptop, 1-2 min per skewed case; all 18 pass `verify_ncclize`). Makespan
+over the fluid optimum (relaying allowed, no latency or epoch rounding: 10.74 / 15.11 / 18.42 ms for even /
+spread / packed on N1 and N2, 21.47 ms for all three on N2t), dispatch / combine:
+
+| load | N1 | N2 | N2t |
+|---|---|---|---|
+| even | 1.000 / 1.000 | 1.001 / 1.001 | 1.001 / 1.000 |
+| zipf 1.2 spread | 1.022 / 1.022 | 1.023 / 1.022 | 1.031 / 1.031 |
+| zipf 1.2 packed | 1.024 / 1.020 | 1.023 / 1.020 | 1.034 / 1.031 |
+
+Flat was 1.00-1.07x on the same cases, and its inputs were removed: none of its 12 skewed 1a schedules lowered to XML (the LP splits
+chunks into fractions ncclize refuses). Two fixes got hierarchical here: the N1 root is solved when direct
+sends miss the epoch bound (they took 1.7x and 3.4x), and hand-offs that do not fit under the first root
+epoch are spread over later ones (combine packed did not run at all; combine spread needed a doubled epoch).
 
 ### G7. W4: concurrent gradient sync as a union
 
