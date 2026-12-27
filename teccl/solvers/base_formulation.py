@@ -205,6 +205,31 @@ class BaseFormulation(ABC):
             if self.topology.capacity[i][j] > 0
         ]
 
+    def switch_uplink_links(self) -> List[Tuple[int, int]]:
+        """
+            The switch_ingress_links that do not go DOWN: a GPU into its first switch, and a switch
+            into a switch whose level (teccl/solvers/switch_levels.switch_levels: hops from the
+            nearest non-switch node) is no lower -- up, or sideways between peers. Flow on these is
+            flow sent up the network; the downward half of every route is free. On a leaf/spine
+            fabric gpu->leaf->gpu scores 1 and gpu->leaf->spine->leaf->gpu 2; on pod_tapered_256gpu
+            a delivery across pods scores 3 (host->RTSW->CTSW->ATSW) and one inside a rack 1.
+        """
+        from teccl.solvers.switch_levels import switch_levels
+        level = switch_levels(self.topology.capacity, self.topology.switch_indices)
+        return [(i, j) for (i, j) in self.switch_ingress_links() if level[j] >= level[i]]
+
+    TRAFFIC_TIERS = ("switch_chain", "uplink")
+
+    def traffic_tier(self, kind: str = None) -> Tuple[str, List[Tuple[int, int]]]:
+        """(name, links) of the LEXICOGRAPHIC traffic tier, by InstanceParams.traffic_tier (or
+        `kind`): every unit of flow on these links costs one."""
+        kind = kind or self.user_input.instance.traffic_tier
+        if kind == "switch_chain":
+            return kind, self.switch_ingress_links()
+        if kind == "uplink":
+            return kind, self.switch_uplink_links()
+        raise ValueError(f"InstanceParams.traffic_tier is {kind!r}; give 'switch_chain' or 'uplink'")
+
     def makespan_tier(self, met_fractions, earliest: int = 0) -> gp.LinExpr:
         """
             Tier 0 of ObjectiveType.LEXICOGRAPHIC: the collective's finish time, as an expression

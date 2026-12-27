@@ -1393,6 +1393,12 @@ class MILPFormulation(BaseFormulation):
         tier took the first zero-spine schedule it found, with 10x the coarse sends of the
         merged-tier one (1526 against 153, fan-out 4 against 25) and a flat finish 0.8% later.
 
+        InstanceParams.traffic_tier = "uplink" charges only the switch_ingress_links that do not go
+        down (switch_uplink_links): "don't send up the network unless you have to", with the
+        downward half of every route free. traffic_before_relay moves the traffic tier ahead of
+        host_relay, and compare_traffic_tiers solves the last tier with both objectives from one
+        start (lexicographic.compare_last_tier), to compare how fast each search closes.
+
         There is no latency half: the left shift (teccl/retime.py) re-times the schedule
         afterwards, and on SyCCL's 32-GPU ReduceScatter latency + hops ran to its 2 h cap at a
         30.6% gap while hops alone gave the same schedule (85 fine epochs, 256 coarse
@@ -1428,10 +1434,22 @@ class MILPFormulation(BaseFormulation):
             lambda k: (self.total_demand_sat[s][d][c][k] for s, d, c in demanded),
             earliest=self.makespan_earliest)
 
-        switch_chain = gp.LinExpr(0.0)
-        for (i, j) in self.switch_ingress_links():
-            for s, c, k in product(self.sources, self.chunks, self.epochs):
-                switch_chain.add(self.flow[s][i][j][c][k], 1.0)
+        def traffic_expr(links):
+            e = gp.LinExpr(0.0)
+            for (i, j) in links:
+                for s, c, k in product(self.sources, self.chunks, self.epochs):
+                    e.add(self.flow[s][i][j][c][k], 1.0)
+            return e
+
+        traffic_name, traffic_links = self.traffic_tier()
+        traffic = traffic_expr(traffic_links)
+        # InstanceParams.compare_traffic_tiers: the other traffic objectives, which
+        # lexicographic.compare_last_tier solves in the last tier's place (and logs, then drops).
+        self.traffic_alternatives = []
+        if instance.compare_traffic_tiers:
+            for kind in self.TRAFFIC_TIERS:
+                if kind != traffic_name:
+                    self.traffic_alternatives.append((kind, traffic_expr(self.traffic_tier(kind)[1])))
 
         tiers = [("makespan", makespan, instance.objective_makespan_rel_tol)]
         if instance.reduce_relay:
@@ -1443,8 +1461,14 @@ class MILPFormulation(BaseFormulation):
                     for s, c, k in product(self.sources, self.chunks, self.epochs):
                         if s != n:
                             relay.add(self.flow[s][n][j][c][k], 1.0)
+            # InstanceParams.traffic_before_relay: traffic, then relay among the traffic optima.
+            # objective_relay_rel_tol stays the slack host_relay leaves the tier below it, so it
+            # only applies with host_relay before traffic.
+            if instance.traffic_before_relay:
+                tiers += [(traffic_name, traffic, 0.0), ("host_relay", relay, 0.0)]
+                return tiers
             tiers.append(("host_relay", relay, instance.objective_relay_rel_tol))
-        tiers.append(("switch_chain", switch_chain, 0.0))
+        tiers.append((traffic_name, traffic, 0.0))
         return tiers
 
     def encode_problem(self, use_one_less_epoch: bool = False) -> int:
