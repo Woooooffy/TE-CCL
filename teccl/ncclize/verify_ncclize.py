@@ -26,15 +26,15 @@ import sys
 from lxml import etree as ET
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from teccl_ncclize import build_algorithm, fanin_chain_min_cnt, load_topology
+from teccl_ncclize import FANIN_POLICIES, build_algorithm, fanin_chain_min_cnt, load_topology
 import json
 
 
-def generate_xml(schedule_path, hierarchical=False, topology=None):
-    return generate(schedule_path, hierarchical, topology)[0]
+def generate_xml(schedule_path, hierarchical=False, topology=None, nvlink_order_window=0, fanin='auto'):
+    return generate(schedule_path, hierarchical, topology, nvlink_order_window, fanin)[0]
 
 
-def generate(schedule_path, hierarchical=False, topology=None):
+def generate(schedule_path, hierarchical=False, topology=None, nvlink_order_window=0, fanin='auto'):
     """(xml, algo, schedule): generate_xml's XML plus the taccl Algorithm it was lowered from and
     the schedule dict -- what check_layout needs to know a demand file's layout."""
     with open(schedule_path) as f:
@@ -68,7 +68,9 @@ def generate(schedule_path, hierarchical=False, topology=None):
         piece_rate=piece_rate,
         pacing_gates=pacing_gates,
         logging=False,
-        fanin_chain_min_cnt=fanin_chain_min_cnt(schedule),   # what the CLI emits by default
+        fanin_chain_min_cnt=fanin_chain_min_cnt(schedule, fanin),   # 'auto': the CLI's default
+        fanin_all_scratch=fanin == 'all-scratch',
+        nvlink_order_window=nvlink_order_window,
     )
     return xml, algo, schedule
 
@@ -76,17 +78,28 @@ def generate(schedule_path, hierarchical=False, topology=None):
 def check_depid_deps(root):
     """Every depid!=-1 must reference an existing <tb id=...> on the same
     <gpu>, and deps must reference a step s= value that actually exists in
-    that target tb. Returns a list of error strings (empty if all good)."""
+    that target tb. An NVLink ordering gate (nvdepid/nvdeps) must likewise name a
+    step of the same <gpu>, and both ends must be NVLink sends (no rate).
+    Returns a list of error strings (empty if all good)."""
     errors = []
     for gpu_elem in root.findall('gpu'):
         tbs_by_id = {}
         for tb_elem in gpu_elem.findall('tb'):
             tb_id = int(tb_elem.get('id'))
-            steps = {int(s.get('s')) for s in tb_elem.findall('step')}
+            steps = {int(s.get('s')): s for s in tb_elem.findall('step')}
             tbs_by_id[tb_id] = steps
 
         for tb_elem in gpu_elem.findall('tb'):
             for step_elem in tb_elem.findall('step'):
+                if 'nvdepid' in step_elem.attrib or 'nvdeps' in step_elem.attrib:
+                    named = tbs_by_id.get(int(step_elem.get('nvdepid', '-1')), {}).get(
+                        int(step_elem.get('nvdeps', '-1')))
+                    if named is None or any(st.get('type') not in ('s', 'rcs', 'rrs', 'rrcs')
+                                            or st.get('rate') for st in (step_elem, named)):
+                        errors.append(
+                            f'gpu={gpu_elem.get("id")} tb={tb_elem.get("id")} '
+                            f's={step_elem.get("s")}: nvdepid={step_elem.get("nvdepid")} '
+                            f'nvdeps={step_elem.get("nvdeps")} does not order two NVLink sends')
                 depid = int(step_elem.get('depid'))
                 deps = int(step_elem.get('deps'))
                 if depid == -1:
@@ -206,8 +219,10 @@ def _execute(root):
         for (gid, tid), (tb, sts) in steps.items():
             while ptr[(gid, tid)] < len(sts):
                 st = sts[ptr[(gid, tid)]]
-                dep = int(st.get('depid', '-1'))
+                dep, nvdep = int(st.get('depid', '-1')), int(st.get('nvdepid', '-1'))
                 if dep >= 0 and (gid, dep, int(st.get('deps'))) not in done:
+                    break
+                if nvdep >= 0 and (gid, nvdep, int(st.get('nvdeps'))) not in done:
                     break
                 kind, cnt = st.get('type'), int(st.get('cnt', '1'))
                 chan = tb.get('chan')
@@ -343,47 +358,65 @@ def check_layout(root, layout, rank_of, F, reducing=False):
 
 
 def check_write_races(root):
-    """Two steps of one GPU that write the same buffer slot (an `r`/`rrc`/`re` destination) must be
-    ordered: by their threadblock's order or by a chain of depid edges (through nops). Otherwise a
-    runtime may run them concurrently, which for `rrc`'s read-modify-write loses a contribution."""
+    """Two steps of one GPU that touch the same buffer slot, at least one of them writing it (an
+    `r`/`rrc`/`re` destination), must be ordered: by their threadblock's order or by a chain of
+    depid edges (through nops). Otherwise a runtime may run them concurrently, which for `rrc`'s
+    read-modify-write loses a contribution, and for a send or an `re` reads a slot before its data
+    is there or after the next partial is."""
     errors = []
     for g in root.findall('gpu'):
         gid = int(g.get('id'))
-        succ = collections.defaultdict(set)
-        writers = collections.defaultdict(list)
+        preds = {}
+        writers, readers = collections.defaultdict(list), collections.defaultdict(list)
         for tb in g.findall('tb'):
             tid = int(tb.get('id'))
-            sts = tb.findall('step')
-            for n, st in enumerate(sts):
+            prev = None
+            for st in tb.findall('step'):
                 node = (tid, int(st.get('s')))
-                if n:
-                    succ[(tid, int(sts[n - 1].get('s')))].add(node)
+                preds[node] = [prev] if prev is not None else []
+                prev = node
                 dep = int(st.get('depid', '-1'))
                 if dep >= 0:
-                    succ[(dep, int(st.get('deps')))].add(node)
-                if st.get('type') in ('r', 'rrc', 're'):
-                    for slot in _slots(st.get('dstbuf'), int(st.get('dstoff')),
-                                       int(st.get('cnt', '1'))):
+                    preds[node].append((dep, int(st.get('deps'))))
+                kind, cnt = st.get('type'), int(st.get('cnt', '1'))
+                if kind in ('r', 'rrc', 're'):
+                    for slot in _slots(st.get('dstbuf'), int(st.get('dstoff')), cnt):
                         writers[slot].append(node)
+                if kind in ('s', 'rrc', 're'):
+                    for slot in _slots(st.get('srcbuf'), int(st.get('srcoff')), cnt):
+                        readers[slot].append(node)
 
-        def reaches(a, b):
-            stack, seen = [a], set()
-            while stack:
-                x = stack.pop()
-                if x == b:
-                    return True
-                if x not in seen:
-                    seen.add(x)
-                    stack.extend(succ[x])
-            return False
+        # before[node]: a bitmask of the steps that have finished when node starts.
+        bit = {node: 1 << n for n, node in enumerate(preds)}
+        waiting = {node: sum(p in bit for p in ps) for node, ps in preds.items()}
+        succ = collections.defaultdict(list)
+        for node, ps in preds.items():
+            for p in ps:
+                succ[p].append(node)
+        before, ready = dict.fromkeys(preds, 0), [n for n, k in waiting.items() if not k]
+        placed = 0
+        while ready:
+            node = ready.pop()
+            placed += 1
+            for nxt in succ[node]:
+                before[nxt] |= before[node] | bit[node]
+                waiting[nxt] -= 1
+                if not waiting[nxt]:
+                    ready.append(nxt)
+        if placed != len(preds):
+            errors.append(f'gpu {gid}: its threadblock order and depid edges form a cycle')
+            continue
 
+        def report(slot, a, b, what):
+            if a[0] != b[0] and not (before[b] & bit[a] or before[a] & bit[b]):
+                errors.append(f'gpu {gid} {slot}: tb {a[0]} step {a[1]} and tb {b[0]} '
+                              f'step {b[1]} {what}, unordered')
         for slot, ws in writers.items():
-            for i in range(len(ws)):
-                for j in range(i + 1, len(ws)):
-                    a, b = ws[i], ws[j]
-                    if a[0] != b[0] and not (reaches(a, b) or reaches(b, a)):
-                        errors.append(f'gpu {gid} {slot}: tb {a[0]} step {a[1]} and tb {b[0]} '
-                                      f'step {b[1]} both write it, unordered')
+            for n, a in enumerate(ws):
+                for b in ws[n + 1:]:
+                    report(slot, a, b, 'both write it')
+                for b in readers[slot]:
+                    report(slot, a, b, 'write and read it')
     return errors
 
 
@@ -400,6 +433,10 @@ def main():
                     help='real fine Topology name, or a path to a `.topo` DSL file, for physical '
                          '(one-per-link) channel allocation, passed through to build_algorithm. '
                          'Omit for the flat example suite.')
+    p.add_argument('--nvlink-order-window', type=int, default=0,
+                    help='check the XML emitted with teccl_ncclize\'s option of this name')
+    p.add_argument('--fanin', choices=FANIN_POLICIES, default='auto',
+                    help='check the XML emitted with teccl_ncclize\'s option of this name')
     args = p.parse_args()
 
     schedules = args.schedules
@@ -412,7 +449,9 @@ def main():
         name = os.path.basename(schedule_path)
         try:
             xml_str, algo, schedule = generate(schedule_path, hierarchical=args.hierarchical,
-                                               topology=args.topology)
+                                               topology=args.topology,
+                                               nvlink_order_window=args.nvlink_order_window,
+                                               fanin=args.fanin)
         except Exception as e:
             print(f'[FAIL] {name}: exception during generation: {e}')
             failures += 1

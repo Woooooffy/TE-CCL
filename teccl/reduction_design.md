@@ -888,6 +888,128 @@ ordered after its predecessor is a write race). The SyCCL 16/32-GPU and ForestCo
 ReduceScatter schedules pass every check in all three policies. verify_ncclize's suite fails the
 same 2 of 34 as before.
 
+### 8.2.3 The order of a slot's reductions, and `--nvlink-order-window` (2026-12-27)
+
+**Reductions run in planned landing order.** The reductions of one slot run one at a time, and any
+order gives the same sum. The lowering loop met them by the step their send STARTS in. A network
+partial that starts first and lands last then ran first, and the NVLink partials that had landed long
+before waited for it, each holding a connection slot and its threadblock.
+`taccl_ncclize._order_reductions_by_landing` re-chains them by planned landing:
+- `build_algorithm` hands over the plan's times (`algo.step_starts`, `algo.flow_landings`). Without
+  them the old order stays.
+- Paced receives of one route sharing a window land one after another, so each is ranked at its own
+  share of the window. Ranking them all at its end was slower than the old order.
+- One order per GPU, a merge of the receiving threadblocks (whose own order is the sender's), because
+  a receive can cover several slots.
+- A relay's empty slot takes its first partial as a plain `r`, whichever that now is. If a multi-slot
+  receive would be first in one slot and not in another, the slot keeps the first partial it had.
+- Waits already implied by threadblock order or by another wait are dropped, which saves nops.
+
+This applies to both fan-in lowerings. Schedules that do not reduce are unchanged, byte for byte.
+
+**`--nvlink-order-window N`** (default 0, off) makes a GPU's NVLink send wait until the send N places
+before it in the planned order is done, across threadblocks. It needs per-flow rates: a send without
+one is an NVLink send. The gates have their own attributes, `nvdepid`/`nvdeps` (threadblock and step
+of a send on the same GPU, numbered as `depid`/`deps`):
+- Not `netdepid`: the executor's proxy enforces that one, and it never sees an NVLink send.
+- Not `depid`: that is a data dependency, which every run obeys. These gates order bandwidth only, so
+  a baseline must be able to run the same XML without them. They add no nop and mark no `hasdep`, so
+  the XML without the two attributes is the ungated one, byte for byte.
+- A runtime must support them; one that does not know them ignores them. The ns-3 simulator honors
+  them with `--nvlinkDeps=1` (off by default, and always off over UET). The executor does not read
+  them yet. It would treat them as a second `depid`, and must also publish the progress of the steps
+  they name, which may carry no `hasdep`.
+
+`_assert_gates_acyclic` now also follows connections between GPUs, including their two FIFO slots,
+and runs whenever either feature is active.
+
+**Simulated** (ns-3, 24 hetero W1 ReduceScatterV schedules, time over plan; `gpu` reduces at GPUs,
+`innet` in switches):
+
+| schedules | old order, mean / worst | landing order | landing order + window 8 |
+|---|---|---|---|
+| 12 `gpu` | +18.5% / +34.8% | +15.8% / +30.7% | +11.0% / +33.5% |
+| 12 `innet` | +7.6% / +22.8% | +9.4% / +20.6% | +9.5% / +19.2% |
+
+- Landing order alone is faster on 9 of 12 `gpu` schedules and slower on 6 of 12 `innet` ones, by up
+  to 6 points: nothing holds the NVLink sends to the plan the order was derived from.
+- Window 8 improves on landing order alone in 14 of 24, and is worse in 10 (case 2 a_n2t `gpu`:
+  +18.8% to +33.5%). Windows 1 and 2 doubled the time on case 1 a_n1.
+- These runs predate `nvdepid`, and in that simulator a send step still ended when it was posted. The
+  window column was measured with the same gates carried on `netdepid`. Rerun on `nvdepid`, window 8 is
+  +10.1% / +32.9% (`gpu`) and +7.8% / +18.5% (`innet`). Neither feature has been measured on hardware.
+
+Verified: reduction_ncclize_test [7] and [8]. The 42 hierarchical reducing schedules with a topology
+pass the structural, write-race and exactly-once checks in both fan-in lowerings and with window 8;
+the 24 flat W1 ones pass in both lowerings, and the 256-GPU pod's passes in the default one. The 24
+in the table also deliver correct data in the simulator, with and without the window.
+
+### 8.2.4 `--fanin all-scratch`: no receive ever waits (2026-12-27)
+
+Landing order (8.2.3) makes a chained `rrc` wait less often, but it still waits, holding its
+connection and threadblock: on case 1 a_n1 `gpu`, 15233 of 19281 receives have a wait. The older
+`--fanin scratch` does not remove this either. It only covers a further partial of the SAME step,
+and its `re` sits in the receiving threadblock, where it holds up the receives behind it.
+
+`all-scratch` (`taccl_ncclize._reduce_through_scratch`) rewrites the chained form:
+- The first partial of a slot lands in place, since it has nothing to wait for. Every other one is a
+  plain `r` into scratch of its own, with no dependency.
+- Local threadblocks (`send="-1" recv="-1"`, channel 0) sum the copies. A run of slots that takes the
+  same partials between two reads is one group of `re`, waiting for all of them. The whole wait sits
+  on the first `re`, so the executor fuses the group into one step (up to 16 sources).
+- Groups run in the planned landing order of their last partial, spread over 8 local threadblocks
+  per GPU, more if one would exceed 192 steps. A send waits for the sum it reads.
+
+It is opt-in, and the other policies' XML is unchanged. The network transfers are the same ones.
+
+**Cost.** Scratch of 0.56-0.93 times a GPU's input buffer on the 24 W1 schedules, and every summed
+byte is written and read once more. On the V100 testbed the older scratch + `re` cost ReduceScatter
+10-17% (8.2.2); fusing should lower that, but it has not been measured.
+
+**Simulated** (as in 8.2.3, time over plan, mean / worst; the simulator charges nothing for `re`):
+
+| schedules | landing order | landing order + window 8 | all-scratch | all-scratch + window 8 |
+|---|---|---|---|---|
+| 12 `gpu` | +15.8% / +30.7% | +11.0% / +33.5% | +9.4% / +24.4% | +5.0% / +9.7% |
+| 12 `innet` | +9.4% / +20.6% | +9.5% / +19.2% | +8.2% / +20.7% | +4.2% / +6.5% |
+
+- All-scratch alone is not a safe win: it is slower than landing order on 8 of 24, by up to 6 points.
+- With window 8 no schedule is more than 9.7% over plan. The window's worst case in
+  8.2.3 (case 2 a_n2t `gpu`, +33.5%) is +7.5% here. A likely reason, not traced: with chains, a gated
+  send can also be held by a reduction that waits.
+- As in 8.2.3, the window was simulated on `netdepid`. The simulator now ends an NVLink send step when
+  its bytes are on the link, which is what `nvdepid` waits for. Rerun that way, all-scratch + window 8
+  is +4.6% / +10.0% (`gpu`) and +4.8% / +8.9% (`innet`); the runs without a window did not move.
+- The window helps on average, not everywhere: 7 of those 24 are slower with it, by up to 1.8%. At
+  1/64 of the size it is much worse, a median 2.25 times the time without it.
+- In the executor no send step waits for a completion: it returns after its own stores, a
+  `fence.acq_rel.sys` and the tail store. For a network peer those stores fill a LOCAL buffer, so the
+  step ends before the NIC has sent anything. For an NVLink peer they go into the peer's memory over
+  the link, so the step should take about as long as the transfer. The fence orders the data before
+  the step's flag; that it also holds the thread until the last bytes have arrived is likely but not
+  documented, and neither has been measured. Between Ampere GPUs the receiver pulls by default
+  (`NCCL_P2P_READ_ENABLE`), and gating the send does not order the link.
+
+**Which window.** All-scratch, time over plan, on 10 of the 24 schedules (case 1 a_n1, b_n2, c_n2t and
+case 2 a_n1, a_n2t, each `gpu` and `innet`), run on `nvdepid`:
+
+| window | none | 1 | 2 | 4 | 8 | 16 | 32 |
+|---|---|---|---|---|---|---|---|
+| mean | +10.3% | +8.9% | +6.9% | +4.8% | +5.0% | +7.4% | +9.3% |
+| worst | +24.4% | +24.1% | +27.3% | +9.0% | +8.9% | +14.0% | +19.6% |
+| 1/64 of the size, median time relative to none | 1.00 | 3.19 | 3.18 | 2.64 | 2.10 | 1.46 | 1.20 |
+
+- 4 and 8 are equally good. The best value differs by schedule, from none to 8; the best of
+  none/1/2/4/8 for each one averages +3.7%.
+- Gating by planned time, as `netdepid` does (wait for the latest NVLink send planned to land by this
+  one's start), gives exactly the window 1 XML on all 10. In the three plans inspected, a GPU never has
+  two NVLink sends at once.
+
+**Checks.** `check_write_races` now also requires every read of a slot (`s`, `rrc`, `re`) to be
+ordered against every write of it: a sum that did not wait for its partial went unnoticed before.
+Verified: reduction_ncclize_test [9]; 66 reducing schedules pass every check, as do the 24 hierarchical
+W1 ones with window 8; those 24 deliver correct data in the simulator with and without the window.
+
 ### 8.3 In-switch reduction lowering (multi-leg records)
 
 Designed now; implemented when a runtime or simulator exists.

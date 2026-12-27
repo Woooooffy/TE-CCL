@@ -1,6 +1,7 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT License.
 
+import heapq
 from lxml import etree as ET
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field, replace
@@ -84,6 +85,9 @@ class _Op:
     # be posted. Emitted as netdepid/netdeps, a separate axis from depends/depid/deps
     # -- see _realize_pacing_gates. None means this send is ungated.
     net_dep: object = None
+    # NVLink ordering gate: the send op, on this GPU, that must be done before this NVLink send
+    # may start. Emitted as nvdepid/nvdeps (_order_unpaced_sends). None means ungated.
+    nv_dep: object = None
     # EXPERIMENTAL remote pacing gate (P4): (producer_recv_op, ordinal). This send waits
     # for the `ordinal`-th notification from producer_recv_op.gpu, emitted as
     # remotedep (the remote GPU) / remotedeps (the ordinal). The op is kept, not just the
@@ -93,12 +97,24 @@ class _Op:
     # remotenotify list. Each entry is one waiter GPU; the ordinal it sees is this op's
     # position among all notifications this GPU sends to that waiter.
     remote_notify: list = field(default_factory=list)
+    # Planned landing of this op's transfer, in the schedule's epochs (the last of its chunks'),
+    # when the caller supplied it (algorithm.flow_landings). Not emitted: it orders the reductions
+    # of a slot and the --nvlink-order-window gates. None means "not known".
+    landing: float = None
 
     def __eq__(self, other):
         return self is other
 
     def __hash__(self):
         return id(self)
+
+@dataclass(eq=False)
+class _Reduction:
+    """One reception folded into an accumulator, for _order_reductions_by_landing."""
+    recv: _Op            # the op that receives the partial
+    cells: list          # the (gpu, buffer, offset) slots it is folded into
+    plain_src: tuple     # the (src_buffer, src_offset) fields it carries as a plain `r`
+    sends: list          # the send op(s) whose bytes it receives
 
 # Poor hack
 is_reduce = False
@@ -781,21 +797,396 @@ def _number_remote_notifications(remote_pairs):
               f'wrong notification.', file=sys.stderr)
 
 
+# Transfers a connection holds before its sender waits for the receiver to take one (MSCCL's FIFO).
+_FIFO_SLOTS = 2
+
+
+def _local_ancestors(gpu):
+    """(ancestors, bit) over one GPU's ops: ancestors[op] is a bitmask of the ops that have
+    finished before op may start, by threadblock order and `depends`; bit[op] is op's own bit."""
+    preds = {}
+    for tb in gpu.threadblocks:
+        prev = None
+        for op in tb.steps:
+            preds[op] = list(op.depends) + ([prev] if prev is not None else [])
+            prev = op
+    succ = defaultdict(list)
+    missing = {}
+    for op, before in preds.items():
+        missing[op] = len(before)
+        for b in before:
+            succ[b].append(op)
+    ready = [op for op, n in missing.items() if n == 0]
+    ancestors, bit = {}, {}
+    while ready:
+        op = ready.pop()
+        bit[op] = 1 << len(bit)
+        mask = 0
+        for b in preds[op]:
+            mask |= ancestors[b] | bit[b]
+        ancestors[op] = mask
+        for nxt in succ[op]:
+            missing[nxt] -= 1
+            if missing[nxt] == 0:
+                ready.append(nxt)
+    if len(ancestors) != len(preds):
+        stuck = next(op for op in preds if op not in ancestors)
+        raise ValueError(f'the dependencies of gpu {stuck.gpu} form a cycle')
+    return ancestors, bit
+
+
+def _drop_implied_depends(gpu):
+    """Drop every dependency that the threadblock's order or another dependency already implies:
+    each one beyond the first costs a nop step."""
+    ancestors, bit = _local_ancestors(gpu)
+    for tb in gpu.threadblocks:
+        prev = None
+        for op in tb.steps:
+            others = op.depends + ([prev] if prev is not None else [])
+            op.depends = [d for d in op.depends if d is not prev and
+                          not any(ancestors[o] & bit[d] for o in others)]
+            prev = op
+
+
+def _reduction_landings(tb, starts):
+    """{recv op: planned landing} for one receiving threadblock.
+
+    Paced receives of one route in one step share a window but not a landing: the connection
+    carries them one after another at the group's total rate (_widen_rates_for_tb_serialization),
+    so each lands when the bytes up to and including its own have. Ranking them all at the
+    window's end instead puts every NVLink partial of that window in front of all of them."""
+    landing, groups = {}, defaultdict(list)
+    for op in tb.steps:
+        if op.is_send or op.landing is None:
+            continue
+        landing[op] = op.landing
+        if op.piece_rate is not None:
+            groups[(op.step, op.path_key, op.landing)].append(op)
+    for (step, _path, end), ops in groups.items():
+        total, done = sum(op.cnt for op in ops), 0
+        for op in ops:
+            done += op.cnt
+            landing[op] = starts[step] + (end - starts[step]) * done / total
+    return landing
+
+
+def _order_reductions_by_landing(gpus, reductions, history, empty_cells, starts):
+    """Re-chain the reductions of every accumulator slot in the order their partials are PLANNED
+    to land.
+
+    The reductions of a slot must run one at a time, in some order; any order gives the same sum.
+    The lowering loop meets them by the step their SEND starts in, which is the wrong order to run
+    them in: a slow network partial that starts first and lands last would come first, and every
+    NVLink partial of the slot that landed long before would wait for it -- holding its connection
+    slot and its whole threadblock, and with them the partials of other shards queued behind
+    (teccl/reduction_design.md, section 8.2.3). In landing order a reduction only ever waits for
+    one that was due earlier.
+
+    `reductions` maps each op that writes an accumulator (`r`, `rrc`, or the `re` of a scratch
+    fan-in) to its _Reduction; `history` maps each slot to its [writes, reads] segments, a new
+    segment starting with the first write after a read; `empty_cells` are the slots that hold
+    nothing until a partial arrives (a relay's). Rewrites the `depends` of every op in `history`,
+    so it runs before pacing gates add theirs.
+
+    One order is chosen per GPU, not per slot, because one receive can cover several slots and two
+    slots ordered oppositely would deadlock. It is a merge of the receiving threadblocks (whose
+    own order is fixed: it is the sender's), always taking the earliest landing at their heads.
+    """
+    cells_of = defaultdict(list)
+    for cell in history:
+        cells_of[cell[0]].append(cell)
+    for rank, cells in cells_of.items():
+        gpu = gpus[rank]
+        landing, key, preds = {}, {}, defaultdict(list)
+        for tb in gpu.threadblocks:
+            landing.update(_reduction_landings(tb, starts))
+            prev = None
+            for i, op in enumerate(tb.steps):
+                if op not in reductions:
+                    continue
+                recv = reductions[op].recv
+                key[op] = (landing[recv], starts[recv.step], tb.rbid, i)
+                if prev is not None:
+                    preds[op].append(prev)
+                prev = op
+        first_built = {}
+        for cell in cells:
+            segments = history[cell]
+            for (before, _), (after, _) in zip(segments, segments[1:]):
+                for op in after:
+                    preds[op].extend(before)
+            if cell in empty_cells:
+                first_built[cell] = segments[0][0][0]
+
+        # An empty slot's first partial is a plain `r`, the rest `rrc`. A receive is one or the
+        # other for ALL its slots, and an `re` cannot be first; where the new order would ask for
+        # that, keep the slot's first partial as the lowering loop had it, and merge again.
+        pinned = set()
+        while True:
+            waits = {op: list(preds[op]) for op in key}
+            for cell in pinned:
+                for op in history[cell][0][0]:
+                    if op is not first_built[cell]:
+                        waits[op].append(first_built[cell])
+            position = _merge_by_key(key, waits)
+            for cell in cells:
+                for writes, _reads in history[cell]:
+                    writes.sort(key=position.__getitem__)
+            leads = {op: [cell in empty_cells and history[cell][0][0][0] is op
+                          for cell in reductions[op].cells] for op in key}
+            clash = {cell for op, lead in leads.items()
+                     if any(lead) and (op.op_type == 're' or not all(lead))
+                     for cell in reductions[op].cells if cell in empty_cells}
+            if clash <= pinned:
+                assert not clash, 'the order the lowering loop built has a valid first partial'
+                break
+            pinned |= clash
+        for op, lead in leads.items():
+            if op.op_type == 're':
+                continue
+            if any(lead):
+                op.op_type = 'r'
+                op.src_buffer, op.src_offset = reductions[op].plain_src
+            else:
+                op.op_type = 'rrc'
+                op.src_buffer, op.src_offset = op.dst_buffer, op.dst_offset
+
+        depends = defaultdict(dict)     # insertion-ordered sets: see the lowering loop
+        for cell in cells:
+            before = []
+            for writes, reads in history[cell]:
+                for op in writes:
+                    depends[op].update(dict.fromkeys(before))
+                    before = [op]
+                for op in reads:
+                    depends[op].update(dict.fromkeys(before))
+                before = reads or before
+        for op, deps in depends.items():
+            own = [reductions[op].recv] if op.op_type == 're' else []
+            op.depends = own + list(deps)
+        _drop_implied_depends(gpu)
+
+
+# Reductions the executor fuses into one step (MSCCL_MAX_REDUCE_FUSION).
+_MAX_FUSED_REDUCTIONS = 16
+# Local threadblocks per GPU for _reduce_through_scratch, and the steps one may hold before more are
+# opened (the executor takes 256 per threadblock).
+_LOCAL_THREADBLOCKS = 8
+_LOCAL_THREADBLOCK_STEPS = 192
+
+
+def _reduce_through_scratch(gpus, reductions, history, starts):
+    """Rewrite every reduction so that NO receive ever waits, neither for another reduction nor for
+    a send that still reads the slot.
+
+    A chained `rrc` waits for its slot's previous reduction while holding its connection and its
+    threadblock (_order_reductions_by_landing makes the wait rarer, not impossible). Here the first
+    partial of a slot still lands in it, since it has nothing to wait for; every other one is a plain
+    `r` into scratch of its own. Local threadblocks (send = recv = -1) then add the scratch copies up:
+    one group of `re` per run of slots that takes the same partials between two reads, waiting for
+    all of them. The executor fuses such a group into one step, which reads and writes the
+    accumulator once.
+
+    Groups run in the order their last partial is planned to land. They are spread over several
+    threadblocks so that a late partial delays few sums besides its own.
+
+    Takes the lowering loop's chained form (every reduction its own receive), with the arguments of
+    _order_reductions_by_landing; `starts` None means the plan's times are unknown and orders by
+    step. Rewrites the `depends` of every op in `history`.
+    """
+    cells_of = defaultdict(list)
+    for cell in history:
+        cells_of[cell[0]].append(cell)
+    for rank, cells in sorted(cells_of.items()):
+        gpu = gpus[rank]
+        rank_of = {}                   # op -> (planned landing, step, threadblock, position)
+        for tb in gpu.threadblocks:
+            landing = _reduction_landings(tb, starts) if starts is not None else {}
+            for i, op in enumerate(tb.steps):
+                if op in reductions:
+                    assert op.op_type in ('r', 'rrc'), 'expects the chained form'
+                    rank_of[op] = (landing.get(op, op.step + 1), op.step, tb.rbid, i)
+
+        # The partials that land in place: first in every slot they cover, nothing read before.
+        first = {}
+        for cell in cells:
+            writes = history[cell][0][0]
+            if writes:
+                first[cell] = writes[0]
+        in_place = {op for op in rank_of if all(first.get(c) is op for c in reductions[op].cells)}
+        assert all(op in in_place for op in rank_of if op.op_type == 'r'), \
+            "a relay's empty slot takes its first partial in place"
+
+        scratch = {}                   # op -> offset of its scratch copy
+        size = gpu.scratch_size()
+        for op in sorted(rank_of, key=rank_of.get):
+            op.depends = []
+            if op in in_place:
+                continue
+            scratch[op] = size
+            for i in range(op.cnt):
+                gpu.scratch[('partial', size + i)] = size + i
+            size += op.cnt
+            op.op_type = 'r'
+            op.src_buffer, op.src_offset = reductions[op].plain_src
+            op.dst_buffer, op.dst_offset = 's', scratch[op]
+            for send in reductions[op].sends:
+                send.dst_buffer, send.dst_offset = op.dst_buffer, op.dst_offset
+
+        # One group per run of adjacent slots with the same partials and the same reads before them.
+        groups, run_of = [], {}        # [partials, waits, first cell, cnt]; its key -> index
+        cell_groups = {}               # (cell, segment) -> index into groups
+        for cell in sorted(cells):
+            _rank, buf, off = cell
+            before = []
+            for n, (writes, reads) in enumerate(history[cell]):
+                partials = sorted((op for op in writes if op not in in_place), key=rank_of.get)
+                if partials:
+                    waits = before + [op for op in writes if op in in_place]
+                    key = (buf, off, n, tuple(map(id, partials)), tuple(map(id, waits)))
+                    if key in run_of:
+                        at = run_of.pop(key)
+                        groups[at][3] += 1
+                    else:
+                        at = len(groups)
+                        groups.append([partials, waits, cell, 1])
+                    run_of[key[0], off + 1, *key[2:]] = at
+                    cell_groups[cell, n] = at
+                before = reads
+
+        # A group reads each scratch copy at its own slots' share of it.
+        def share(op, cell):
+            return scratch[op] + cell[2] - reductions[op].cells[0][2]
+        ready = [(max(rank_of[op] for op in partials), n)
+                 for n, (partials, _w, _c, _n) in enumerate(groups)]
+        steps = sum(2 * len(partials) + len(waits) for partials, waits, _c, _n in groups)
+        local = [_Threadblock(channel=0, rbid=len(gpu.threadblocks) + i) for i in range(
+            min(len(groups), max(_LOCAL_THREADBLOCKS, -(-steps // _LOCAL_THREADBLOCK_STEPS))))]
+        load = [0] * len(local)
+        last = {}                      # group -> its last `re`
+        for _ready, at in sorted(ready):
+            partials, waits, cell, cnt = groups[at]
+            t = load.index(min(load))
+            tb = local[t]
+            load[t] += 2 * len(partials) + len(waits)
+            step = max([op.step for op in partials] + [op.step for op in tb.steps[-1:]])
+            for i in range(0, len(partials), _MAX_FUSED_REDUCTIONS):
+                batch = partials[i:i + _MAX_FUSED_REDUCTIONS]
+                for j, op in enumerate(batch):
+                    # The whole wait sits on the first `re`: a later one that waited would start a
+                    # step of its own in the executor.
+                    add = _Op(rank, None, step, False, 're', 's', share(op, cell), cell[1], cell[2],
+                              cnt, [] if j else batch + (waits if i == 0 else []))
+                    add.block_rbid = tb.rbid
+                    tb.steps.append(add)
+            last[at] = tb.steps[-1]
+        gpu.threadblocks.extend(local)
+
+        # A read waits for the sum it reads.
+        depends = defaultdict(dict)    # insertion-ordered sets: see the lowering loop
+        for cell in cells:
+            done = []
+            for n, (writes, reads) in enumerate(history[cell]):
+                if (cell, n) in cell_groups:
+                    done = [last[cell_groups[cell, n]]]
+                elif writes:
+                    done = list(writes)
+                for op in reads:
+                    depends[op].update(dict.fromkeys(done))
+        for op, deps in depends.items():
+            op.depends = list(deps)
+        _drop_implied_depends(gpu)
+        for tb in local:
+            for before, op in zip([None] + tb.steps, tb.steps):
+                same = before is not None and (before.dst_buffer, before.dst_offset) == \
+                    (op.dst_buffer, op.dst_offset)
+                assert op.depends or same, 'a sum lost the wait for its partials'
+
+
+def _merge_by_key(key, waits):
+    """{op: position} of the order that respects `waits` (op -> ops before it) and otherwise takes
+    the smallest key first."""
+    succ, missing = defaultdict(list), {}
+    for op, before in waits.items():
+        missing[op] = len(before)
+        for b in before:
+            succ[b].append(op)
+    by_key = {k: op for op, k in key.items()}
+    heap = [key[op] for op, n in missing.items() if n == 0]
+    heapq.heapify(heap)
+    position = {}
+    while heap:
+        op = by_key[heapq.heappop(heap)]
+        position[op] = len(position)
+        for nxt in succ[op]:
+            missing[nxt] -= 1
+            if missing[nxt] == 0:
+                heapq.heappush(heap, key[nxt])
+    assert len(position) == len(key), 'contradictory order constraints between reductions'
+    return position
+
+
+def _order_unpaced_sends(gpus, window):
+    """Hold each GPU's NVLink sends to their planned order, loosely: the n-th waits until the
+    (n - window)-th is done. Returns the number of gates added.
+
+    An unpaced send (piece_rate None: an intra-node hop, which the solve ordered but did not pace)
+    has nothing but its data to hold it back, so the threadblocks of one GPU push onto its NVLink
+    port at once and a late-planned send can take bandwidth from one the plan needs now. The gate
+    is `nv_dep`, emitted as nvdepid/nvdeps. It is not a netdep, which the network proxy enforces and
+    which never sees an NVLink send. It is not a depid either: that is a data dependency, which every
+    runtime obeys, and this one orders bandwidth only, so a runtime must be able to run the same XML
+    without it. So it adds no nop and marks no `hasdep`: without its two attributes the XML is the
+    ungated one.
+
+    The planned order is by start, then landing; within a threadblock its own order rules. A gate
+    is left out when both sends share a threadblock or the wait is already implied. The window
+    trades keeping the order against waiting: with 1, a send that is late holds back every later
+    one, even where the plan has one send at a time (reduction_design.md 8.2.4).
+    """
+    added = 0
+    for gpu in gpus.values():
+        sends = []
+        for tb in gpu.threadblocks:
+            step, latest = None, None
+            for i, op in enumerate(tb.steps):
+                if not op.is_send or op.piece_rate is not None:
+                    continue
+                landing = op.step + 1 if op.landing is None else op.landing
+                latest = landing if op.step != step else max(latest, landing)
+                step = op.step
+                sends.append(((op.step, latest, tb.rbid, i), op))
+        if len(sends) <= window:
+            continue
+        sends = [op for _key, op in sorted(sends, key=lambda x: x[0])]
+        ancestors, bit = _local_ancestors(gpu)
+        for producer, op in zip(sends, sends[window:]):
+            if producer.block_rbid != op.block_rbid and not ancestors[op] & bit[producer]:
+                op.nv_dep = producer
+                added += 1
+    return added
+
+
 def _assert_gates_acyclic(gpus):
     """Reject a gate set that would deadlock, at generation time rather than on the cluster.
 
-    The gate is the only construct here that can deadlock, and one check covers it. Build the
-    graph over ops with edges meaning "must happen first" -- threadblock program order, data
-    dependencies, and gates -- and look for a cycle. Program-order edges supply the reach, so no
+    Three constructs here can deadlock -- pacing gates, the order chosen for a slot's reductions,
+    and the NVLink send order -- and one check covers them. Build the graph over ops with edges
+    meaning "must happen first" -- threadblock program order, data dependencies, gates, and the
+    connections between GPUs -- and look for a cycle. Program-order edges supply the reach, so no
     quantifiers over step ranges are needed: the classic failure is a gate A.1 -> B.0 crossed with
     a data dependency B.1 -> A.0, which closes through the two threadblocks' program order.
 
-    All three gate carriers are covered: a send-sourced gate is read off ``net_dep``, a
+    All the gate carriers are covered: a send-sourced gate is read off ``net_dep``, an NVLink
+    ordering gate off ``nv_dep``, a
     recv-sourced one is already indistinguishable from a data dependency here because it IS one
     on the wire (see _realize_pacing_gates) and arrives through ``depends``, and a remote one is
     followed through ``remote_dep``. The remote gate is the only edge here that crosses GPUs on
     its own (the others do so only through the send/recv pairing implied by the schedule), which
     is exactly why it is the one that most needs this check.
+
+    A connection adds two edges: its n-th receive follows its n-th send, and its n-th send follows
+    receive n - _FIFO_SLOTS, which frees the slot the send writes into.
 
     A within-pass check is sufficient because every runtime edge points forward across passes:
     data dependencies compare the same loop iteration, gates carry a per-pass target, and program
@@ -805,20 +1196,35 @@ def _assert_gates_acyclic(gpus):
     """
     succ = defaultdict(list)
     nodes = []
+    sent, received = defaultdict(list), defaultdict(list)   # (src, dst, channel) -> its ops
     for gpu in gpus.values():
         for tb in gpu.threadblocks:
             prev = None
             for op in tb.ops:
                 nodes.append(op)
+                if op.op_type not in ('nop', 're'):
+                    for peer in op.peer if isinstance(op.peer, tuple) else (op.peer,):
+                        if op.is_send:
+                            sent[(op.gpu, peer, tb.channel)].append(op)
+                        else:
+                            received[(peer, op.gpu, tb.channel)].append(op)
                 if prev is not None:
                     succ[prev].append(op)          # program order
                 for dep in op.depends:
                     succ[dep].append(op)           # data dependency
                 if op.net_dep is not None:
                     succ[op.net_dep].append(op)    # pacing gate
+                if op.nv_dep is not None:
+                    succ[op.nv_dep].append(op)     # NVLink ordering gate
                 if op.remote_dep is not None:
                     succ[op.remote_dep[0]].append(op)   # remote pacing gate (cross-GPU)
                 prev = op
+    for connection, sends in sent.items():
+        recvs = received[connection]
+        for n, (send, recv) in enumerate(zip(sends, recvs)):
+            succ[send].append(recv)
+            if n >= _FIFO_SLOTS:
+                succ[recvs[n - _FIFO_SLOTS]].append(send)
 
     WHITE, GREY, BLACK = 0, 1, 2
     colour = {op: WHITE for op in nodes}
@@ -834,8 +1240,8 @@ def _assert_gates_acyclic(gpus):
                 if colour[nxt] == GREY:
                     cycle = path[path.index(nxt):] + [nxt]
                     raise ValueError(
-                        'send-pacing gates would deadlock: cycle over threadblock program '
-                        'order, data dependencies, gates and remote gates: ' +
+                        'the schedule would deadlock: cycle over threadblock program order, data '
+                        'dependencies, connections, gates and remote gates: ' +
                         ' -> '.join(f'gpu{o.gpu}/tb{o.block_rbid}/step{o.step}({o.op_type})'
                                     for o in cycle))
                 if colour[nxt] == WHITE:
@@ -849,7 +1255,7 @@ def _assert_gates_acyclic(gpus):
                 path.pop()
 
 
-def ncclize(algorithm, remap_scratch = None, channel_policy=ChannelPolicy.MatchTopology, pretty_print = True, old_format=False, use_scratch=False, merge_contiguous=True, instances=1, scale_remote=1, combine_contig=False, aid_IB_contig=False, prefix="", logging=False, flow_path_keys=None, flow_manifest=None, piece_rate=None, send_epoch_manifest=None, pacing_gates=None, max_channels=32, fanin_chain_min_cnt=None, max_tbs_per_channel=None, max_steps_per_tb=None):
+def ncclize(algorithm, remap_scratch = None, channel_policy=ChannelPolicy.MatchTopology, pretty_print = True, old_format=False, use_scratch=False, merge_contiguous=True, instances=1, scale_remote=1, combine_contig=False, aid_IB_contig=False, prefix="", logging=False, flow_path_keys=None, flow_manifest=None, piece_rate=None, send_epoch_manifest=None, pacing_gates=None, max_channels=32, fanin_chain_min_cnt=None, max_tbs_per_channel=None, max_steps_per_tb=None, nvlink_order_window=0, fanin_all_scratch=False):
     '''
     Generate the XML format used by the NCCL SCCL backend.
 
@@ -883,6 +1289,15 @@ def ncclize(algorithm, remap_scratch = None, channel_policy=ChannelPolicy.MatchT
     max_steps_per_tb spreads a route over enough channels, while free ids last, that none of its
     threadblocks holds more than that many operations (the chain a threadblock runs in order bounds a
     small collective's time). None keeps one channel per link, as before.
+
+    nvlink_order_window, when positive, holds each GPU's unpaced (NVLink) sends to their planned order: a send
+    waits through nvdepid/nvdeps for the one that many places before it; see _order_unpaced_sends(). It needs a
+    per-flow piece_rate, which is what tells an NVLink send from a network one. 0 adds nothing.
+
+    algorithm.flow_landings, (step_idx, addr, src, dst) -> the epoch the flow has landed by, and
+    algorithm.step_starts, the epoch each step starts in, are the plan's times (teccl_ncclize.build_algorithm sets
+    them). With them the reductions of a slot run in planned landing order (_order_reductions_by_landing);
+    without them, in the order of their sends' steps.
 
     piece_rate is the physical transmission rate (GB/s) of ONE piece; an op of cnt pieces emits cnt * piece_rate.
     It may be a scalar (pace every op identically -- the flat, single-level case) or a dict keyed like
@@ -1110,7 +1525,13 @@ def ncclize(algorithm, remap_scratch = None, channel_policy=ChannelPolicy.MatchT
     # an rrc would add the arrival to uninitialised memory. Later receptions reduce into it as
     # usual. `initialized` holds the slots that have a value: inputs, copy-seeded outputs, and
     # every slot a reception has written so far.
+    #
+    # Both lowerings run the reductions of a slot in the order this loop meets them, by the step
+    # their send starts in. When the planned landings are known, _order_reductions_by_landing
+    # re-orders them below; `reductions`, `history` and `empty_cells` are what it needs.
     reducing = getattr(algorithm.collective, 'is_combining', False)
+    landings = getattr(algorithm, 'flow_landings', None)
+    reductions, history, empty_cells = {}, defaultdict(list), set()
     initialized = set()
     if reducing:
         for rank, gpu in gpus.items():
@@ -1165,6 +1586,15 @@ def ncclize(algorithm, remap_scratch = None, channel_policy=ChannelPolicy.MatchT
                         f"path {path_key}) carry different rates {sorted(vals, key=str)}; "
                         f"a merged op can only emit a single rate")
                     group_rate[(src, dst, path_key)] = vals.pop()
+        # ((src, dst, path_key), receiving slot) -> planned landing of the chunk it receives
+        slot_landing = {}
+        if landings is not None and len(step.sends[0]) == 3:
+            for route, addrs in grouped_sends.items():
+                for addr in addrs:
+                    for s_ in route[0] if isinstance(route[0], tuple) else (route[0],):
+                        for r in route[1] if isinstance(route[1], tuple) else (route[1],):
+                            slot_landing[route, (r, *get_buffer_and_offset(gpus[r], addr))] = \
+                                landings[(step_idx, addr, s_, r)]
 
         # Combine sends into intervals and create multiple instances if necessary
         sends = []
@@ -1293,7 +1723,8 @@ def ncclize(algorithm, remap_scratch = None, channel_policy=ChannelPolicy.MatchT
                         # the sender's and mean nothing; here they would overwrite the running sum.)
                         recv_op = _Op(receiver, recv_peer, step_idx, False, 'rrc', r_buf, r_off, r_buf, r_off, cnt, recv_depends)
                         writer = recv_op
-                    elif fanin_chain_min_cnt is not None and cnt >= fanin_chain_min_cnt:
+                    elif fanin_all_scratch or (
+                            fanin_chain_min_cnt is not None and cnt >= fanin_chain_min_cnt):
                         # Chained: dst = dst + arrival, after the previous reduction of the slot.
                         recv_op = _Op(receiver, recv_peer, step_idx, False, 'rrc', r_buf, r_off, r_buf, r_off, cnt,
                                       list(dict.fromkeys(recv_depends + prior)))
@@ -1315,6 +1746,12 @@ def ncclize(algorithm, remap_scratch = None, channel_policy=ChannelPolicy.MatchT
                         local_ops.append(writer)
                     for k in write_keys:
                         step_reductions[k].append(writer)
+                        if not history[k] or history[k][-1][1]:
+                            history[k].append(([], []))
+                        history[k][-1][0].append(writer)
+                    if writer.op_type == 'r':
+                        empty_cells.update(write_keys)
+                    reductions[writer] = _Reduction(recv_op, write_keys, (src_buf, src_off), send_ops)
                     recv_ops.append(recv_op)
                     writes.append((write_keys, writer))
                     continue
@@ -1339,6 +1776,13 @@ def ncclize(algorithm, remap_scratch = None, channel_policy=ChannelPolicy.MatchT
             for op in (*send_ops, *recv_ops):
                 op.path_key = path_key
                 op.piece_rate = rate
+            if slot_landing:
+                for (receiver, (r_buf, r_off)), recv_op in zip(targets, recv_ops):
+                    recv_op.landing = max(
+                        slot_landing[(src, dst, path_key), (receiver, r_buf, (r_off + i) // instances)]
+                        for i in range(cnt))
+                for op in send_ops:
+                    op.landing = max(recv_op.landing for recv_op in recv_ops)
             # A local reduction rides its receive's threadblock (same peer, same route, hence the
             # same channel), unpaced: it moves no bytes on a link.
             for op in local_ops:
@@ -1430,6 +1874,10 @@ def ncclize(algorithm, remap_scratch = None, channel_policy=ChannelPolicy.MatchT
                 for k in read_keys:
                     if k[0] == send_op.gpu:
                         new_readers[k].append(send_op)
+                        if reducing:
+                            if not history[k]:
+                                history[k].append(([], []))
+                            history[k][-1][1].append(send_op)
         # Writes cut the dependency to both previous writes and reads
         for key, deps in new_writers.items():
             if key in new_readers:
@@ -1594,6 +2042,16 @@ def ncclize(algorithm, remap_scratch = None, channel_policy=ChannelPolicy.MatchT
 
     _widen_rates_for_tb_serialization(gpus)
 
+    # Before the pacing gates: it rewrites the data dependencies, and they add to them.
+    reordered = bool(reductions) and (fanin_all_scratch or landings is not None)
+    if reordered and fanin_all_scratch:
+        if instances > 1:
+            raise NotImplementedError('fanin_all_scratch with instances > 1')
+        _reduce_through_scratch(gpus, reductions, history,
+                                algorithm.step_starts if landings is not None else None)
+    elif reordered:
+        _order_reductions_by_landing(gpus, reductions, history, empty_cells, algorithm.step_starts)
+
     # Realize the caller's pacing gates (finish/arrival-before-start edges): a send-sourced gate
     # onto op.net_dep (emitted as netdepid/netdeps, enforced by the proxy against the NIC), a
     # recv-sourced one onto op.depends (emitted as depid/deps, discharged by the kernel when the
@@ -1604,6 +2062,17 @@ def ncclize(algorithm, remap_scratch = None, channel_policy=ChannelPolicy.MatchT
     # like any other data dependency.
     if pacing_gates:
         _realize_pacing_gates(gpus, pacing_gates)
+
+    if nvlink_order_window:
+        if nvlink_order_window < 0:
+            raise ValueError(f'nvlink_order_window {nvlink_order_window} is negative')
+        if not isinstance(piece_rate, dict):
+            raise ValueError('nvlink_order_window needs a schedule with per-flow rates: a send '
+                             'without a rate is what marks an NVLink hop, and this schedule paces '
+                             'every send alike')
+        gates = _order_unpaced_sends(gpus, nvlink_order_window)
+        print(f'[ncclize] NVLink order: {gates} sends wait for the send {nvlink_order_window} '
+              f'places before them in the GPU\'s planned order')
 
     for rank, gpu in gpus.items():
         for tb in gpu.threadblocks:
@@ -1625,9 +2094,9 @@ def ncclize(algorithm, remap_scratch = None, channel_policy=ChannelPolicy.MatchT
                 op.block_rbid = tb.rbid
             all_ops.extend(tb.ops)
 
-    # A gate is the only construct here that can deadlock the runtime, and it would do so as a
-    # hang on the cluster. Fail at generation instead.
-    if pacing_gates:
+    # A gate or a chosen order can deadlock the runtime, and it would do so as a hang on the
+    # cluster. Fail at generation instead.
+    if pacing_gates or reordered or nvlink_order_window:
         _assert_gates_acyclic(gpus)
 
     for op in all_ops:
@@ -1788,6 +2257,21 @@ def ncclize(algorithm, remap_scratch = None, channel_policy=ChannelPolicy.MatchT
                         f'{op.gpu}')
                     op_elem.set('netdepid', str(nd.block_rbid))
                     op_elem.set('netdeps', str(nd.idx))
+                # NVLink ordering gate (_order_unpaced_sends): this send waits until step nvdeps of
+                # threadblock nvdepid, a send of this same GPU, is done. The step number counts nops,
+                # as deps does. It orders bandwidth, not data: a runtime that skips it still delivers
+                # the right bytes. The producer carries no `hasdep` on its account, so a runtime that
+                # only publishes the progress of marked steps must also mark the steps named here.
+                if op.nv_dep is not None:
+                    nd = op.nv_dep
+                    assert op.is_send and nd.is_send and nd.gpu == op.gpu, (
+                        f'nvdepid/nvdeps order the sends of one GPU; got {op.op_type} on gpu '
+                        f'{op.gpu} <- {nd.op_type} on gpu {nd.gpu}')
+                    assert nd.block_rbid is not None and nd.idx is not None, (
+                        f'the NVLink gate of {op.op_type} on gpu {op.gpu} names a send that was '
+                        f'never assigned a threadblock/index')
+                    op_elem.set('nvdepid', str(nd.block_rbid))
+                    op_elem.set('nvdeps', str(nd.idx))
                 # EXPERIMENTAL remote pacing gate (P4). Addressed by RANK AND COUNT, not by
                 # (threadblock, step): the producer lives on another GPU, whose threadblock
                 # layout and post-expansion step indices this GPU cannot track at runtime.

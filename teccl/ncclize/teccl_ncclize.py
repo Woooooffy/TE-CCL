@@ -2058,6 +2058,10 @@ def build_algorithm(schedule, name='teccl', topology=None, multicast=True):
     algo = Algorithm.make_implementation(
         collective, topology, instance, steps, cont=False, suffix='-teccl')
     _attach_demand(algo, schedule, collective_name, layout, factor, gpu_rank_map)
+    # The plan's times, for ncclize's op ordering (reductions of a slot, NVLink sends): the epoch
+    # each step starts in, and the epoch each flow (step, address, src, dst) has landed by.
+    algo.step_starts = sorted_epochs
+    algo.flow_landings = flow_completion_epochs
 
     # Physical send rate (GB/s) per unit piece sent, so a merged op of `cnt` pieces
     # gets rate = cnt * piece_rate.
@@ -2194,7 +2198,7 @@ def write_layout_sidecar(xml_path, schedule, algo):
 # the 3-node V100 testbed, 2026-11-28: the chain wins from 256 KB up and loses ~4 us at 16 KB;
 # 64 KB was not measured, so the crossover is somewhere in (16 KB, 256 KB].
 FANIN_CHAIN_MIN_BYTES = 256 * 1024
-FANIN_POLICIES = ('auto', 'chain', 'scratch')
+FANIN_POLICIES = ('auto', 'chain', 'scratch', 'all-scratch')
 
 
 def fanin_chain_min_cnt(schedule, policy='auto', min_bytes=FANIN_CHAIN_MIN_BYTES):
@@ -2208,7 +2212,7 @@ def fanin_chain_min_cnt(schedule, policy='auto', min_bytes=FANIN_CHAIN_MIN_BYTES
     the value is unused."""
     if policy not in FANIN_POLICIES:
         raise ValueError(f'fan-in policy {policy!r}; one of {FANIN_POLICIES}')
-    if policy == 'chain':
+    if policy in ('chain', 'all-scratch'):     # all-scratch rewrites the chained form
         return 0
     if policy == 'scratch' or '11-Reduces' not in schedule:
         return None
@@ -2316,7 +2320,10 @@ def main():
                     help='how a reduction lowers a further partial of one shard arriving in the '
                          'same step: chain = an rrc after the previous one; scratch = a recv into '
                          'scratch plus a local re; auto (default) = chain when the receive is at '
-                         'least --fanin-chain-min-bytes, else scratch')
+                         'least --fanin-chain-min-bytes, else scratch. all-scratch = no receive '
+                         'ever waits: every partial after a shard\'s first lands in scratch of '
+                         'its own, whatever its step, and separate local threadblocks sum them '
+                         '(more GPU memory and local work; reduction_design.md 8.2.4)')
     p.add_argument('--fanin-chain-min-bytes', type=float, default=FANIN_CHAIN_MIN_BYTES,
                     help=f'auto\'s threshold in bytes (default {FANIN_CHAIN_MIN_BYTES}, 256 KiB)')
     p.add_argument('--max-channels', type=int, default=32,
@@ -2335,6 +2342,14 @@ def main():
                          'threadblock runs its steps in order, so a long one (a GPU forwarding a '
                          'host\'s arrivals to one NVLink peer) is a chain that bounds small sizes. '
                          '0 (the default) = one channel per link, as before.')
+    p.add_argument('--nvlink-order-window', type=int, default=0, metavar='N',
+                    help='hold each GPU\'s NVLink (unpaced) sends to their planned order across '
+                         'threadblocks: a send waits until the send N places before it in that '
+                         'order is done. Emitted as nvdepid/nvdeps, which a runtime must support: '
+                         'one that does not know them ignores them. 4 to 8 did best on average in '
+                         'simulation, but the best value differs by schedule (1 to 8), some are '
+                         'faster without, and small messages are much slower with it: measure '
+                         '(reduction_design.md 8.2.4). 0 (the default) = no such gates.')
     p.add_argument('--hierarchical', action='store_true',
                     help='this schedule came from the hierarchical (multi-level) solver, so the '
                          'flat-axis realizability feasibility check does not apply -- its epoch '
@@ -2395,6 +2410,8 @@ def main():
         max_channels=args.max_channels,
         max_tbs_per_channel=args.max_tbs_per_channel or None,
         max_steps_per_tb=args.max_steps_per_tb or None,
+        nvlink_order_window=args.nvlink_order_window,
+        fanin_all_scratch=args.fanin == 'all-scratch',
     )
 
     if args.no_rate:
