@@ -350,6 +350,25 @@ class InstanceParams:
     # others, before switch_chain, for shorter dependency chains. False leaves that tier out, and it
     # does nothing with reduce_traffic off. On by default since 2026-12-20.
     reduce_relay: bool = True
+    # LEXICOGRAPHIC: what the traffic tier charges. "switch_chain" (the default): every unit of flow
+    # into a switch, i.e. switch hops. "uplink": only flow into a switch that is not going down --
+    # GPU -> first switch, and switch -> switch where the receiver's level (switch_levels: hops
+    # from the nearest GPU) is no lower than the sender's. Going down is free, so the tier reads
+    # "don't send up the network unless you have to": on pod_tapered_256gpu a chunk enters each
+    # pod once and spreads inside it, rather than crossing the aggregation layer once per host.
+    traffic_tier: str = "switch_chain"
+    # LEXICOGRAPHIC: solve the traffic tier BEFORE host_relay (makespan > traffic > host_relay).
+    # With host_relay first and pinned, a relay-free route wins whenever capacity allows it: on
+    # pod_tapered_256gpu without switch copies every direct cross-pod delivery saves one relay, so
+    # the relay optimum crosses the aggregation layer up to its capacity (31 of 31 chunks a cable,
+    # against 24 for once per pod), whatever the traffic tier after it charges.
+    traffic_before_relay: bool = False
+    # LEXICOGRAPHIC, MILP: a search-speed experiment. The last tier is solved once per traffic_tier
+    # kind, each from the same start and pins with the same limits and stop rules, the configured
+    # kind last (its schedule is the one kept). Each solve logs its gap to its own LP relaxation,
+    # when it first reached 30/20/15/10/5%, its improving schedules over time, and the other
+    # objective's value of its schedule (lexicographic.compare_last_tier). Costs one more last tier.
+    compare_traffic_tiers: bool = False
     solution_method: SolutionMethod = SolutionMethod.ONE_SHOT
     schedule_output_file: str = "" # If not empty, the schedule is written to this file. Default is "Topology-Chunks-chunksize-timestamp.json"
     lower: bool = False # If true will use the lowering code from Meghan to lower the input.

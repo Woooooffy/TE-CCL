@@ -228,9 +228,14 @@ def solve_lexicographic(f) -> int:
     quot = getattr(f, "equivariance_quotient", None)
     f.equivariance_quotient = None
     traffic = len(tiers) > 1 and instance.reduce_traffic and not probe and remaining() > 0
+    # InstanceParams.compare_traffic_tiers: the last tier is also solved with each other traffic
+    # objective, from the same start and pins, before the configured one (compare_last_tier).
+    alts = (list(getattr(f, "traffic_alternatives", None) or [])
+            if instance.compare_traffic_tiers else [])
     if quot is not None and traffic:
         model = quot.model
         tiers = [(n, quot.expr(e), tol) for n, e, tol in tiers]
+        alts = [(n, quot.expr(e)) for n, e in alts]
         _log(model, f"equivariance: traffic tiers on the certified rung's quotient model; they are "
                     f"solved among equivariant schedules and their bounds bound that restriction")
     elif quot is not None:
@@ -264,9 +269,15 @@ def solve_lexicographic(f) -> int:
                         f"equivariant schedules; its bounds bound that restriction")
         model.addConstr(prev_expr <= prev_value + max(prev_tol * abs(prev_value), 1e-6),
                         name=f"lex_pin_{prev_name}")
+        last = index == len(tiers) - 1
+        compare = last and bool(alts)
+        if compare:
+            for alt_name, alt_expr in alts:
+                compare_last_tier(model, alt_name, alt_expr, name, expr, all_vars, x,
+                                  limits[index], remaining)
+            model.reset(0)
         model.setObjective(expr)
         model.update()
-        last = index == len(tiers) - 1
         began = time.time()
         bound = relaxation_bound(model, RELAXATION_SHARE_OF_LIMIT * min(
             remaining(), _hours(limits[index], LAST_TIER_TIME_LIMIT)))
@@ -283,8 +294,13 @@ def solve_lexicographic(f) -> int:
                     + _tier_params(model, expr, limits[index], remaining(),
                                    after_makespan=True, last=last, bound=bound,
                                    integral=integral))
-        model.optimize()
+        trajectory = _Trajectory(start_value) if compare else None
+        model.optimize(trajectory) if compare else model.optimize()
         moved = quot is not None
+        if compare and model.SolCount > 0:
+            _log(model, trajectory.summary(name, expr.getValue(), bound, "configured, kept",
+                                           [(n, e.getValue()) for n, e in alts],
+                                           _obj_bound(model)))
         status = model.Status
         if model.SolCount == 0:
             _log(model, f"lexicographic: {name} ended before reading its start (status {status}); "
@@ -324,6 +340,85 @@ def solve_lexicographic(f) -> int:
     _log(model, "lexicographic: " + ", ".join(f"{n} {v:g}" for n, v in f.objective_tier_values) +
                 f" after {time.time() - start:.0f} s")
     return status
+
+
+class _Trajectory:
+    """Gurobi callback for compare_traffic_tiers: every improving schedule of one solve, as
+    (seconds into the solve, objective), from MIPSOL (NoRel's schedules included)."""
+
+    GAPS = (0.30, 0.20, 0.15, 0.10, 0.05)
+
+    def __init__(self, start_value: float) -> None:
+        self.points = [(0.0, start_value)]
+
+    def __call__(self, model: gp.Model, where: int) -> None:
+        if where == GRB.Callback.MIPSOL:
+            obj = model.cbGet(GRB.Callback.MIPSOL_OBJ)
+            if obj < self.points[-1][1] - 1e-6:
+                self.points.append((model.cbGet(GRB.Callback.RUNTIME), obj))
+
+    def summary(self, name: str, value: float, bound: Optional[float], role: str,
+                others, obj_bound: Optional[float] = None) -> str:
+        """One log line: the end value and gap, when each gap in GAPS was first reached (against
+        the tier's LP relaxation, the same fixed bound for the whole solve), the improvements, and
+        the schedule scored on the other objectives."""
+        def gap(v):
+            return max(0.0, 1 - bound / v) if bound is not None and v > 0 else float("nan")
+        reached = []
+        for g in self.GAPS:
+            t = next((t for t, v in self.points if gap(v) <= g + 1e-12), None)
+            reached.append(f"{g:.0%} " + ("never" if t is None else f"{t:.0f}s"))
+        steps = " ".join(f"{t:.0f}s:{v:g}" for t, v in self.points)
+        scored = ", ".join(f"{n} {v:g}" for n, v in others)
+        return (f"compare_traffic_tiers: {name} ({role}): {value:g}, LP bound "
+                + ("unknown" if bound is None else f"{bound:g}") + f", gap {gap(value):.1%}"
+                + ("" if obj_bound is None else f" (branch-and-bound's bound {obj_bound:g})")
+                + f"; gap reached: {', '.join(reached)}; improvements {steps}"
+                + (f"; this schedule scores {scored}" if scored else ""))
+
+
+def compare_last_tier(model: gp.Model, name: str, expr: gp.LinExpr, kept_name: str,
+                      kept_expr: gp.LinExpr, all_vars, x, hours: Optional[float],
+                      remaining) -> None:
+    """InstanceParams.compare_traffic_tiers: solve the last tier with the objective `expr` in place
+    of the configured `kept_expr`, from the same start x and under the same pins, with the same
+    rules (LP relaxation first, then _tier_params as for a last tier), and log how its search went.
+    Its schedule is dropped: the configured tier is solved after it, from x again."""
+    model.reset(0)
+    model.setObjective(expr)
+    model.update()
+    began = time.time()
+    bound = relaxation_bound(model, RELAXATION_SHARE_OF_LIMIT * min(
+        remaining(), _hours(hours, LAST_TIER_TIME_LIMIT)))
+    integral = _integral(model, expr)
+    if bound is not None and integral:
+        bound = float(np.ceil(bound - INTEGRAL_BOUND_TOL))
+    _log(model, f"compare_traffic_tiers: {name} is at least "
+                + ("unknown" if bound is None else f"{bound:g}")
+                + f" (LP relaxation, {time.time() - began:.0f} s)")
+    model.setAttr("Start", all_vars, x)
+    start_value = expr.getConstant() + sum(expr.getCoeff(i) * x[expr.getVar(i).index]
+                                           for i in range(expr.size()))
+    _log(model, f"compare_traffic_tiers: {name} in place of {kept_name}, start {start_value:g}, "
+                + _tier_params(model, expr, hours, remaining(), after_makespan=True, last=True,
+                               bound=bound, integral=integral))
+    trajectory = _Trajectory(start_value)
+    model.optimize(trajectory)
+    if model.SolCount == 0:
+        _log(model, f"compare_traffic_tiers: {name} ended before reading its start "
+                    f"(status {model.Status})")
+        return
+    _log(model, trajectory.summary(name, expr.getValue(), bound, "compared, dropped",
+                                   [(kept_name, kept_expr.getValue())], _obj_bound(model)))
+
+
+def _obj_bound(model: gp.Model) -> Optional[float]:
+    """The solve's best bound, or None where it has none (stopped before its root LP)."""
+    try:
+        b = model.ObjBound
+    except gp.GurobiError:
+        return None
+    return b if np.isfinite(b) else None
 
 
 def _equivariant_rungs(f, model: gp.Model, expr: gp.LinExpr, floor: Optional[float], probe: bool,
