@@ -51,6 +51,16 @@ MAX_M = 128
 REMOTE_PACING_GATES = os.environ.get('TECCL_REMOTE_PACING_GATES', '1').lower() not in (
     '0', '', 'false', 'no', 'off')
 
+# Which local pool wins a tie between producers that land at the same instant (EXPERIMENTAL).
+# Default: the SEND pool, since a netdep costs no XML step. A send-sourced gate is discharged only
+# when its message completes, i.e. when the ACK of its last byte is back, so a GPU whose sends
+# chain one behind the other waits out an ack per link and keeps one message in flight.
+# TECCL_PACING_PREFER_RECV=1 prefers a recv landing at the same instant: it is discharged when its
+# data lands, with no ack to wait for, at the price of a depid that may cost an expansion nop.
+# Only ties change: the latest-landing producer still wins, since only that one pins the send.
+PACING_PREFER_RECV = os.environ.get('TECCL_PACING_PREFER_RECV', '0').lower() not in (
+    '0', '', 'false', 'no', 'off')
+
 try:                                  # sibling modules; this file runs both as a script
     from port_split import unqualify_path_key                            # noqa: E402
     from routes import (ReduceTree, Tree, first_hop, is_reduce_tree, is_tree,  # noqa: E402
@@ -578,6 +588,8 @@ def _finish_before_start_gates(paced_sends, remote_gates=False):
     Ties prefer the SEND pool. A send-sourced gate is free -- it rides netdepid/netdeps
     and costs no XML step -- while a recv-sourced one is a depid/deps edge that may cost
     an expansion nop, so the recv pool is only reached for a send the uplink cannot pin.
+    TECCL_PACING_PREFER_RECV=1 (PACING_PREFER_RECV) reverses the tie: a recv landing at the
+    same instant wins, so the gate opens when data lands rather than when an ACK returns.
 
     A third pool is derived only when `remote_gates` is set (EXPERIMENTAL, P4):
 
@@ -660,12 +672,13 @@ def _finish_before_start_gates(paced_sends, remote_gates=False):
         for pfin, puplink, pkey in by_src.get(csrc, ()):
             if pkey == key or pfin > cstart:
                 continue
-            cand = (pfin, 1, 1 if puplink == cuplink else 0, pkey)
+            cand = (pfin, 0 if PACING_PREFER_RECV else 1, 1 if puplink == cuplink else 0, pkey)
             if best is None or cand[:3] > best[:3]:
                 best = cand
         for arrival, rkey in arrivals.get(csrc, ()):
-            if arrival <= cstart and (best is None or (arrival, 0, 0) > best[:3]):
-                best = (arrival, 0, 0, rkey)
+            rrank = 1 if PACING_PREFER_RECV else 0
+            if arrival <= cstart and (best is None or (arrival, rrank, 0) > best[:3]):
+                best = (arrival, rrank, 0, rkey)
         if remote_gates and (best is None or best[0] < cstart):
             # No local clock pins S. Fall back to a remote arrival landing exactly at cstart
             # (anything else is not worth a notification): first a delivery into S's own
@@ -690,7 +703,7 @@ def _finish_before_start_gates(paced_sends, remote_gates=False):
                 # No continue: the stale local edge is emitted too (below). It does not pin S,
                 # but it is what still holds S back on a runtime that ignores remotedep.
         if best is not None:
-            edges.append((key, best[3], 'send' if best[1] == 1 else 'recv'))
+            edges.append((key, best[3], 'recv' if (best[1] == 1) == PACING_PREFER_RECV else 'send'))
 
     # One notification per (notifier, waiter, instant). The notifier is the producer
     # recv's GPU (rkey[1]) -- S's destination for the first-choice pool, any GPU for the

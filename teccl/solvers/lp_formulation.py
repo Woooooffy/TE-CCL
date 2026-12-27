@@ -607,16 +607,20 @@ class LPFormulation(BaseFormulation):
                     for k in self.epochs:
                         relay.add(self.flow[s][n][j][k], weight)
 
-        switch_chain = gp.LinExpr(0.0)
-        for (i, j) in self.switch_ingress_links():
+        traffic_name, traffic_links = self.traffic_tier()
+        traffic = gp.LinExpr(0.0)
+        for (i, j) in traffic_links:
             for s in self.solve_sources:
                 for k in self.epochs:
-                    switch_chain.add(self.flow[s][i][j][k], weight)
+                    traffic.add(self.flow[s][i][j][k], weight)
 
+        latency_tier = ("latency", latency, instance.objective_latency_rel_tol)
+        if instance.traffic_before_relay:
+            return [latency_tier, (traffic_name, traffic, 0.0), ("host_relay", relay, 0.0)]
         return [
-            ("latency", latency, instance.objective_latency_rel_tol),
+            latency_tier,
             ("host_relay", relay, instance.objective_relay_rel_tol),
-            ("switch_chain", switch_chain, 0.0),
+            (traffic_name, traffic, 0.0),
         ]
 
     def _compute_alpha_signature(self) -> Tuple[int, ...]:
