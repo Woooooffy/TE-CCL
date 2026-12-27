@@ -1,9 +1,8 @@
 """The demand generators (teccl/demand_gen), Gurobi-free.
 
   [1] patterns against hand-computed matrices: nccl_spread at spread 0 / 0.5 / 1, rccl_rotated
-  [2] MoE: uniform popularity is a uniform matrix; a measured load; zipf with the hot experts spread
-      and packed; a token's top-k experts are distinct, against every ordered draw enumerated;
-      separate attention and expert GPUs; combine = the transpose
+  [2] sampled MoE: row sums, pick frequencies against every ordered draw of k different experts
+      enumerated, groups, separate token and expert GPUs, combine = the transpose, reproducible
   [3] FSDP shards: proportional to the weights, a common unit, copy and reduce
   [4] matrix and counts files; ragged, fractional and wrong-size ones refused
   [5] random demands: reproducible from the seed, within the size range and alignment, the right
@@ -11,6 +10,9 @@
   [6] the command line writes the file its recorded command reproduces; every demand file in
       teccl/demands is exactly what its command generates today
   [7] an old "12-Demand" section converts to the transfers it stood for
+  [8] MoE preferences from a trace: a hand-counted trace under each assignment, the counts-to-weights
+      rule against sampled picks, one placement for all GPUs, files, and what is refused; every
+      file in teccl/demand_gen/preferences samples to the traffic of its trace
 
     PYTHONPATH=. python -m teccl.demand_gen.demand_gen_test
 """
@@ -26,8 +28,11 @@ import tempfile
 import numpy as np
 
 from teccl.demand_gen.__main__ import generate, main
-from teccl.demand_gen.applications import distinct_topk_probability, fsdp, moe
+from teccl.demand_gen.applications import fsdp
 from teccl.demand_gen.basic import from_counts, from_matrix, read_counts_file, read_matrix_file
+from teccl.demand_gen.moe_fit import (
+    fit, read_preferences, read_trace, weights, write_preferences)
+from teccl.demand_gen.moe_sample import expert_weights, moe_sample, sample_picks
 from teccl.demand_gen.patterns import nccl_spread, random_demand, rccl_rotated
 from teccl.demand_gen.upgrade import upgrade_section
 from teccl.solvers.demand import load_demand
@@ -62,49 +67,47 @@ def test_patterns():
     print("  [1] nccl_spread x3 and rccl_rotated match the hand-computed matrices")
 
 
-def test_moe():
-    four = [0, 1, 2, 3]
-    uniform = _bytes(moe(four, four, 2, tokens=100, token_bytes=10, top_k=2))
-    assert len(uniform) == 16 and set(uniform.values()) == {500}
-    load = _bytes(moe(four, four, 2, 100, 10, 2, load=[4, 3, 2, 1, 0, 0, 0, 0]))
-    assert load == {(s, (t,)): b for s in four for t, b in ((0, 1400), (1, 600))}
-    two = [0, 1]
-    spread = _bytes(moe(two, two, 2, 25, 1, 1, zipf=1.0))
-    packed = _bytes(moe(two, two, 2, 25, 1, 1, zipf=1.0, hot="packed"))
-    # p ∝ (12, 6, 4, 3)/25 by popularity rank; spread deals ranks 0, 2 to GPU 0, packed 0, 1.
-    assert (spread[0, (0,)], spread[0, (1,)]) == (16, 9)
-    assert (packed[0, (0,)], packed[0, (1,)]) == (18, 7)
-    assert _bytes(moe(two, two, 1, [10, 30], 1, 1)) == {
-        (0, (0,)): 5, (0, (1,)): 5, (1, (0,)): 15, (1, (1,)): 15}
-
-    # Distinct picks: against the enumeration of every ordered draw of k different experts.
-    for w, k in (([12, 6, 4, 3], 2), ([9, 1, 1, 1, 0.01], 3), ([1, 1, 1], 3), ([5, 0, 2, 1], 2)):
-        exact = np.zeros(len(w))
-        for draw in itertools.permutations([e for e in range(len(w)) if w[e]], k):
-            prob, left = 1.0, float(sum(w))
+def test_moe_sample():
+    rng = np.random.default_rng(0)
+    for popularity, experts, k in ((1.2, 6, 3), (0.4, 6, 3), ([5, 0, 2, 1], 4, 2), (0, 5, 2)):
+        w, T = expert_weights(popularity, experts, k), 40000
+        want = np.zeros(experts)
+        for draw in itertools.permutations(np.flatnonzero(w), k):
+            prob, left = 1.0, w.sum()
             for e in draw:
                 prob, left = prob * w[e] / left, left - w[e]
-            exact[list(draw)] += prob
-        assert np.allclose(distinct_topk_probability(w, k), exact, atol=1e-8)
-    picks = distinct_topk_probability(np.arange(1, 65) ** -1.2, 8)
-    assert picks.max() < 1 and (np.diff(picks) < 0).all() and np.isclose(picks.sum(), 8)
+            want[list(draw)] += prob
+        got = sample_picks(T, w, k, rng) / T
+        assert np.isclose(want.sum(), k) and got.sum() == k
+        assert (np.abs(got - want) <= 5 * np.sqrt(np.maximum(want * (1 - want), 0) / T) + 1e-9).all()
+    assert list(sample_picks(7, expert_weights(3.0, 4, 4), 4, rng)) == [7] * 4   # k = all of them
 
-    pools = dict(attention=[8, 9], experts=[2, 5], experts_per_gpu=2, tokens=[10, 30],
-                 token_bytes=1000, top_k=2, zipf=1.0, hot="packed")
-    out, back = _bytes(moe(**pools)), _bytes(moe(phase="combine", **pools))
-    assert {k[0] for k in out} == {8, 9} and {k[1] for k in out} == {(2,), (5,)}
-    assert [sum(b for (s, _t), b in out.items() if s == g) for g in (8, 9)] == [20000, 60000]
+    four = list(range(4))
+    args = dict(experts_per_group=8, k=2, popularity=3.0, token_bytes=10, seed=5)
+    one = _bytes(moe_sample([(four, four)], [100, 0, 50, 7], **args))
+    assert [sum(b for (s, _), b in one.items() if s == g) for g in four] == [2000, 0, 1000, 140]
+    assert one == _bytes(moe_sample([(four, four)], [100, 0, 50, 7], **args))
+    assert one != _bytes(moe_sample([(four, four)], [100, 0, 50, 7], **{**args, "seed": 6}))
+
+    # Two groups: nothing between them, one placement (the hot GPU has the same position in both).
+    # One pick each at popularity 3: 5 of 6 tokens pick the hottest expert, wherever it is.
+    two = _bytes(moe_sample([([0, 1], [0, 1]), ([8, 9], [8, 9])], 500, **{**args, "k": 1}))
+    assert {(s < 8, t < 8) for s, (t,) in two} == {(True, True), (False, False)}
+    column = lambda t: sum(b for (_, (d,)), b in two.items() if d == t)
+    assert abs(column(0) - column(1)) > 1000
+    assert (column(0) > column(1)) == (column(8) > column(9))
+
+    pools = dict(groups=[([8, 9, 10], [2, 5])], tokens_per_gpu=30, **args)
+    out, back = _bytes(moe_sample(**pools)), _bytes(moe_sample(phase="combine", **pools))
+    assert {s for s, _ in out} == {8, 9, 10} and {t for _, t in out} == {(2,), (5,)}
     assert back == {(t, (s,)): b for (s, (t,)), b in out.items()}
 
-    for bad in (lambda: moe(two, two, 2, 1, 1, 2, load=[3, 1, 1, 0]),       # 1.2 picks of one
-                lambda: moe(two, two, 2, 1, 1, 2, load=[1, 0, 0, 0]),
-                lambda: moe(two, two, 2, 1, 1, 2, load=[1, 1, 1]),          # 3 loads, 4 experts
-                lambda: moe(two, two, 1, 1, 1, 1, phase="gather"),
-                lambda: moe(two, two, 1, 1, 1, 3),                          # top_k > experts
-                lambda: moe(two, two, 1, 1, 1, 1, load=[1, 1], hot="spread"),
-                lambda: moe(two, two, 1, [1, 2, 3], 1, 1)):
-        _refused(bad)
-    print("  [2] MoE: uniform, load, zipf spread / packed, distinct top-k x4, separate pools, combine")
+    for bad in (dict(experts_per_group=6), dict(k=9), dict(popularity=-1.0), dict(popularity=[1, 2]),
+                dict(popularity=[1] + [0] * 7), dict(phase="gather")):
+        _refused(lambda: moe_sample([(four, four)], 1, **{**args, **bad}))
+    _refused(lambda: moe_sample([(four, four)], [1, 2], **args))
+    _refused(lambda: moe_sample([(four, four), (four, four)], 1, **args), "more than one group")
+    print("  [2] sampled MoE: pick frequencies x4, groups, separate pools, combine, reproducible")
 
 
 def test_fsdp():
@@ -203,13 +206,128 @@ def test_upgrade():
     print("  [7] old 12-Demand sections convert, and are refused with the command that does it")
 
 
+def _write_trace(d, requests, domains, **meta):
+    """A trace of 4 experts, k = 2, MoE layers 3 and 5; layer 3 holds other picks, to be ignored."""
+    path = os.path.join(d, "t.npz")
+    ids = [np.asarray(r) for r in requests]
+    np.savez(path, **{f"ids_{i}_prefill": np.stack([(x + 1) % 4, x], axis=1).astype(np.uint16)
+                      for i, x in enumerate(ids)})
+    with open(os.path.join(d, "t.json"), "w") as f:
+        json.dump({"model": "toy", "num_experts": 4, "top_k": 2, "moe_layers": [3, 5], "requests": [
+            {"req": i, "domain": x} for i, x in enumerate(domains)], **meta}, f)
+    return path
+
+
+def test_moe_fit():
+    # Request i picks experts (0, 1) if it is "a", (2, 3) if "b". Token 0 of the long one: (0, 3).
+    a, b = [0, 1], [2, 3]
+    requests = [[a] * 3, [b] * 3, [a] * 2, [b] * 2, [[0, 3]] + [a] * 6 + [[0, 3]]]
+    domains = ["a", "b", "a", "b", "c"]
+    with tempfile.TemporaryDirectory() as d:
+        path = _write_trace(d, requests, domains)
+        t = read_trace(path, 5)
+        assert (t.model, t.experts, t.k, t.domains) == ("toy", 4, 2, domains)
+        assert [r.tolist() for r in t.requests] == requests
+        assert read_trace(path, 3).requests[0].tolist() == [[1, 2]] * 3
+
+        # long: the only request of 6 tokens or more, 6 of its 8 from the middle.
+        p = fit(t, 1, 6, "long", seed=0)
+        assert p.counts.tolist() == [[6, 6, 0, 0]] and p.tokens.tolist() == [6]
+        # domain: GPU 0 takes a, 1 takes b, 2 takes c; every request of a and b is needed, one is cut.
+        for seed in range(4):
+            p = fit(t, 3, [4, 4, 1], "domain", seed, copies=2)
+            assert p.counts[[0, 1, 3, 4]].tolist() == [[4, 4, 0, 0], [0, 0, 4, 4]] * 2
+            assert p.counts[2].tolist() == [1, 0, 0, 1] and p.tokens.tolist() == [4, 4, 1] * 2
+        # mixed: all 18 tokens are dealt, so the totals are the trace's, whatever the order.
+        p = fit(t, 1, 18, "mixed", seed=1)
+        assert p.counts.tolist() == [[13, 11, 5, 7]]
+        two = [fit(t, 2, 5, "mixed", seed).counts.tolist() for seed in range(8)]
+        assert two[3] == fit(t, 2, 5, "mixed", 3).counts.tolist() and len({str(c) for c in two}) > 1
+
+        _refused(lambda: fit(t, 1, 19, "mixed", 0), "too short", "finds 18", "hold 18")
+        _refused(lambda: fit(t, 2, 6, "long", 0), "GPU 1 of 2", "no unused request")
+        _refused(lambda: fit(t, 2, 6, "domain", 0), "too short", "domain 'a' hold 5")
+        for bad in (dict(gpus=0), dict(copies=0), dict(tokens_per_gpu=0), dict(tokens_per_gpu=[1, 2, 3]),
+                    dict(how="random")):
+            _refused(lambda: fit(**{**dict(trace=t, gpus=2, tokens_per_gpu=1, how="mixed", seed=0), **bad}))
+        _refused(lambda: read_trace(path, 4), "no MoE layer 4", "[3, 5]")
+        _refused(lambda: read_trace(_write_trace(d, [[[1, 1]]], "a"), 5),
+                 "1 of 1 tokens pick an expert twice")
+        _refused(lambda: read_trace(_write_trace(d, [[a]], "a", num_experts=1), 5), "the model has 1 experts")
+        _refused(lambda: read_trace(_write_trace(d, [[a]], "a", top_k=3), 5), "has shape")
+        _refused(lambda: fit(read_trace(_write_trace(d, [[a]], [None]), 5), 1, 1, "domain", 0), "two domains")
+
+        # The weights pick each expert as often as the counts say: over 4 noise levels, and within 2 % of
+        # the tokens for what the rule approximates. The counts themselves are 8 % off for the hottest.
+        n = np.array([[9000, 7000, 5000, 4000, 3000, 1000, 1000, 0], [3750] * 8, [10000] * 3 + [0] * 5])
+        prefs = fit(t, 3, [4, 4, 1], "domain", 0)._replace(
+            experts=8, k=3, tokens=np.array([10000] * 3), counts=n)
+        rng, T = np.random.default_rng(0), 40000
+        got = np.array([sample_picks(T, w, 3, rng) / T for w in weights(prefs)])
+        assert np.abs(got - n / 10000).max() < 0.02, np.abs(got - n / 10000).max()
+        assert abs(sample_picks(T, n[0], 3, rng)[0] / T - 0.9) > 0.05
+
+        file, out = os.path.join(d, "p.json"), os.path.join(d, "x.json")
+        write_preferences(file, prefs, "here", "command")
+        back = read_preferences(file)
+        assert (back.counts == n).all() and (back.tokens == 10000).all() and (back.experts, back.k) == (8, 3)
+        assert back.about["source"] == "here" and back.about["layer"] == 5
+        for key, value in (("k", 2), ("tokens", [10000] * 2), ("experts", 9)):
+            with open(file) as f:
+                broken = {**json.load(f), key: value}
+            with open(out, "w") as f:
+                json.dump(broken, f)
+            _refused(lambda: read_preferences(out), "counts must")
+
+        # The command line: fit, then sample. GPU 0's tokens want only experts 0 and 1, GPU 1's only 2 and
+        # 3; with one expert per GPU each reaches two others, and never the same.
+        path = _write_trace(d, requests, domains)
+        with contextlib.redirect_stdout(io.StringIO()):
+            main(["moe-fit", "--trace", path, "--layer", "5", "--gpus", "2", "--tokens-per-gpu", "4",
+                  "--assign", "domain", "--seed", "0", "--source", "toy", "-o", file])
+            sample = ["moe-sample", "--groups", "8-9:0-3", "--preferences", file, "--token-bytes", "10",
+                      "--seed", "1", "-o", out]
+            main(sample)
+        with open(file) as f:
+            assert json.load(f)["generated_by"].startswith("python -m teccl.demand_gen moe-fit --trace")
+        sent = _bytes(load_demand(out))
+        to = {s: {t for (g, (t,)) in sent if g == s} for s in (8, 9)}
+        assert set(sent.values()) == {40} and len(to[8]) == len(to[9]) == 2 and not to[8] & to[9]
+        with contextlib.redirect_stdout(io.StringIO()):
+            assert generate(sample)[0] == load_demand(out)
+        _refused(lambda: generate(sample + ["--k", "2"]), "--preferences already says --k")
+        _refused(lambda: generate(["moe-sample", "--groups", "0-3", "--k", "2", "--token-bytes", "1",
+                                   "--seed", "0", "-o", out]), "--tokens-per-gpu", "or --preferences")
+        _refused(lambda: generate(sample[:2] + ["0-3"] + sample[3:]), "2 GPUs", "have 4 GPUs holding")
+
+    # A preference file holds what the trace's tokens really picked. A sampled batch puts nearly the same
+    # traffic on every GPU pair, and the same load on the busiest GPU.
+    files = sorted(glob.glob("teccl/demand_gen/preferences/*.json"))
+    for path in files:
+        p = read_preferences(path)
+        G = p.about["gpus"]
+        groups = [(list(range(g, g + G)),) * 2 for g in range(0, len(p.tokens), G)]
+        req = moe_sample(groups, p.tokens, p.experts, p.k, weights(p), 1, seed=0)
+        placed = p.counts[:, np.random.default_rng(0).permutation(p.experts)]
+        real = placed.reshape(len(p.tokens), G, -1).sum(axis=2)
+        sampled = np.zeros_like(real)
+        for t in req.transfers:
+            sampled[t.src, t.dsts[0] % G] = t.bytes
+        moved = np.abs(sampled - real).sum() / 2 / real.sum()
+        hot = sampled.sum(axis=0).max() / real.sum(axis=0).max()
+        assert moved < 0.03 and abs(hot - 1) < 0.03, (path, moved, hot)
+    print("  [8] MoE preferences from a trace: three assignments by hand, weights, files, commands; "
+          f"{len(files)} file(s) sample to within 3 % of the trace")
+
+
 if __name__ == "__main__":
     print("demand generators")
     test_patterns()
-    test_moe()
+    test_moe_sample()
     test_fsdp()
     test_files()
     test_random()
     test_command_line()
     test_upgrade()
+    test_moe_fit()
     print("demand_gen tests OK")

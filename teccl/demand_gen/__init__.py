@@ -4,7 +4,9 @@
 
   basic.py          sizes you already have: a byte matrix, or one count per GPU
   patterns.py       nccl-tests' and rccl-tests' patterns; random sizes, pairs and participants
-  applications.py   MoE dispatch / combine, FSDP shards
+  applications.py   FSDP shards
+  moe_sample.py     MoE dispatch / combine, one sampled batch
+  moe_fit.py        each GPU's expert preferences from a routing trace, for moe_sample
   upgrade.py        converts schedules saved before demand files existed
 
 A generator is a function that returns a DemandRequest; __main__.py gives each one a command line and

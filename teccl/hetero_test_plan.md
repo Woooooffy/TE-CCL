@@ -52,7 +52,7 @@ H = hierarchical, F = flat. W0 is AG (AllGather MILP), RS (ReduceScatter MILP) a
 | G3 | 1c | N1, N2, N2t | W0 | 18 built | none |
 | G4 | 1a, 1b, 1c | all | W1 | 72 built | none |
 | G5 | 1a, 1b, 1c | all, N2t focus | W2, W2-tp4 | to generate | P4 for XML |
-| G6 | 1a, 1b, 1c | all | W3 dispatch and combine | generated 2026-12-26 (`hetero_case1_w3_gen.py`, 54 hierarchical files since 2026-12-27) | - |
+| G6 | 1a, 1b, 1c | all | W3 dispatch and combine | regenerated 2026-12-27 with sampled loads (`hetero_case1_w3_gen.py`, 54 hierarchical files) | - |
 | G7 | 1a, 1c | all | W4 | to generate | P8 |
 | G8 | 2a | N1, N2, N2t | W0 | topologies and inputs to build | none |
 | G9 | 2a | all | W1; W2, W3 on hold (§5) | W1: 24 built | none |
@@ -257,9 +257,22 @@ compare N2 against N2t. W2-tp4 makes half the traffic cross-rail.
 
 ### G6. W3: MoE dispatch and combine
 
-Demand files `teccl/demands/hetero_case1_w3_*.json` (Case 1 §4 W3: 16 attention ranks, 64 experts on 16 expert ranks, top-8, zipf 0
-and 1.2). Dispatch and combine are separate A2AV solves.
+Demand files `teccl/demands/hetero_case1_w3_*.json` (Case 1 §4 W3: 16 attention ranks, 64 experts on 16 expert ranks, top-8,
+popularity 0, 0.4 and 0.8). Dispatch and combine are separate A2AV solves.
 
+**Status.** The loads changed on 2026-12-27 to sampled ones (`teccl/moe_workloads.md` §8), so all 54 runs
+are to be done. Four were tried on the laptop (15-35 s each, all pass `verify_ncclize`):
+
+| run | makespan, ms | bound, ms | ratio |
+|---|---|---|---|
+| 1a N1 dispatch even | 11.41 | 10.75 | 1.06 |
+| 1a N1 dispatch pop08 | 12.08 | 11.33 | 1.07 |
+| 1a N2 combine pop04 | 11.41 | 11.06 | 1.03 |
+| 1a N2t combine pop08 | 22.15 | 21.47 (spine) | 1.03 |
+
+A root epoch is 0.67 ms, 6 % of the N1 bound, so one extra epoch explains most of the gap.
+
+**Earlier loads, for reference** (`z12_*` files, removed; in git before 2026-12-27).
 Hierarchical on 1a, 2026-12-27 (laptop, 1-2 min per skewed case; all 18 pass `verify_ncclize`). Makespan
 over the fluid optimum (relaying allowed, no latency or epoch rounding: 10.74 / 15.11 / 18.42 ms for even /
 spread / packed on N1 and N2, 21.47 ms for all three on N2t), dispatch / combine:

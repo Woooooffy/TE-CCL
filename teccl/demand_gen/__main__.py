@@ -1,8 +1,13 @@
 """The command line of every generator; see `python -m teccl.demand_gen -h` and the package docstring.
 
-    # MoE dispatch: 16 attention GPUs send tokens to 64 experts on 16 other GPUs, Zipf 1.2
-    python -m teccl.demand_gen moe --attention 16-31 --experts 0-15 --experts-per-gpu 4 \\
-        --tokens 4096 --token-bytes 16384 --top-k 8 --zipf 1.2 --hot spread -o moe.json
+    # one sampled MoE batch: four groups of 64 GPUs, 256 experts in each
+    python -m teccl.demand_gen moe-sample --groups 0-63 64-127 128-191 192-255 --tokens-per-gpu 4096 \\
+        --experts-per-group 256 --k 8 --popularity 0.4 --token-bytes 7168 --seed 0 -o moe.json
+    # the same from a recorded trace: 64 GPUs' expert preferences, then one batch of them
+    python -m teccl.demand_gen moe-fit --trace qwen3moe_v1.npz --layer 24 --gpus 64 \\
+        --tokens-per-gpu 4096 --assign mixed --seed 0 --source URL -o prefs.json
+    python -m teccl.demand_gen moe-sample --groups 0-63 --preferences prefs.json --token-bytes 2048 \\
+        --seed 0 -o moe.json
     # FSDP: a 1.71 GB layer sharded 80 : 180
     python -m teccl.demand_gen fsdp --layer-bytes 1710000000 --shard 0-15:80 --shard 16-31:180 \\
         --align 4096 -o fsdp.json
@@ -16,7 +21,8 @@ import argparse
 import shlex
 import sys
 
-from teccl.demand_gen import applications, basic, patterns
+from teccl.demand_gen import applications, basic, moe_fit, patterns
+from teccl.demand_gen.moe_sample import PHASES, busiest, moe_sample
 from teccl.demand_gen.upgrade import upgrade_schedule
 from teccl.node_ids import expand_index_list
 from teccl.solvers.demand import write_demand
@@ -31,6 +37,11 @@ def _gpus(text: str) -> list:
     if len(set(ids)) != len(ids):
         raise argparse.ArgumentTypeError(f"GPU list {text!r} repeats a GPU")
     return sorted(ids)
+
+
+def _group(text: str) -> tuple:
+    tokens, sep, experts = text.partition(":")
+    return _gpus(tokens), _gpus(experts if sep else tokens)
 
 
 def _shard(text: str) -> tuple:
@@ -77,18 +88,33 @@ def _parser() -> argparse.ArgumentParser:
     q.add_argument("--log", action="store_true", help="uniform in log(size), not in size")
     q.add_argument("--density", type=float, default=1.0, help="share of the pairs that send")
     q.add_argument("--seed", type=int, required=True)
-    q = add("moe", "expected MoE dispatch or combine traffic", gpus=False)
-    q.add_argument("--attention", type=_gpus, required=True, help="GPUs holding the tokens")
-    q.add_argument("--experts", type=_gpus, required=True, help="GPUs holding the experts")
-    q.add_argument("--experts-per-gpu", type=int, required=True)
-    q.add_argument("--tokens", type=int, nargs="+", required=True,
-                   help="per attention GPU: one number, or one each")
+    q = add("moe-sample", "one sampled batch of MoE dispatch or combine traffic", gpus=False)
+    q.add_argument("--groups", type=_group, nargs="+", required=True, metavar="GPUS[:GPUS]",
+                   help="each group's GPUs; or the GPUs holding tokens : the GPUs holding experts")
+    q.add_argument("--preferences", metavar="FILE", help="a file of moe-fit, one row per token GPU in "
+                   "the order of --groups; it replaces the next four options, all needed without it")
+    q.add_argument("--tokens-per-gpu", type=int, nargs="+",
+                   help="one number, or one per token GPU in the order of --groups")
+    q.add_argument("--experts-per-group", type=int, help="the layer's experts")
+    q.add_argument("--k", type=int, help="experts each token picks")
+    q.add_argument("--popularity", type=float, nargs="+",
+                   help="one number: Zipf exponent, 0 = even; or one weight per expert")
     q.add_argument("--token-bytes", type=int, required=True)
-    q.add_argument("--top-k", type=int, required=True)
-    q.add_argument("--zipf", type=float, help="popularity r^-ZIPF of the r-th expert (default 0)")
-    q.add_argument("--hot", choices=("spread", "packed"), help="where the hot experts sit")
-    q.add_argument("--load", help="instead of --zipf: a file with every expert's share of the load")
-    q.add_argument("--phase", choices=("dispatch", "combine"), default="dispatch")
+    q.add_argument("--phase", choices=PHASES, default="dispatch")
+    q.add_argument("--seed", type=int, required=True)
+    q = sub.add_parser("moe-fit", help="each GPU's expert preferences from a recorded routing trace, "
+                       "as a file for moe-sample --preferences")
+    q.add_argument("-o", "--out", required=True, help="the preference file to write")
+    q.add_argument("--trace", required=True, help="an .npz with its .json beside it (moe_fit.read_trace)")
+    q.add_argument("--layer", type=int, required=True, help="the MoE layer, in the model's numbering")
+    q.add_argument("--gpus", type=int, required=True, help="how many GPUs of a group hold tokens")
+    q.add_argument("--copies", type=int, default=1, help="how many groups (default 1)")
+    q.add_argument("--tokens-per-gpu", type=int, nargs="+", required=True,
+                   help="one number, or one per token GPU of a group")
+    q.add_argument("--assign", choices=moe_fit.ASSIGNMENTS, default="mixed", help="mixed: whole requests "
+                   "in random order; domain: one domain per GPU; long: one long request per GPU")
+    q.add_argument("--seed", type=int, required=True)
+    q.add_argument("--source", required=True, help="where the trace is from, and its licence")
     q = add("fsdp", "a layer sharded in proportion to a weight per GPU", gpus=False)
     q.add_argument("--layer-bytes", type=int, required=True)
     q.add_argument("--shard", type=_shard, action="append", required=True, metavar="GPUS:WEIGHT")
@@ -100,12 +126,46 @@ def _parser() -> argparse.ArgumentParser:
     return p
 
 
+def _command(argv) -> str:
+    return f"python -m teccl.demand_gen {shlex.join(argv)}"
+
+
+def _moe_sample(a, named):
+    """moe_sample from its own four options, or from a preference file in their place."""
+    four = {f"--{n.replace('_', '-')}": getattr(a, n)
+            for n in ("tokens_per_gpu", "experts_per_group", "k", "popularity")}
+    if a.preferences:
+        given = [n for n, v in four.items() if v is not None]
+        if given:
+            raise ValueError(f"--preferences already says {', '.join(given)}")
+        p = moe_fit.read_preferences(a.preferences)
+        holding = sum(len(token_gpus) for token_gpus, _ in a.groups)
+        if len(p.tokens) != holding:
+            raise ValueError(f"{a.preferences} is for {len(p.tokens)} GPUs, but the groups have {holding} "
+                             f"GPUs holding tokens")
+        tokens, experts, k, popularity = p.tokens, p.experts, p.k, moe_fit.weights(p)
+    else:
+        missing = [n for n, v in four.items() if v is None]
+        if missing:
+            raise ValueError(f"moe-sample needs {', '.join(missing)}, or --preferences")
+        one = lambda values: values[0] if len(values) == 1 else values
+        tokens, experts, k, popularity = one(a.tokens_per_gpu), a.experts_per_group, a.k, one(a.popularity)
+    return moe_sample(a.groups, tokens, experts, k, popularity, a.token_bytes, a.seed, a.phase, **named)
+
+
 def generate(argv):
-    """(DemandRequest, output path) of one generator command line."""
+    """(DemandRequest, output path) of one generator command line; (None, None) for a command that
+    writes something else."""
     a = _parser().parse_args(argv)
     if a.generator == "upgrade-schedule":
         done = [f for f in a.files if upgrade_schedule(f)]
         print(f"converted {len(done)} of {len(a.files)} schedule(s)")
+        return None, None
+    if a.generator == "moe-fit":
+        one = a.tokens_per_gpu[0] if len(a.tokens_per_gpu) == 1 else a.tokens_per_gpu
+        p = moe_fit.fit(moe_fit.read_trace(a.trace, a.layer), a.gpus, one, a.assign, a.seed, a.copies)
+        moe_fit.write_preferences(a.out, p, a.source, _command(argv))
+        print(f"wrote {a.out}: {len(p.tokens)} GPUs, {p.experts} experts, k = {p.k}")
         return None, None
     named = {"name": a.name} if a.name else {}
     if a.generator == "matrix":
@@ -121,14 +181,9 @@ def generate(argv):
     elif a.generator == "random":
         req = patterns.random_demand(a.shape, a.gpus, a.min_bytes, a.max_bytes, a.seed,
                                      a.participants, a.density, a.align, a.log, **named)
-    elif a.generator == "moe":
-        load = None
-        if a.load:
-            with open(a.load) as f:
-                load = [float(x) for x in f.read().split()]
-        req = applications.moe(a.attention, a.experts, a.experts_per_gpu,
-                               a.tokens[0] if len(a.tokens) == 1 else a.tokens, a.token_bytes,
-                               a.top_k, a.zipf, load, a.hot, a.phase, **named)
+    elif a.generator == "moe-sample":
+        req = _moe_sample(a, named)
+        print("busiest sender %.3f x the mean, busiest receiver %.3f x" % busiest(req))
     else:
         req = applications.fsdp(a.layer_bytes, a.shard, a.align, a.op, **named)
     return req, a.out
@@ -142,7 +197,7 @@ def main(argv=None) -> None:
         sys.exit(f"demand_gen: {e}")
     if req is None:
         return
-    write_demand(out, req, generated_by=f"python -m teccl.demand_gen {shlex.join(argv)}")
+    write_demand(out, req, generated_by=_command(argv))
     print(f"wrote {out}: {req.name}, {len(req.transfers)} transfers among {len(req.ranks)} GPUs, "
           f"{sum(t.bytes for t in req.transfers) / 1e9:.4g} GB")
 

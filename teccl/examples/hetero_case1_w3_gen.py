@@ -8,22 +8,24 @@ Per setup, in `outdir` (default teccl/examples/sample_inputs), six hierarchical 
 <setup>_hierarchical_w3_<dispatch|combine>_<load>.json:
 
     even        every expert equally popular
-    z12_spread  Zipf 1.2, the 16 hottest experts on 16 different GPUs (GPU 0 the hottest)
-    z12_packed  Zipf 1.2, the 4 hottest experts all on GPU 0, the next 4 on GPU 1, ...
+    pop04       popularity 0.4: the skew of a typical layer in real routing
+    pop08       popularity 0.8: that of the most skewed layers (teccl/moe_workloads.md)
+
+One seed for all, so the three loads put their experts on the same GPUs and a combine is the exact
+transpose of its dispatch.
 
 Every file is an AllToAllV solved by the LP. The traffic is in
 teccl/demands/hetero_case1_w3_<dispatch|combine>_<load>.json, written here too (`python -m
-teccl.demand_gen moe`, whose command each file records). It depends on neither the scenario nor the
+teccl.demand_gen moe-sample`, whose command each file records). It depends on neither the scenario nor the
 network, so all the setups share the six files.
 
-No flat inputs: hierarchical is within 3.4 % of the fluid optimum (teccl/hetero_test_plan.md, G6), as good
-as flat, whose skewed schedules mostly do not lower to XML.
+No flat inputs: on the loads used before 2026-12-27 hierarchical was within 3.4 % of the fluid optimum
+(teccl/hetero_test_plan.md, G6), as good as flat, whose skewed schedules mostly do not lower to XML.
 
-Under skew the root is an LP on every network, because sending each chunk
-straight from its GPU is far from the epoch bound there and is refused (hierarchy.solve.
-_closed_form_level). On N1 the even loads meet the bound and keep that closed form. In a combine the
-hot expert GPU hands its host-mates more than one root epoch's worth of data, which is spread over the
-epochs before it is sent (hierarchy.bands.spread_over_bands).
+The root is an LP under skew, because sending each chunk straight from its GPU is far from the epoch
+bound there and is refused (hierarchy.solve._closed_form_level). In a combine the hot expert GPU can
+hand its host-mates more than one root epoch's worth of data, which is spread over the epochs before
+it is sent (hierarchy.bands.spread_over_bands).
 """
 import json
 import os
@@ -34,13 +36,14 @@ from teccl.examples.hetero_case1_w1_gen import DEMANDS, NETS, SCENARIOS
 
 TOKENS = 4096                            # per attention GPU
 BYTES_PER_TOKEN = 8192 * 2               # hidden size x BF16
-TOP_K, EXPERTS_PER_GPU = 8, 4            # 64 experts on GPUs 0-15
-CHUNK = 64 * BYTES_PER_TOKEN             # 1 MiB = 64 tokens; pads the skewed loads 1.6 %, even 0
+EXPERTS, TOP_K = 64, 8                   # on GPUs 0-15, 4 each
+SEED = 0
+CHUNK = 64 * BYTES_PER_TOKEN             # 1 MiB = 64 tokens; pads the sampled sizes 1.6 %
 CHUNKS_PER_EPOCH = 32                    # on the slowest NIC: whole chunks per NIC and epoch
 LOADS = {
-    "even": (0.0, "spread", "every expert equally popular"),
-    "z12_spread": (1.2, "spread", "Zipf 1.2, hottest experts on different GPUs"),
-    "z12_packed": (1.2, "packed", "Zipf 1.2, the 4 hottest experts all on GPU 0"),
+    "even": (0.0, "every expert equally popular"),
+    "pop04": (0.4, "popularity 0.4 (Zipf exponent)"),
+    "pop08": (0.8, "popularity 0.8 (Zipf exponent)"),
 }
 
 
@@ -50,11 +53,12 @@ def demand_file(phase, load):
 
 def write_demands():
     for phase in ("dispatch", "combine"):
-        for load, (zipf, hot, _) in LOADS.items():
-            demand_gen(["moe", "--phase", phase, "--attention", "16-31", "--experts", "0-15",
-                        "--experts-per-gpu", str(EXPERTS_PER_GPU), "--tokens", str(TOKENS),
-                        "--token-bytes", str(BYTES_PER_TOKEN), "--top-k", str(TOP_K),
-                        "--zipf", str(zipf), "--hot", hot, "-o", demand_file(phase, load)])
+        for load, (popularity, _) in LOADS.items():
+            demand_gen(["moe-sample", "--phase", phase, "--groups", "16-31:0-15",
+                        "--tokens-per-gpu", str(TOKENS), "--experts-per-group", str(EXPERTS),
+                        "--k", str(TOP_K), "--popularity", str(popularity),
+                        "--token-bytes", str(BYTES_PER_TOKEN), "--seed", str(SEED),
+                        "-o", demand_file(phase, load)])
 
 
 def make_input(s, net, phase, load):
@@ -70,14 +74,15 @@ def make_input(s, net, phase, load):
             "objective_type": 6, "solution_method": 1, "hierarchical": True,
             "hierarchy_prefix": name,
             # One chunk per GPU of a host in each root chunk. Left to itself the root takes the gcd
-            # of the host-pair volumes, up to 2048 chunks here, and its rounding error grows with it.
-            "level_chunking": 8}
+            # of the host-pair volumes, which sampled sizes make 1. Rounding the volumes (about 2048
+            # chunks) up to a multiple of 8 adds under 0.4 %.
+            "level_chunking": {"unit": 8, "rounding": "ceil"}}
     inst["schedule_output_file"] = f"Schedules/{name}_flat.json"
     way = ("GPUs 16-31 (attention) send tokens to GPUs 0-15 (experts)" if phase == "dispatch" else
            "GPUs 0-15 (experts) return outputs to GPUs 16-31 (attention)")
     return name, {
         "_comment": f"Hetero Case 1{s} W3 MoE {phase}, {c['hosts']}, network {net_name}; generated "
-                    f"by teccl/examples/hetero_case1_w3_gen.py. {way}; {LOADS[load][2]}. Chunk "
+                    f"by teccl/examples/hetero_case1_w3_gen.py. {way}; {LOADS[load][1]}. Chunk "
                     f"{CHUNK / 1e6:.3f} MB, root epoch {epoch * 1e3:.4f} ms.",
         "TopologyParams": {"topo_file": f"teccl/topologies/hetero_case1_{s}_{net}.topo",
                            "name": f"HeteroCase1{s.upper()}{net.upper()}", "chassis": 1,

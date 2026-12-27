@@ -201,7 +201,8 @@ random ones take a seed.
 | `matrix`, `counts` | a byte matrix in nccl-tests' format, or one count per GPU, that you already have |
 | `nccl-spread`, `rccl-rotated` | the two test suites' own AllToAllV patterns, below |
 | `random` | random sizes (uniform or log-uniform), a random choice of pairs and of participants |
-| `moe` | expected MoE dispatch or combine traffic, below |
+| `moe-sample` | one sampled batch of MoE dispatch or combine traffic, below |
+| `moe-fit` | each GPU's expert preferences from a recorded routing trace: a file for `moe-sample --preferences`, not a demand (`teccl/moe_workloads.md` §2.1) |
 | `fsdp` | a layer sharded in proportion to a weight per GPU, as AllGatherV or ReduceScatterV |
 
 **`nccl-spread`**, after upstream nccl-tests `src/alltoallv.cu`, computed in double precision and
@@ -225,20 +226,15 @@ B[r][i] = C[r][i] * elt_size
 
 Parity with a given `-b` is unverified until rccl-tests' `common.cu` is read (O7).
 
-**`moe`**: the expected dispatch traffic for a known or predicted expert load, the first target
-(decision O4).
+**`moe-sample`**: one batch of an MoE layer made the way a router makes it. Every token on GPU s picks
+`k` different experts in proportion to their popularity, the experts sit evenly on the GPUs at random,
+and `B[s][t]` is the picks by s's tokens of t's experts times `token-bytes`; `combine` is the
+transpose. Inputs, decisions, the comparison with real routing and the experiments planned are in
+`teccl/moe_workloads.md`. It replaced `moe` (the expected matrix; `moe_expected` in the phases below)
+on 2026-12-27, which is kept in `demand_gen/archive/`.
 
-```
-picks_e = P(a token's top_k DIFFERENT experts include e), <= 1, summing to top_k
-          (zipf: weights (e+1)^-alpha, draws without replacement, computed exactly;
-           a given load: top_k * share_e, refused above 1)
-B[s][t] = round(tokens_s * token_bytes * sum of picks_e over the experts e on t)
-```
-
-`hot` = `spread` or `packed` puts the hot experts on different GPUs or on the same one. `combine` is
-the transpose: outputs return to the tokens' GPUs. It is an expectation, not a sample. Not included:
-a token sent once per host although several of its experts live there. The file can say that (one
-transfer, several `dst`), but ncclize cannot lower it yet (§7.1).
+A token sent once per host although several of its experts live there is not included. A demand file
+can say it (one transfer, several `dst`), but ncclize cannot lower it yet (§7.1).
 
 ### 4.4 The root quantization is a `ChunkPolicy`
 
@@ -591,9 +587,8 @@ Nothing is built here; this is measured.
 | 5 | hot sender | `matrix`: one row x8 | egress-bound |
 | 6 | locality skew | block matrix: intra-host x4 / inter-host x4 | NVSwitch-bound vs network-bound |
 | 7 | sparse permutation | each rank to one peer | point-to-point, maximal path choice |
-| 8 | MoE expected, uniform popularity | `moe_expected` (alpha 0) | sanity: equals #1 scaled |
-| 9 | MoE expected, alpha 0.8 / 1.2, hot experts spread | `moe_expected` | realistic skew |
-| 10 | MoE expected, alpha 1.2, hot experts packed | `moe_expected` | one hot rank: the worst case EPLB exists to fix |
+| 8 | MoE, popularity 0 | `moe-sample` | sanity: close to #1 scaled |
+| 9 | MoE, popularity 0.4 / 0.8 | `moe-sample` | realistic skew (`teccl/moe_workloads.md` §4) |
 
 **Per run, report:**
 * makespan vs `lower_bound_s`;

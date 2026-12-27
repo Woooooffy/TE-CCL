@@ -155,9 +155,9 @@ Three topologies, three different bottlenecks for the same collective.
 
 * Attention on the new hosts' 16 GPUs, experts on the old hosts' 16 GPUs (HeterMoE's direction:
   newer GPUs gain most on attention).
-* Generator `moe`: 4096 tokens on each attention GPU, 64 experts round-robin over the 16 expert GPUs
-  (4 each), top-8, 16384 bytes per token (8192 x BF16), zipf 0 and 1.2 (`spread` and `packed`). Demand
-  files `teccl/demands/hetero_case1_w3_*.json`, shared by 1a, 1b and 1c.
+* Generator `moe-sample` (`teccl/moe_workloads.md`; until 2026-12-27 `moe` with zipf 1.2): 4096 tokens
+  on each attention GPU, 64 experts on the 16 expert GPUs (4 each, at random), top-8, 16384 bytes per
+  token (8192 x BF16), popularity 0, 0.4 and 0.8, one seed. Demand files `teccl/demands/hetero_case1_w3_*.json`, shared by 1a, 1b and 1c.
 * That makes a bipartite A2AV with zero blocks inside each pool. Combine is its transpose
   (`--phase combine`): a second A2AV, solved separately.
 * Inputs: `teccl/examples/hetero_case1_w3_gen.py`, 54 hierarchical files
@@ -167,9 +167,9 @@ Three topologies, three different bottlenecks for the same collective.
 
   | load | 1a, 1b: N1 / N2 | 1a, 1b: N2t | 1c: N1 / N2 | 1c: N2t | direct, 1a / 1b | direct, 1c |
   |---|---|---|---|---|---|---|
-  | even | 10.7 | 21.5 | 21.5 | 42.9 | = bound | = bound |
-  | zipf 1.2 spread | 15.1 | 21.5 | 30.2 | 42.9 | 25.1 | 50.1 |
-  | zipf 1.2 packed | 18.4 | 21.5 | 36.8 | 42.9 | 62.5 | 125.0 |
+  | even | 10.7 | 21.5 | 21.5 | 42.9 | 10.8 | 21.6 |
+  | pop04 | 11.1 | 21.5 | 22.1 | 42.9 | 17.1 | 34.2 |
+  | pop08 | 11.3 | 21.5 | 22.7 | 42.9 | 25.5 | 50.9 |
 
   `lower_bound_s` in the schedules misses the spine cut (it searches single nodes and hosts), so on
   N2t compare with this table.

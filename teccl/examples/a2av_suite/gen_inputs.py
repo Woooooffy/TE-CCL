@@ -24,9 +24,8 @@ Patterns (#: §11's numbering):
     5 hot_send             row 0 x 8
     6 local_x4 / remote_x4 intra-host blocks x 4 / inter-host blocks x 4 (hosts only: mini)
     7 permutation          rank r sends (P - 1) S to rank r + 1 only
-    8 moe_uniform          expected MoE dispatch among all the GPUs, zipf 0 (= #1)
-    9 moe_z08 / moe_z12    zipf 0.8 / 1.2, hot experts spread over ranks
-   10 moe_z12_packed       zipf 1.2, hot experts packed on rank 0
+    8 moe_even             a sampled MoE dispatch among all the GPUs, experts equally popular
+    9 moe_pop04 / moe_pop08  the same with popularity 0.4 / 0.8 (4 is the extreme hot receiver)
 
 AllGatherV patterns (S is a rank's contribution):
       agv_uniform          every rank S (= ALLGATHER)
@@ -39,8 +38,8 @@ import json
 import os
 import sys
 
-from teccl.demand_gen.applications import moe
 from teccl.demand_gen.basic import from_counts, from_matrix
+from teccl.demand_gen.moe_sample import moe_sample
 from teccl.demand_gen.patterns import nccl_spread, rccl_rotated
 from teccl.solvers.demand import write_demand
 
@@ -78,11 +77,10 @@ def patterns(P, S, gpus, host):
         matrices["local_x4"] = _matrix(P, lambda s, t: 4 * S if same(s, t) else S)
         matrices["remote_x4"] = _matrix(P, lambda s, t: S if same(s, t) else 4 * S)
     out = {name: from_matrix(M, gpus) for name, M in matrices.items()}
-    # tokens * top_k * token_bytes = P * S per GPU, so a block averages S. Two experts per GPU.
-    for name, zipf, hot in (("moe_uniform", 0.0, "spread"), ("moe_z08", 0.8, "spread"),
-                            ("moe_z12", 1.2, "spread"), ("moe_z12_packed", 1.2, "packed")):
-        out[name] = moe(gpus, gpus, experts_per_gpu=2, tokens=1000, token_bytes=P * S // 2000,
-                        top_k=2, zipf=zipf, hot=hot)
+    # tokens * k * token_bytes = P * S per GPU, so a block averages S. Two experts per GPU.
+    for name, popularity in (("moe_even", 0.0), ("moe_pop04", 0.4), ("moe_pop08", 0.8)):
+        out[name] = moe_sample([(gpus, gpus)], tokens_per_gpu=1000, experts_per_group=2 * P, k=2,
+                               popularity=popularity, token_bytes=P * S // 2000, seed=0)
     return out
 
 

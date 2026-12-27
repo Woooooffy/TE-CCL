@@ -43,7 +43,10 @@
         "solution_method": 1,
         "hierarchical": true,
         "hierarchy_prefix": "hetero_case1_b_n1_hierarchical_w3_combine_even",
-        "level_chunking": 8,
+        "level_chunking": {
+            "unit": 8,
+            "rounding": "ceil"
+        },
         "schedule_output_file": "Schedules/hetero_case1_b_n1_hierarchical_w3_combine_even_flat.json"
     }
 }
