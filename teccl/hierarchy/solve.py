@@ -14,7 +14,10 @@ in the dispatch table is a degenerate or optimized instance of that:
     degenerate     no demand, or <= 1 data-bearing node        -> nothing
     crossbar memo  one switch, every data node hanging off it  -> closed form, no Gurobi (a LEVEL
                    keeps it only if it is as fast as any solve could be, see _closed_form_level)
-    flat           no sub-cells, not a crossbar                -> a real formulation (Gurobi)
+    ring memo      one physical cycle, no switch               -> closed form (ring_solve)
+    mesh memo      a CELL whose GPUs are linked pairwise       -> closed form (mesh_solve)
+    flat           no sub-cells, none of the above             -> a real formulation (Gurobi); built
+                   for a level's graph only, a cell's interior raises (_solve_base)
     recursive      topology.cells non-empty                    -> abstract, solve, lower, recurse
 
 That makes the crossbar a MEMOIZED ROW in the base-case table rather than a layer of the design,
@@ -51,7 +54,7 @@ from collections import defaultdict
 from dataclasses import replace
 from typing import Callable, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
-from teccl.hierarchy import crossbar_solve, ring_solve
+from teccl.hierarchy import crossbar_solve, mesh_solve, ring_solve
 from teccl.hierarchy.abstract import abstract, classify_identities, lift_demand
 from teccl.hierarchy.bands import PROLOGUE_BAND, assign_bands, release_of, spread_over_bands
 from teccl.hierarchy.crossbar_solve import IntraFlow, band_rounds
@@ -171,22 +174,27 @@ class _MemoRow(NamedTuple):
     """
     name: str
     matches: Callable[..., bool]          # (topology, cell_fabric: bool) -> bool
-    routing: Callable[..., object]
+    routing: Optional[Callable[..., object]]   # None: the row never matches a level's graph
     schedule_cell: Callable[..., List[IntraFlow]]
     # The row only sends a chunk straight from its cell to each cell that wants it: no copy at the
     # switch, no relay. See _closed_form_level for the check that this is as good as a solve.
     direct_only: bool = False
+    # A cell's budget holds for each GPU pair's own link, not for each GPU's port.
+    per_link: bool = False
 
 
 # ORDER IS SIGNIFICANT, and only for one case: with the algorithm flag set, `should_use_ring` claims
 # a single-switch CELL that `is_crossbar` would claim too, so ring is tested first and the flag can
-# take effect. On every other shape the two predicates are disjoint -- a crossbar has exactly one
-# switch, a ring has none -- so the order is immaterial there.
+# take effect. Otherwise only the ring and mesh predicates overlap, on three GPUs linked pairwise both
+# ways: those stay with the ring row.
 _MEMOIZED_ROWS: Tuple[_MemoRow, ...] = (
     _MemoRow("ring", ring_solve.should_use_ring, ring_solve.ring_routing,
              ring_solve.schedule_cell),
     _MemoRow("crossbar", lambda topo, cell_fabric=False: crossbar_solve.is_crossbar(topo),
              crossbar_solve.crossbar_routing, crossbar_solve.schedule_cell, direct_only=True),
+    # Cells only: a LEVEL whose cells are linked pairwise has routing choices and goes to a solve.
+    _MemoRow("mesh", lambda topo, cell_fabric=False: cell_fabric and mesh_solve.is_full_mesh(topo),
+             None, mesh_solve.schedule_cell, per_link=True),
 )
 
 
@@ -195,8 +203,8 @@ def _memoized_row(topology, cell_fabric: bool = False) -> Optional[_MemoRow]:
 
     `cell_fabric` distinguishes the two dispatch points -- a bottom cell's INTERIOR versus a LEVEL's
     graph -- and is passed to every row rather than interpreted here, so a row that does not care
-    (the crossbar) simply ignores it. Both rows are offered both kinds of graph; neither is
-    restricted to a depth.
+    (the crossbar) simply ignores it. The ring and crossbar rows serve both kinds of graph, at any
+    depth; the mesh row only cells.
     """
     for row in _MEMOIZED_ROWS:
         if row.matches(topology, cell_fabric):
@@ -391,9 +399,9 @@ def cell_switch_copy(ctx: LevelContext, problem: "Subproblem") -> bool:
     same rule the MILP applies to network switches (MILPFormulation.copy_switches). Dropping
     a requested copy is said once, so a per-level `switch_copy` list asking for NVSwitch multicast
     on a topology that declares its NVSwitches self-routing does not silently do something else."""
-    if not level_switch_copy(ctx, problem.depth):
-        return False
     topo = problem.topology
+    if not topo.switch_indices or not level_switch_copy(ctx, problem.depth):
+        return False
     instance = getattr(getattr(ctx, "user_input", None), "instance", None)
     if getattr(instance, "reduction_dual", False):
         # The dual of a reduction: a cell switch's copy is, mirrored, an in-switch merge (NVLS
@@ -594,10 +602,11 @@ def _solve_cell_in_budget(child: Subproblem, ctx: LevelContext, num_epochs: int)
     cell = child.topology.cell
     port_cap = (cell_port_cap(child.topology, cell, ctx.round_rate)
                 if ctx.round_rate is not None else 1.0)
+    per_link = _memoized_row(child.topology, cell_fabric=True).per_link
     for fill in _BAND_FILLS:
         moved = spread_over_bands(child.demands, fill * child.budget_rounds * port_cap, num_epochs,
                                   subdivision=_subdivision_of(child.scale),
-                                  switch_copy=cell_switch_copy(ctx, child))
+                                  switch_copy=cell_switch_copy(ctx, child), per_link=per_link)
         sol = solve_level(replace(child, demands=moved), ctx)
         if fits(sol):
             before = max(r for _c, _b, r in bands_over(first.flows, child.budget_rounds, num_epochs))

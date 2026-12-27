@@ -623,10 +623,12 @@ def _hop_index(j: _Job) -> int:
     return k
 
 
-def _schedule_band(jobs: List[_Job], order: RingOrder, band: int, link_cap: float = 1.0,
+def _schedule_band(jobs: List[_Job], via_switch: Optional[int], band: int, link_cap: float = 1.0,
                    max_rounds: int = 100_000, cell_id: Optional[int] = None,
                    debug: bool = False) -> List[IntraFlow]:
-    """Schedule one band's hop jobs into rounds, bounded by per-directed-link capacity.
+    """Schedule one band's hop jobs into rounds, bounded by per-directed-link capacity. Nothing here
+    is specific to a ring: mesh_solve uses it too. `via_switch` is the switch each hop crosses, None
+    over direct links.
 
     The round loop mirrors `crossbar_solve._schedule_band` -- greedy, priority-ordered, atomic
     multi-round spans -- with one substantive change: capacity is charged to the RING EDGE, not to
@@ -678,7 +680,7 @@ def _schedule_band(jobs: List[_Job], order: RingOrder, band: int, link_cap: floa
                    for j in pending):
                 continue
             raise RuntimeError(
-                f"ring schedule stalled at round {r}, band {band}: "
+                f"link schedule stalled at round {r}, band {band}: "
                 f"{[(j.src, j.dst, j.identity) for j in pending][:8]}")
         ready.sort(key=_key)
         matched: List[str] = []
@@ -691,7 +693,7 @@ def _schedule_band(jobs: List[_Job], order: RingOrder, band: int, link_cap: floa
             for i in range(span):
                 link_used[(j.src, j.dst, r + i)] += needs[i]
             flows.append(IntraFlow(cell=cell_id, identity=j.identity, sender=j.src,
-                                   fanout=unicast(j.dst, order.via_switch), volume=j.volume, band=band,
+                                   fanout=unicast(j.dst, via_switch), volume=j.volume, band=band,
                                    local_round=r, span=span, kind=j.kind, hard=j.hard,
                                    identities=j.identities))
             j.remaining = 0.0
@@ -704,7 +706,7 @@ def _schedule_band(jobs: List[_Job], order: RingOrder, band: int, link_cap: floa
         if debug and matched:
             _p(debug, f"      round {r}: " + "  ".join(matched))
     else:
-        raise RuntimeError(f"ring schedule exceeded {max_rounds} rounds in band {band}")
+        raise RuntimeError(f"link schedule exceeded {max_rounds} rounds in band {band}")
     if debug:
         used = rounds_in(flows)
         verdict = ("OPTIMAL (= bound)" if used == lb else
@@ -797,7 +799,7 @@ def _assert_ports(flows: Sequence[IntraFlow], order: RingOrder, link_cap: float 
 
 
 def _assert_deliveries(flows: Sequence[IntraFlow], demands: Sequence[IntraCellDemand],
-                       order: RingOrder) -> None:
+                       fabric: str) -> None:
     """Every demand's destinations end up holding its identity, and only via hops whose sender
     already held it.
 
@@ -816,7 +818,7 @@ def _assert_deliveries(flows: Sequence[IntraFlow], demands: Sequence[IntraCellDe
         for identity in f.identities:
             if f.sender not in holders[identity]:
                 raise AssertionError(
-                    f"ring hop {f.sender}->{f.receiver} at band {f.band} round {f.local_round} "
+                    f"{fabric}: hop {f.sender}->{f.receiver} at band {f.band} round {f.local_round} "
                     f"forwards identity {identity} that {f.sender} does not hold yet")
             holders[identity].add(f.receiver)
     for d in demands:
@@ -824,7 +826,7 @@ def _assert_deliveries(flows: Sequence[IntraFlow], demands: Sequence[IntraCellDe
         if missing:
             raise AssertionError(
                 f"{d.kind} of identity {d.identity} from {d.src_gpu} never reached {missing} "
-                f"(ring order {list(order.gpus)})")
+                f"({fabric})")
 
 
 # --------------------------------------------------------------------------------------------
@@ -870,7 +872,7 @@ def schedule_cell(cell_id: int, cell: Cell, demands: Sequence[IntraCellDemand],
 
     flows: List[IntraFlow] = []
     for band, bjobs in sorted(by_band.items()):
-        flows += _schedule_band(bjobs, order, band, link_cap=port_cap, cell_id=cell_id,
+        flows += _schedule_band(bjobs, order.via_switch, band, link_cap=port_cap, cell_id=cell_id,
                                 debug=debug)
 
     for j in jobs:
@@ -879,7 +881,7 @@ def schedule_cell(cell_id: int, cell: Cell, demands: Sequence[IntraCellDemand],
                 f"hard ring hop never completed: {j.src}->{j.dst} identity {j.identity}")
     _assert_links(flows, order, link_cap=port_cap)
     _assert_ports(flows, order, link_cap=port_cap)
-    _assert_deliveries(flows, demands, order)
+    _assert_deliveries(flows, demands, f"ring order {list(order.gpus)}")
     if debug:
         bands = sorted({f.band for f in flows})
         peak = max(band_rounds(flows).values(), default=0)

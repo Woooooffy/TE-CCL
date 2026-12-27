@@ -122,7 +122,8 @@ def assign_bands(demands: Sequence[IntraCellDemand]) -> Dict[int, List[IntraCell
 
 
 def spread_over_bands(demands: Sequence[IntraCellDemand], budget: float, num_epochs: int,
-                      subdivision: int = 1, switch_copy: bool = False) -> List[IntraCellDemand]:
+                      subdivision: int = 1, switch_copy: bool = False,
+                      per_link: bool = False) -> List[IntraCellDemand]:
     """The same demands with releases moved later, so that no GPU port is asked for more than
     `budget` (chunks one internal port carries in one band) in any band that runs under a network
     epoch (0..num_epochs-1).
@@ -141,7 +142,10 @@ def spread_over_bands(demands: Sequence[IntraCellDemand], budget: float, num_epo
     Only `release_band` (and that one deadline) changes, never what is delivered, so every later
     step -- dedup, trees, rounds -- sees ordinary demands through `release_of`. The sub-chunks of
     one refined chunk that make the same move stay together, because they are one transfer
-    (crossbar_solve._coalesce_subchunks)."""
+    (crossbar_solve._coalesce_subchunks).
+
+    `per_link`: the cell is a full mesh (mesh_solve), where the budget holds for each GPU pair's own
+    link instead of each GPU's port."""
     groups: Dict[Tuple, List[IntraCellDemand]] = defaultdict(list)
     out: List[IntraCellDemand] = []
     for d in demands:
@@ -154,14 +158,17 @@ def spread_over_bands(demands: Sequence[IntraCellDemand], budget: float, num_epo
         groups[order + (s, ci // max(subdivision, 1), d.src_gpu, tuple(d.dst_gpus),
                         d.kind)].append(d)
 
-    used: Dict[Tuple[int, str, int], float] = defaultdict(float)
+    used: Dict[Tuple, float] = defaultdict(float)
     for key, group in sorted(groups.items(), key=lambda kv: kv[0]):
         d = group[0]
         hard, first = is_hard(d), max(release_of(d), 0)
         volume = sum(x.volume for x in group)
         wanters = [t for t in d.dst_gpus if t != d.src_gpu]
-        load = {("in", t): volume for t in wanters}
-        load["out", d.src_gpu] = volume * (1 if switch_copy else len(wanters))
+        if per_link:
+            load = {(d.src_gpu, t): volume for t in wanters}
+        else:
+            load = {("in", t): volume for t in wanters}
+            load["out", d.src_gpu] = volume * (1 if switch_copy else len(wanters))
         last = min(int(d.deadline_epoch), num_epochs) if hard else num_epochs
         band = next((b for b in range(first, last)
                      if all(used[(b,) + port] + v <= budget + 1e-9 for port, v in load.items())),
