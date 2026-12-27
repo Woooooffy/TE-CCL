@@ -1,0 +1,31 @@
+{
+  "name": "allgatherv",
+  "op": "copy",
+  "generated_by": "python -m teccl.demand_gen fsdp --layer-bytes 1710000000 --shard 0-15:80 --shard 16-23:186 --align 4 --op copy -o teccl/demands/hetero_case2_a_w1_allgatherv.json",
+  "transfers": [
+    {"src": 0, "dst": ["0-23"], "bytes": 49421920},
+    {"src": 1, "dst": ["0-23"], "bytes": 49421920},
+    {"src": 2, "dst": ["0-23"], "bytes": 49421920},
+    {"src": 3, "dst": ["0-23"], "bytes": 49421920},
+    {"src": 4, "dst": ["0-23"], "bytes": 49421920},
+    {"src": 5, "dst": ["0-23"], "bytes": 49421920},
+    {"src": 6, "dst": ["0-23"], "bytes": 49421920},
+    {"src": 7, "dst": ["0-23"], "bytes": 49421920},
+    {"src": 8, "dst": ["0-23"], "bytes": 49421920},
+    {"src": 9, "dst": ["0-23"], "bytes": 49421920},
+    {"src": 10, "dst": ["0-23"], "bytes": 49421920},
+    {"src": 11, "dst": ["0-23"], "bytes": 49421920},
+    {"src": 12, "dst": ["0-23"], "bytes": 49421920},
+    {"src": 13, "dst": ["0-23"], "bytes": 49421920},
+    {"src": 14, "dst": ["0-23"], "bytes": 49421920},
+    {"src": 15, "dst": ["0-23"], "bytes": 49421920},
+    {"src": 16, "dst": ["0-23"], "bytes": 114905964},
+    {"src": 17, "dst": ["0-23"], "bytes": 114905964},
+    {"src": 18, "dst": ["0-23"], "bytes": 114905964},
+    {"src": 19, "dst": ["0-23"], "bytes": 114905964},
+    {"src": 20, "dst": ["0-23"], "bytes": 114905964},
+    {"src": 21, "dst": ["0-23"], "bytes": 114905964},
+    {"src": 22, "dst": ["0-23"], "bytes": 114905964},
+    {"src": 23, "dst": ["0-23"], "bytes": 114905964}
+  ]
+}

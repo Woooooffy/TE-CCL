@@ -1,0 +1,73 @@
+// Heterogeneous Case 2a: 2 x DGX H100 + 2 x GB200 4-GPU VM, 24 GPUs, network N2.
+// Design: teccl/hetero_case2_design.md (section 2).
+//
+// HOSTS. Each host is one NVSwitch node with one link per GPU (a cell, so the hierarchical
+// solve folds it), and every GPU has its own NIC link to the network, as in Case 1.
+//   DGX H100       8 GPUs, NVSwitch 450 GB/s per GPU, NIC 400G (50 GB/s): 400 GB/s per host
+//   GB200 VM       4 GPUs, NVSwitch 900 GB/s per GPU, NIC 400G (50 GB/s): 200 GB/s per host
+// A GB200 VM (Azure ND GB200 v6) is one compute tray with its own NVLink partition, so the two
+// VMs reach each other over the network only (design section 2.5).
+// Every rate is PER DIRECTION (each link carries that much each way).
+//
+// NUMBERING. Old hosts first: srv0, srv1 = h100 (GPUs 0-15), srv2, srv3 = gb200 (GPUs 16-23).
+// The workloads in the design doc rely on this.
+//
+// LATENCY. 700 ns on every link, the rail256 / pod256 convention.
+//
+// NETWORK N2: one leaf per generation, joined by a spine.
+// Each generation's two hosts sit on their own leaf, as bought separately; both leaves reach one
+// spine. The leaves are unequal: 16 NICs on leaf_old, 8 on leaf_new. All cross-generation traffic
+// crosses the spine.
+//   Leaf-to-spine cables run at the leaf's port rate, one cable per port:
+//     leaf_old: 16 x 400G = 800 GB/s against 800 GB/s of NIC downlink
+//     leaf_new: 8 x 400G = 400 GB/s against 400 GB/s of NIC downlink
+//   Non-blocking: uplink equals downlink, so the NICs are the only network bottleneck.
+
+module server_h100() {
+    node nvsw type=nvswitch;
+    for g in (0, 7) {
+        node gpu{g} type=gpu;
+        link gpu{g} nvsw bandwidth=450[GBps] latency=700[ns];
+    }
+}
+
+module server_gb200() {
+    node nvsw type=nvswitch;
+    for g in (0, 3) {
+        node gpu{g} type=gpu;
+        link gpu{g} nvsw bandwidth=900[GBps] latency=700[ns];
+    }
+}
+
+module main() {
+    rdma L2AckInterval=0 L2ChunkSize=4000 Mtu=4096 CcMode=12;
+
+    node leaf_old type=switch;
+    node leaf_new type=switch;
+    node spine type=switch;
+
+    use server_h100() as srv0 cell;
+    for g in (0, 7) {
+        link srv0.gpu{g} leaf_old bandwidth=400[Gbps] latency=700[ns];
+    }
+    use server_h100() as srv1 cell;
+    for g in (0, 7) {
+        link srv1.gpu{g} leaf_old bandwidth=400[Gbps] latency=700[ns];
+    }
+    use server_gb200() as srv2 cell;
+    for g in (0, 3) {
+        link srv2.gpu{g} leaf_new bandwidth=400[Gbps] latency=700[ns];
+    }
+    use server_gb200() as srv3 cell;
+    for g in (0, 3) {
+        link srv3.gpu{g} leaf_new bandwidth=400[Gbps] latency=700[ns];
+    }
+
+    // Leaf-to-spine bundles: parallel cables at the leaf's port rate (one link, ports = cables).
+    for k in (1, 16) {
+        link leaf_old spine bandwidth=400[Gbps] latency=700[ns];
+    }
+    for k in (1, 8) {
+        link leaf_new spine bandwidth=400[Gbps] latency=700[ns];
+    }
+}

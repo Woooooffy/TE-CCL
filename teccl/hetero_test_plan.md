@@ -38,7 +38,7 @@ Record per run, in the group's results table:
 | XML for v-collectives (ncclize layout mode, `chunkbytes`) | P4 | built on branch `vcollectives-ncclize` (ed682c1), not merged; W1 lowered and simulated 2026-12-25, see G4 |
 | Union demand (W4) | P8 | NOT built: W4 blocked |
 | Hierarchy: closed-form crossbar levels, per-cell NVLink rounds | 52e6913 | built |
-| Hierarchy: folding non-crossbar, non-ring hosts | none | not built; only 2b needs it (TODO) |
+| Hierarchy: full-mesh hosts (2b's H200 NVL) | mesh_solve.py | built 2026-12-27; other interiors still raise |
 
 ## 3. Matrix
 
@@ -50,16 +50,16 @@ H = hierarchical, F = flat. W0 is AG (AllGather MILP), RS (ReduceScatter MILP) a
 | G1 | 1a | N1, N2, N2t | W0 | 18 built | none |
 | G2 | 1b | N1, N2, N2t | W0 | 18 built | none |
 | G3 | 1c | N1, N2, N2t | W0 | 18 built | none |
-| G4 | 1a, 1b, 1c | all | W1, W1c | to generate | P4 for XML |
+| G4 | 1a, 1b, 1c | all | W1 | 72 built | none |
 | G5 | 1a, 1b, 1c | all, N2t focus | W2, W2-tp4 | to generate | P4 for XML |
 | G6 | 1a, 1b, 1c | all | W3 dispatch and combine | generated 2026-12-26 (`hetero_case1_w3_gen.py`, 54 hierarchical files since 2026-12-27) | - |
 | G7 | 1a, 1c | all | W4 | to generate | P8 |
 | G8 | 2a | N1, N2, N2t | W0 | topologies and inputs to build | none |
-| G9 | 2a | all | W1-W3 (proposed, §5) | to generate | P4 for XML |
+| G9 | 2a | all | W1; W2, W3 on hold (§5) | W1: 24 built | none |
 | G10 | 2c | 2c-1; 2c-2 at DCI 1/4, 1/16 | W0 | topologies and inputs to build | none |
 | G11 | 2c | all | W1-W3 (proposed, §5) | to generate | P4 for XML |
 | G12 | Case 1 | N1, N2t | W0, W1 | baseline scripts | NCCL ring/tree, ForestColl AG |
-| -- | 2b | -- | -- | TODO | design review; hierarchy folding (Case 2 §3.3) |
+| -- | 2b | -- | -- | TODO | design review |
 
 ## 4. Groups
 
@@ -157,10 +157,10 @@ on N2 (1.20x) and 0.1511 s on N2t (1.26x); RS 0.1467 s (1.22x) and 0.1544 s (1.2
 RS 0.1500 s (1.25x). ncclize leaves 4
 AG send groups unpinned on each, and 1 RS group on N2t.
 
-### G4. W1 / W1c: FSDP AllGatherV / ReduceScatterV, 1a, 1b, 1c
+### G4. W1: FSDP AllGatherV / ReduceScatterV, 1a, 1b, 1c
 
 Demand files `teccl/demands/hetero_case1_*_w1_*.json`: one 1.71 GB layer sharded by
-HBM (Case 1 §4 W1 table), and W1c by compute. Size sweep x0.25 .. x4. N1 expectations are in
+HBM (Case 1 §4 W1 table). Size sweep x0.25 .. x4. N1 expectations are in
 Case 1 §4 (1a 3.6 ms ingress bound vs 4.4 ms without relay; 1b 3.6 ms; 1c 6.4 ms). Until P4,
 record solve results only.
 
@@ -168,7 +168,7 @@ Inputs (72) written by `python -m teccl.examples.hetero_case1_w1_gen`; per setup
 without copies at the network switches, and ReduceScatterV as the reversal of each
 (`dual_schedule_file`, no solve): the first merges at the network switches too
 (`reducing_switch_indices`), the second at GPUs only. NVSwitches never copy or reduce. Shards 1a 32.9 /
-74.0, 1b 35.1 / 71.7, 1c 53.4 / 53.4 MB (1c is uniform). W1c not generated (1a's is 2.27 against 2.25).
+74.0, 1b 35.1 / 71.7, 1c 53.4 / 53.4 MB (1c is uniform).
 
 Results 2026-12-25, laptop. All 72 schedules pass `teccl/examples/hetero_case1_w1_check.py`, a replay
 that does not use the solver's code. Milliseconds; "bound" is host ingress on the old hosts, the same
@@ -327,7 +327,9 @@ Watch:
 
 ### G11. 2c workloads
 
-Proposed in §5; inputs to generate.
+W1 only for now (2026-12-27); W3 is being reworked and W2 waits. Inputs (24) written by
+`python -m teccl.examples.hetero_case2_w1_gen`, described with their bounds and first results in Case 2
+§2.7. Replay the schedules with `python teccl/examples/hetero_case1_w1_check.py 2a`.
 
 ### G12. Baselines
 
@@ -348,6 +350,7 @@ clean protocol.
 ## 6. 2b (TODO)
 
 Design proposed in Case 2 §3 and parked 2026-12-25. Before it gets a group:
-* decide between leaving the PCIe hosts unfolded and building interior folding (Case 2 §3.3, §6.1);
+* ~~fold the PCIe hosts or not~~: H200 NVL folds, RTX PRO does not (decided 2026-12-27, Case 2 §3.3);
 * settle the RTX PRO 6000 dense BF16 figure;
-* check the hierarchical AllGather MILP on a ~42-node coarse graph.
+* ~~topologies~~: built 2026-12-27, trial W0 results in Case 2 §3.4;
+* AllGather MILP: N1 (34 nodes) finds a schedule in 45 s, unproven; N2 and N2t not tried yet.

@@ -1,7 +1,7 @@
 # Heterogeneous Case 2: mixed GPU generations AND mixed GPU counts per host
 
 Status: DESIGN 2026-12-25. 2a decided; 2c decided at 200 GPUs (§4); 2b proposed and parked as
-TODO (§3). Nothing built. Run list: `teccl/hetero_test_plan.md`.
+TODO (§3). Built 2026-12-27: 2a's topologies and W1 inputs (§2.7), 2b's topologies (§3.4; no inputs yet). Run list: `teccl/hetero_test_plan.md`.
 Companion to `teccl/hetero_case1_design.md` (same rate conventions, same workloads W0-W4, same
 hierarchy fixes); read that first.
 
@@ -133,13 +133,59 @@ hop; 1b and 1c remain the S10 instances.
   the H100 cells and 1 on the GB200 cells, the same as 1a.
 * **Latency** 700 ns on every link.
 
-### 2.6 Files (to build)
+### 2.6 Files
 
-`teccl/topologies/hetero_case2_a_{n1,n2,n2t}.topo`, and W0 inputs as in Case 1 §3:
+Built: `teccl/topologies/hetero_case2_a_{n1,n2,n2t}.topo`, and the W1 inputs of §2.7. To build, W0
+inputs as in Case 1 §3:
 `teccl/examples/sample_inputs/hetero_case2_a_<net>_{hierarchical,flat}_{allgather_milp[_holder],
 reduce_scatter_milp[_holder],alltoall}.json` (18). Epochs: AllGather / ReduceScatter SLOWEST_LINK
 (one 1 GB chunk at 50 GB/s = 0.02 s, so the N1 bound is 5 epochs) with 8 epochs; AllToAll root
 epoch pinned so the N1 bound is a whole number of epochs (0.04 s gives 10).
+
+### 2.7 W1: one FSDP layer sharded by HBM (built 2026-12-27)
+
+AllGatherV collects a 1.71 GB layer on every GPU; ReduceScatterV sums its gradients into the shards.
+80 : 186 GB = 40 : 93, so with UNIT = 1,235,548 bytes (1.71 GB over 16 x 40 + 8 x 93 = 1,384 units,
+rounded down to 4 bytes) a shard is 49.4 MB on an H100 GPU and 114.9 MB on a GB200 GPU. The new pool
+owns 54 % of the layer.
+
+Bounds (bandwidth only):
+
+| AllGatherV | N1, N2 | N2t | binding resource |
+|---|---|---|---|
+| any schedule | 6.25 ms | 6.25 ms | GB200 VM ingress, 1,250 MB / 200 GB/s |
+| no switch copy, no host relay | 6.9 ms | 9.2 ms | GB200 VM egress, 3 x 460 MB; N2t: `leaf_new` uplink, 4 x 460 MB / 200 GB/s |
+
+Uniform shards would need 7.1 ms: a VM would take in 1,425 MB. ReduceScatterV mirrors all of this.
+
+Files: demands `teccl/demands/hetero_case2_a_w1_{allgatherv,reduce_scatterv}.json`; inputs
+`hetero_case2_a_<net>_{hierarchical,flat}_w1_{allgatherv_milp[_nocopy],
+reduce_scatterv_{innet,gpu}_reversed}.json` (24), written by `teccl/examples/hetero_case2_w1_gen.py`,
+whose docstring derives the chunk sizes and epochs.
+
+First results, hierarchical, laptop 2026-12-27 (3-5 s each). All 12 pass
+`python teccl/examples/hetero_case1_w1_check.py 2a`, a replay that does not use the solver's code, and
+lower to XML that passes `verify_ncclize`; not simulated. Milliseconds, (x bound):
+
+| | AG copy | AG no copy | RS in-network | RS GPUs only |
+|---|---|---|---|---|
+| N1 | 6.732 (1.08x) | 6.941 (1.11x) | 6.699 (1.07x) | 6.941 (1.11x) |
+| N2 | 6.842 (1.09x) | 6.941 (1.11x) | 6.787 (1.09x) | 6.941 (1.11x) |
+| N2t | 6.897 (1.10x) | 6.853 (1.10x) | 6.864 (1.10x) | 6.787 (1.09x) |
+
+* Every AllGatherV finishes its network phase at 6.326 ms, the least this chunk size allows; the rest
+  is NVLink fan-out of the last arrivals.
+* The taper costs nothing without switch copies either: the schedule relays through hosts instead (192
+  relayed chunks on N2t against 64 on N1 / N2), so the 9.2 ms of direct sends never appears.
+* ncclize leaves 45-59 of about 590 paced reductions unpinned in each ReduceScatterV (they may start
+  early), and none in the AllGatherVs. Simulate the ReduceScatterVs before quoting their times.
+
+Flat (57.5 MB chunks, 12 schedules): 8.04 ms (1.29x) on every network, AG and RS, with and without
+in-network support. All pass the replay. That is 7 epochs, the least possible on this grid: a VM needs
+6 to take in its 24 outside chunks and one more to fan out the last. The gap to hierarchical is the
+coarser grid, not solver quality. The solver does not prove it (its floor is 4 epochs), so a solve
+always runs to its 3 min limit; the slowest, N2 without copies, reached 7 epochs after 92 s. Traffic was
+not minimized. Not lowered to XML.
 
 ## 3. Scenario 2b: four host interiors on one Ethernet fabric (proposed)
 
@@ -192,32 +238,30 @@ Derived, not published as such:
 
 ### 3.3 Modelling the PCIe hosts
 
-* **What the hierarchy can fold.** A host folds into one coarse node only if it passes two rules:
-  * R1 (`dsl_topology.py`, the external-switch assert): every link leaving a cell starts at a GPU,
-    because the coarse graph's edges are owned by boundary GPUs.
-  * R2 (`solve._solve_base`): the cell's interior is a crossbar (one switch, every GPU on it, no
-    GPU-GPU link) or a ring. Anything else raises `NotImplementedError`, because no formulation
-    runs on a cell's interior yet.
-* **Neither PCIe host passes.**
-  * RTX PRO server: the CX-8 is both the pair's PCIe switch and its NIC, so it holds the leaf port.
-    A cell around one pair is a crossbar (passes R2) but fails R1. Moving the CX-8 out of the cell,
-    the SyCCL way, leaves two GPUs with nothing between them. The whole server fails R1, and its
-    four pairs are not even connected inside the server.
-  * H200 NVL host: with its NICs outside the cell it passes R1, but a 4-clique of direct NVLink
-    links with no switch is neither a crossbar nor a ring (fails R2).
-* **So their GPUs are not cells.** They sit at the coarse level as individual GPUs, as
-  `syccl_a100_32gpu.topo` already places its shared NICs (`type=pcie`, outside the cell). The DGX
-  hosts stay cells.
-* **Coarse graph size.** The coarse graph then has 3 DGX cells, 24 PCIe-host GPUs, 12 NIC nodes and
-  the switches, about 42 nodes. That is the scalability risk of 2b's hierarchical AllGather MILP.
-* **RTX PRO server.** Per CX-8, one `pcie` node.
-  * Two GPU links at 64 GB/s, one 800G port to the leaf.
-  * No link between CX-8s: cross-pair traffic goes CX-8 -> leaf -> CX-8, as NCCL does on this
-    server.
+Decided 2026-12-27: the H200 NVL server is a cell, the RTX PRO server is not.
+
+* **RTX PRO server: left unfolded, by nature and not for lack of code.** All of a GPU's traffic, to its
+  pair-mate, to the other pairs and to other hosts, goes through its one PCIe link to the CX-8. Traffic
+  inside the server and between servers contends for the same link, so they cannot be two levels of a
+  hierarchy. Its GPUs and NICs are nodes of the coarse graph.
+  * `abstract()` makes each GPU outside a cell a cell of one (2026-12-27), so it has a port map and
+    identities like any cell. Before that, lowering such a schedule failed.
+  * Per CX-8, one `pcie` node: two GPU links at 64 GB/s and one 800G port to the leaf.
+  * No link between CX-8s: cross-pair traffic goes CX-8 -> leaf -> CX-8, as NCCL does on this server.
   * The path through the CPU root complex is left out, since NCCL does not use it.
-* **H200 NVL server.**
-  * Six GPU-GPU links at 150 GB/s.
-  * Two `pcie` NIC nodes, each with two GPU links at 64 GB/s (Gen5 x16) and one 400G port.
+* **H200 NVL server: a cell.** In-host traffic has its own links (NVLink), separate from the PCIe links to
+  the NICs.
+  * Six GPU-GPU links at 150 GB/s, inside the cell.
+  * Two `pcie` NIC nodes outside the cell, as `syccl_a100_32gpu.topo` places its shared NICs, each with
+    two GPU links at 64 GB/s (Gen5 x16) and one 400G port. A cell's external links must start at its GPUs
+    (the external-switch assert in `dsl_topology.py`); this is the only rule on what may be a cell.
+  * Its interior is scheduled in closed form by `teccl/hierarchy/mesh_solve.py` (built 2026-12-27): direct
+    sends, or each chunk to one receiver that passes it on, whichever is shorter in each band. Without a
+    closed form a cell's interior raises in `solve._solve_base`; it does not fall back to a solve.
+  * Fixture `teccl/topologies/dsl_test_files/mesh_hosts.topo` (2 x H200 NVL + 1 x DGX H100, one switch), W0
+    hierarchical: AllToAll 0.493 s (bound 0.48), AllGather 0.127 s (bound 0.12), both lowered to XML.
+* **Coarse graph size.** 5 cells, 16 RTX PRO GPUs, 12 NIC nodes and 1-3 switches: 34-36 nodes (40-42
+  with the H200 NVL GPUs unfolded).
 * **Switch copy.** `pcie` nodes are not programmable switches, so they never copy (memory
   `switch_copy_programmable_only`).
 
@@ -242,6 +286,21 @@ networks. Rail-optimized is again too small to build at 36 ports.
 **Assumption: one Spectrum-X fabric.** The PCIe servers' Enterprise RAs specify Spectrum-X, while
 the DGX SuperPOD reference architectures specify InfiniBand. DGX's CX-7s also run Ethernet, so 2b
 puts everything on Spectrum-X, stated as the deployment.
+
+**Files (2026-12-27).** `teccl/topologies/hetero_case2_b_{n1,n2,n2t}.topo`. Trial W0 solves, 1 GB chunks,
+hierarchical, on the laptop (no committed inputs yet):
+
+| | N1 | N2 | N2t |
+|---|---|---|---|
+| AllToAll (bound 1.76 s) | 1.878 s | 1.877 s | 2.020 s (0.25 s epochs; 0.125 s splits chunks too finely to lower) |
+| AllGather, switch copy on (bound ~0.73 s) | 0.840 s (45 s limit, not optimal) | not run | not run |
+
+The AllToAll schedules replay cleanly (each chunk delivered once, no link over its rate) and lower to XML.
+
+**Fixed 2026-12-27: sends that split at a CX-8.** When a chunk reached the central switch twice and both copies
+went on to one CX-8, for its two GPUs, the MILP's extraction attached both to one arrival. The result was a send
+that splits at a CX-8, which cannot copy, and the switch program was refused. Each copy is now traced to its own
+arrival. A re-solve of the N1 AllGather (0.833 s) replays cleanly and lowers to XML and a switch program.
 
 ### 3.5 What 2b tests, and its W0 lower bounds
 
@@ -356,18 +415,17 @@ in 2c-1 it is the H100 pod, opposite to 2a, where it is the new pool.
 | | new topology features | known gaps it touches |
 |---|---|---|
 | 2a | unequal crossbar cells (4, 8) | none known |
-| 2b | PCIe hosts left unfolded (GPUs at the coarse level), shared `pcie` NICs, NVLink mesh, a CX-8 that is NIC and PCIe switch | coarse graph ~42 nodes for the AllGather MILP; a cell formulation solve (the `NotImplementedError` in `_solve_base`) would let these hosts fold instead |
+| 2b | RTX PRO hosts left unfolded, H200 NVL hosts folded (NVLink mesh, built), shared `pcie` NICs, a CX-8 that is NIC and PCIe switch | coarse graph of 34-36 nodes for the AllGather MILP |
 | 2c | 72-port crossbar cell, rail mismatch, 50 us DCI link | 72-port colouring cost; flat solves infeasible |
 
 ## 6. Open decisions
 
-1. 2b: the PCIe hosts as unfolded GPUs (needs nothing new), or build the cell formulation solve
-   so they fold.
+1. ~~2b: fold the PCIe hosts or not~~ DECIDED 2026-12-27: H200 NVL folds, RTX PRO does not (§3.3).
 2. ~~2c size~~ DECIDED 2026-12-25: 200 GPUs (1 rack + 16 DGX H100). Zorse's largest cluster is
    128 GPUs, so there is no reason to force 256.
 3. 2c-2 DCI tapers: 1/4 and 1/16 as proposed, or other points.
-4. Which of W1-W4 apply to each scenario (W1's shards by memory: 2a 186 vs 80 GB; 2b 180 / 80 /
-   96 / 141 GB).
+4. Which of W1-W4 apply to each scenario (W1's shards by memory: 2a 186 vs 80 GB, built, §2.7;
+   2b 180 / 80 / 96 / 141 GB).
 
 ## References
 

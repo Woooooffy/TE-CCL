@@ -121,8 +121,8 @@ One FSDP unit = one layer, 1.71 GB, owned by the 32 ranks in proportion to their
 | 1b | 35.1 MB (141 GB) | 71.7 MB (288 GB) | 2.04 |
 | 1c | 53.4 MB | 53.4 MB | 1 (uniform data; heterogeneity is in the NICs only) |
 
-Variant W1c: shards proportional to compute (1a 989 : 2250, 1c 312 : 989), the Whale-style split, as
-a sensitivity. Demand files: `teccl/demands/hetero_case1_<a|b|c>_w1_*.json` (generator `fsdp`).
+Sharding by compute instead (W1c) was dropped 2026-12-27: on 1a and 2a its ratio is within 10 % of
+the HBM one. Demand files: `teccl/demands/hetero_case1_<a|b|c>_w1_*.json` (generator `fsdp`).
 
 Expected bottlenecks on N1 (my fluid estimates, AllGather, one layer; to be checked against the
 solver's `lower_bound_s`):
@@ -192,7 +192,7 @@ Hosts A and B carry both, which is the interference the union report shows.
 | step | workloads | topologies | needs |
 |---|---|---|---|
 | 1 | W0 | 1c-N1, then 1a/1b N1, then N2 | built; hierarchical runs blocked, §7 |
-| 2 | W1 AG/RS, then W1c | all | built (demand files) |
+| 2 | W1 AG/RS | all | built (demand files) |
 | 3 | W2, W2-tp4 | all, N2 tapered (kept for 1a / 1b too, 2026-12-24) | built; demand file to generate |
 | 4 | W3 | all | built (demand files) |
 | 5 | W4 | 1a, 1c | demand P8: one file can hold it, ncclize cannot lower it yet |
