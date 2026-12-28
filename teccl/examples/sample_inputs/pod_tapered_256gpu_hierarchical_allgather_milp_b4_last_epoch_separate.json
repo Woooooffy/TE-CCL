@@ -1,0 +1,47 @@
+{
+    "_comment": "pod_tapered_256gpu_hierarchical_allgather_milp_b4_relay.json with reduce_last_epoch: tiers makespan > last_epoch > host_relay > switch_chain. Makespan is a call of its own; the three after it are one call each (tiers_in_one_call false). For timing against ..._onecall.json, which differs only in that switch and the output names.",
+    "TopologyParams": {
+        "topo_file": "teccl/topologies/pod_tapered_256gpu.topo",
+        "name": "PodTapered256",
+        "chassis": 1,
+        "chunk_size": 1
+    },
+    "GurobiParams": {
+        "time_limit": 6,
+        "output_flag": 1,
+        "log_to_console": 0,
+        "log_file": "_pod_tapered_256gpu_hierarchical_allgather_milp_b4_last_epoch_separate",
+        "mip_gap": 0.0001,
+        "mip_focus": 1,
+        "feasibility_tol": 0.0001,
+        "intfeas_tol": 0.0001,
+        "optimality_tol": 0.0001
+    },
+    "InstanceParams": {
+        "collective": 1,
+        "formulation": 1,
+        "num_chunks": 1,
+        "epoch_type": 2,
+        "epoch_multiplier": 1,
+        "epoch_duration": -1,
+        "num_epochs": 8,
+        "alpha_threshold": 0.1,
+        "switch_copy": [
+            true,
+            false
+        ],
+        "switch_pipeline": true,
+        "symmetry": false,
+        "switch_no_drop": true,
+        "objective_type": 6,
+        "solution_method": 1,
+        "hierarchical": true,
+        "hierarchy_prefix": "pod_tapered_256gpu_hierarchical_allgather_milp_b4_last_epoch_separate",
+        "hierarchy_side_outputs": true,
+        "schedule_output_file": "Schedules/pod_tapered_256gpu_hierarchical_allgather_milp_b4_last_epoch_separate_flat.json",
+        "milp_chunking": 4,
+        "reduce_relay": true,
+        "reduce_last_epoch": true,
+        "tiers_in_one_call": false
+    }
+}
