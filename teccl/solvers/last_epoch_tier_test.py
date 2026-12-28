@@ -9,7 +9,8 @@ schedules of the same makespan, the one with the fewest demands completing in th
       counted off the schedule, it is no larger than without the tier, the tiers after it do not
       raise it, and the schedule passes milp_trace_test's validator.
   [3] a one-epoch schedule has no such tier, and the tiers after it still run with their own limits.
-  [4] off (the default), the tier list is what it was; with reduce_traffic off it is not optimized.
+  [4] with reduce_traffic off the tier is not optimized. (lexicographic_test's _solve, used here,
+      leaves the tier off unless asked; InstanceParams has it on by default.)
   [5] the multi-objective call for the tiers after makespan, solved to gap 0: each tier's value is
       its least with the tiers above it pinned (checked by solving them one by one here), and the
       log reports that value as its lower bound. Also with a single tier after makespan.
@@ -58,8 +59,8 @@ def _late(f):
 
 def test_known_answer():
     ui = dict(num_epochs=5, epoch_duration=1.0)
-    plain, tier = _solve(_probe(SlowGpuStar), **ui), _solve(_probe(SlowGpuStar),
-                                                            reduce_last_epoch=True, **ui)
+    plain = _solve(_probe(SlowGpuStar), reduce_last_epoch=False, **ui)
+    tier = _solve(_probe(SlowGpuStar), reduce_last_epoch=True, **ui)
     assert _late(plain)[0] == 2 and _late(tier) == (2, 1), (_late(plain), _late(tier))
     assert _tiers(tier)["last_epoch"] == 1, _tiers(tier)
     _check_schedule(tier, "SlowGpuStar")
@@ -70,7 +71,7 @@ def test_instances():
     ran = 0
     for name, build, ui in _instances():
         try:
-            plain = _solve(build, reduce_relay=True, **ui)
+            plain = _solve(build, reduce_relay=True, reduce_last_epoch=False, **ui)
             tier = _solve(build, reduce_relay=True, reduce_last_epoch=True, **ui)
         except Exception as e:
             if "size-limited license" in str(e):
@@ -100,7 +101,7 @@ def test_one_epoch():
 
 def test_off():
     f = _solve(lambda: _dsl("mini_1gpu_1nic"), reduce_last_epoch=True, reduce_traffic=False)
-    plain = _solve(lambda: _dsl("mini_1gpu_1nic"), reduce_traffic=False)
+    plain = _solve(lambda: _dsl("mini_1gpu_1nic"), reduce_last_epoch=False, reduce_traffic=False)
     assert _tiers(f)["makespan"] == _tiers(plain)["makespan"]
     assert _tiers(f)["last_epoch"] == _late(f)[1], (_tiers(f), _late(f))
     print("  [4] reduce_traffic off: the tier is only read, not optimized")
@@ -136,7 +137,7 @@ def test_one_call():
                 ("SlowGpuStar", _probe(SlowGpuStar), dict(star, reduce_last_epoch=True,
                                                           reduce_relay=True)),
                 ("mini_1gpu_1nic", mini, dict(reduce_last_epoch=True, reduce_relay=True)),
-                ("mini_1gpu_1nic, one later tier", mini, {})):
+                ("mini_1gpu_1nic, one later tier", mini, dict(reduce_last_epoch=False))):
             lines.clear()
             f = _solve(build, **ui)
             _check_schedule(f, name)

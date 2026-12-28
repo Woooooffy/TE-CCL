@@ -34,7 +34,7 @@ EXAMPLES = "teccl/topologies/topology-dsl-frontend/examples"
 
 
 def _ui(epoch_type=EpochType.SLOWEST_LINK, reduce_traffic=True, reduce_relay=False,
-        collective=Collective.ALLGATHER,
+        reduce_last_epoch=False, collective=Collective.ALLGATHER,
         num_epochs=-1, epoch_duration=-1, **instance):
     ui = UserInputParams()
     ui.instance = InstanceParams(
@@ -42,6 +42,7 @@ def _ui(epoch_type=EpochType.SLOWEST_LINK, reduce_traffic=True, reduce_relay=Fal
         epoch_type=epoch_type, epoch_duration=epoch_duration, num_epochs=num_epochs,
         objective_type=ObjectiveType.LEXICOGRAPHIC, solution_method=SolutionMethod.ONE_SHOT,
         switch_copy=True, reduce_traffic=reduce_traffic, reduce_relay=reduce_relay,
+        reduce_last_epoch=reduce_last_epoch,
         schedule_output_file=os.path.join(tempfile.mkdtemp(), "s.json"), **instance)
     ui.gurobi.output_flag = 0
     return ui

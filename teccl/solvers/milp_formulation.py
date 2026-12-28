@@ -1426,7 +1426,7 @@ class MILPFormulation(BaseFormulation):
 
           tier 0, makespan:     the epoch by which every demand is met (makespan_tier), with the
                                 epochs before makespan_lower_bound fixed as not done.
-          last_epoch:           only with InstanceParams.reduce_last_epoch: the demands that
+          last_epoch:           unless InstanceParams.reduce_last_epoch is off: the demands that
                                 complete in the schedule's last epoch (last_epoch_tier). Which
                                 epoch that is comes out of the makespan solve, so the entry here
                                 has no expression (None) and solve_lexicographic fills it in.

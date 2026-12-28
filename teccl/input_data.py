@@ -76,7 +76,7 @@ class ObjectiveType(Enum):
             multi-objective support, in strictly decreasing priority. The tiers differ by
             formulation (LPFormulation / MILPFormulation.hierarchical_objective_tiers):
               LP    latency > host relay > switch chain
-              MILP  makespan > last epoch (only with InstanceParams.reduce_last_epoch) >
+              MILP  makespan > last epoch (unless InstanceParams.reduce_last_epoch is off) >
                     host relay (unless InstanceParams.reduce_relay is off) >
                     switch chain
             where
@@ -356,8 +356,8 @@ class InstanceParams:
     # cannot tell a last epoch in which one chunk lands from a full one, and whatever is done with
     # a chunk after it lands can start sooner when it lands sooner. The tier reads only this
     # level's demands and epochs, so every MILP level of a hierarchical solve gets the same one.
-    # Does nothing with reduce_traffic off. Off by default.
-    reduce_last_epoch: bool = False
+    # Does nothing with reduce_traffic off. On by default since 2026-12-28.
+    reduce_last_epoch: bool = True
     # MILP only, LEXICOGRAPHIC: next in that second step, minimize the sends GPUs forward for
     # others, before switch_chain, for shorter dependency chains. False leaves that tier out, and it
     # does nothing with reduce_traffic off. On by default since 2026-12-20.

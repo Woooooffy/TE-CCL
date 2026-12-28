@@ -76,6 +76,7 @@ def solve(topology, objective_type, formulation=Formulation.MILP,
         objective_type=objective_type,
         objective_latency_rel_tol=latency_rel_tol,
         objective_relay_rel_tol=relay_rel_tol,
+        reduce_last_epoch=False,    # the tiers under test are the other three
         # The LP aggregates flow per source and has no notion of copy; AllGather on it is only
         # meaningful with switch replication off (see TECCLSolver.get_solver).
         switch_copy=(formulation != Formulation.LP),

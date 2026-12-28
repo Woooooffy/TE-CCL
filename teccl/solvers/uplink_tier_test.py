@@ -64,7 +64,7 @@ def _solve(**instance):
         collective=Collective.ALLGATHER, formulation=Formulation.MILP, num_chunks=1,
         epoch_type=EpochType.SLOWEST_LINK, num_epochs=6,
         objective_type=ObjectiveType.LEXICOGRAPHIC, solution_method=SolutionMethod.ONE_SHOT,
-        switch_copy=False, reduce_traffic=True, reduce_relay=True,
+        switch_copy=False, reduce_traffic=True, reduce_relay=True, reduce_last_epoch=False,
         schedule_output_file=os.path.join(tempfile.mkdtemp(), "s.json"), **instance)
     ui.gurobi.output_flag = 0
     with contextlib.redirect_stdout(io.StringIO()):

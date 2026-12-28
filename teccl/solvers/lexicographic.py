@@ -2,8 +2,8 @@
 ObjectiveType.LEXICOGRAPHIC for the MILP: makespan in one Gurobi call, every tier after it in a
 second, multi-objective call.
 
-The MILP's tiers are makespan > last_epoch > host_relay > switch_chain, with last_epoch only when
-InstanceParams.reduce_last_epoch is on and without host_relay when InstanceParams.reduce_relay is
+The MILP's tiers are makespan > last_epoch > host_relay > switch_chain, without last_epoch when
+InstanceParams.reduce_last_epoch is off and without host_relay when InstanceParams.reduce_relay is
 off (MILPFormulation.hierarchical_objective_tiers).
 Makespan is a call of its own because it is searched differently: restricted to equivariant
 schedules first, with its own stops, and what follows depends on its answer (solve_lexicographic).
