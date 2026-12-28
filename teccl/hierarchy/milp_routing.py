@@ -354,9 +354,11 @@ def _solve_cell_placement(cell: int, groups: Sequence[MilpGroup], transits: Sequ
         n[K, g]       in 0..φK  identities of arriving column K that land on GPU g
         f[K, T, g]    in 0..φK  identities of K that forward send T sends from GPU g
         r[K, T, g]    >= 0      ...of those, how many did not land on g (an intra-cell relay)
+        u[g, e, k]    in [0,1]  GPU g lands a k-th identity in epoch e
 
         sum_c y[d, c] = 1, sum_d y[d, c] = φc, sum_g z[d, c, S, g] = y[d, c]   (as before)
         sum_g n[K, g] = φK, sum_g f[K, T, g] = φK, r >= f - n
+        sum_K n[K, g] = sum_k u[g, e, k]   over the columns K held from epoch e
         f[K, T, g] = n[K, g]   for a forward T that leaves in K's arrival epoch: the chunk is still
                                on the GPU it landed on, so each identity re-sends from there
         per (GPU, out-link, epoch):  sum z / span + sum f / span <= the fine uplink's capacity
@@ -385,7 +387,17 @@ def _solve_cell_placement(cell: int, groups: Sequence[MilpGroup], transits: Sequ
     Cost: `_TierWeights` -- an egress relay (own identity not leaving from its holder, or a
     forwarded identity not leaving from where it landed) >> an ingress miss (a landing that no GPU
     wanting the identity can take, own columns as before, arriving ones by the share of their
-    group's identities that do not want the GPU) >> the epoch tie-break on relayed first sends.
+    group's identities that do not want the GPU) >> two tie-breaks of equal rank: the epoch one on
+    relayed first sends, and SPREAD.
+
+    SPREAD: the k-th identity a GPU lands in one epoch costs k, so landings even out over the GPUs
+    wherever the links allow (3 + 3 costs 12, 4 + 2 costs 13). A GPU fans out what it lands, so an
+    epoch's fan-out lasts as long as its busiest GPU; without this any split that fits is as good as
+    any other, and six bundles of 4 landed on six of a pod256 host's 8 GPUs (a tail of 28 rounds
+    after the last epoch, where 3 on each takes 21). The costs rise with k, so the u fill in order
+    and need not be integer. The two tie-breaks sum to less than one ingress miss. They share a rank
+    because ranking one below the other would push its coefficients under the solver's 1e-6
+    tolerance; they compete only where a forward and a first send want the same uplink.
 
     `group_of` maps every column (first cell, index) to its group, so an arriving column's
     identities are known for the ingress preference; without it arriving landings cost nothing.
@@ -437,6 +449,19 @@ def _solve_cell_placement(cell: int, groups: Sequence[MilpGroup], transits: Sequ
                 var(("f", t.key, T, gw), ub=phi)
                 if not t.tight(T):
                     var(("r", t.key, T, gw), ub=phi, is_int=False)
+    landing_on: Dict[Tuple[int, int], List[_Transit]] = defaultdict(list)    # (GPU, epoch held from)
+    for t in transits:
+        for h in landing_gpus[t.key]:
+            landing_on[h, t.ready].append(t)
+    seats: Dict[Tuple[int, int], List[int]] = {}
+    for (h, e), ts in landing_on.items():
+        fits: Dict[int, int] = defaultdict(int)           # in-link -> identities it can deliver by e
+        for t in ts:
+            cap = _ingress_epoch_capacity(t.leg, [h], mapping, fine_topology, epoch_duration)[h]
+            nb = t.leg.ingress_neighbor
+            fits[nb] = max(fits[nb], int((cap + snap_tolerance()) * t.leg.occupancy))
+        most = min(sum(fits.values()), sum(fill[t.key] for t in ts))
+        seats[h, e] = [var(("u", h, e, k), is_int=False) for k in range(1, most + 1)]
     n = len(index)
 
     horizon = 1 + max([S.epoch for sends in first.values() for S in sends]
@@ -473,6 +498,11 @@ def _solve_cell_placement(cell: int, groups: Sequence[MilpGroup], transits: Sequ
                 share = sum(h not in targets.get((d, cell), ()) for d in members) / len(members)
                 wants_any = any(targets.get((d, cell)) for d in members)
                 cost[index[("n", t.key, h)]] = w.ingress * share * wants_any
+    # The epoch tie-break sums to < 0.5 (_TierWeights); so does this, whatever lands where.
+    spread = 0.5 / (1 + sum(k for js in seats.values() for k in range(1, len(js) + 1)))
+    for js in seats.values():
+        for k, j in enumerate(js, start=1):
+            cost[j] = spread * k
 
     rows: List[Tuple[Dict[int, float], float, float]] = []
     for g, d in ids:
@@ -507,6 +537,11 @@ def _solve_cell_placement(cell: int, groups: Sequence[MilpGroup], transits: Sequ
                     if ("n", t.key, gw) in index:
                         row[index[("n", t.key, gw)]] = 1.0
                     rows.append((row, 0.0, np.inf))
+
+    for (h, e), ts in landing_on.items():
+        row = {index[("n", t.key, h)]: 1.0 for t in ts}
+        row.update((j, -1.0) for j in seats[h, e])
+        rows.append((row, 0.0, 0.0))
 
     # Capacity: per (GPU, link, epoch), every use of the link by this cell.
     tol = snap_tolerance()
@@ -577,9 +612,11 @@ def _solve_cell_placement(cell: int, groups: Sequence[MilpGroup], transits: Sequ
 
 def _solve_mip(cost: np.ndarray, A, lb: np.ndarray, ub: np.ndarray, integer: np.ndarray,
                upper: np.ndarray) -> Tuple[Optional[np.ndarray], str]:
-    """The placement MIP, solved by teccl.small_mip (Gurobi first, HiGHS when it cannot)."""
+    """The placement MIP, solved by teccl.small_mip (Gurobi first, HiGHS when it cannot). Exactly:
+    a host that relays costs tens of thousands, and the default 1e-4 gap on that is more than all
+    of the tie-breaks."""
     from teccl.small_mip import solve_mip
-    return solve_mip(cost, A, lb, ub, integer, upper, name="cell_placement")
+    return solve_mip(cost, A, lb, ub, integer, upper, name="cell_placement", exact=True)
 
 
 def _label_identities(chosen, transits: Dict[int, List[_Transit]],

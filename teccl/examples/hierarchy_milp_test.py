@@ -6,6 +6,7 @@ Gurobi-free:
   [3] a column's sends are each placed once (A -> B -> C: two sends, co-located forward); Q == 1
   [4b] a transit cell lands where it can also forward
   [4c] a switch copy is ONE fine send with two branches, one gateway, one uplink charge
+  [4f] landings spread over the GPUs the links allow, below every relay the placement can avoid
   [4d] a child level's switch copy stays one transfer through rebase and the stitch
   [4e] with switch copy, a cell's NVSwitch fan-out is one multicast transfer
   [4] occupancy pacing, and the rate check counting a multi-epoch send in every epoch it covers
@@ -31,6 +32,7 @@ import numpy as np
 
 from teccl.hierarchy.abstract import abstract, coarsify_demand
 from teccl.hierarchy.milp_routing import (MilpGroup, PreservingDemand, _place_column,
+                                          _solve_cell_placement, _transits,
                                           coarsify_demand_preserving, lower_integral)
 from teccl.hierarchy.reconstruct import (IdentityResolution, _assert_rate_within_capacity,
                                          snap_tolerance)
@@ -234,6 +236,76 @@ def test_switch_copy_send_charged_once():
         [send] = [p for p in res.pieces if p.sender == 4 and p.epoch == k]
         assert len(send.fanout) == 2, f"epoch {k}: one send from g4, branches to A and C: {send}"
     print("  [4c] switch copy: one fine send, two branches -- one gateway, charged once (g4 at 100%)")
+
+
+def _landed(topo, mapping, cell, columns, fill, epoch, groups=()):
+    """GPU -> {epoch held from: identities landed}, over every column arriving at `cell`."""
+    transits = _transits(columns, mapping)[cell]
+    placed = _solve_cell_placement(cell, groups, transits, columns, fill, {}, mapping, topo, epoch)
+    out = {}
+    for t in transits:
+        for gpu, k in placed.landings[t.key].items():
+            at = out.setdefault(gpu, {})
+            at[t.ready] = at.get(t.ready, 0) + k
+    return out, placed
+
+
+def test_landings_spread():
+    """Six bundles of 4 on an 8-GPU host. Nothing used to choose between splits that fit: on
+    pod256, where any GPU can land any bundle, they took six GPUs, 4 each, and the fan-out after
+    the last epoch lasted 28 rounds where 3 on each GPU takes 21."""
+    from teccl.hierarchy.crossbar_solve import rounds_in, schedule_cell
+    from teccl.hierarchy.reconstruct import IntraCellDemand
+    from teccl.topologies.dsl_topology import DslTopology
+
+    def topology(path):
+        topo = DslTopology(TopologyParams(name="T", chunk_size=1, topo_file=path))
+        return topo, abstract(topo)[1]
+
+    # One switch over all 8 GPUs, 4 chunks per downlink and epoch. Two epochs, 6 and 7 bundles.
+    pod, mapping = topology("teccl/topologies/pod_tapered_256gpu.topo")
+    [rack] = [nb for (cell, nb) in mapping.boundary_gpu if cell == 0]
+    columns = {(src, e): [_send((src, e), src, e, (0, (rack,)))]
+               for e, n in ((0, 7), (1, 6)) for src in range(1, n + 1)}
+    out, _ = _landed(pod, mapping, 0, columns, dict.fromkeys(columns, 4), 0.08)
+    first, last = (sorted(out.get(g, {}).get(e, 0) for g in range(8)) for e in (1, 2))
+    assert last == [3] * 8, f"24 identities on 8 GPUs: {last}"
+    assert first == [3] * 4 + [4] * 4, f"28 identities on 8 GPUs: {first}"
+    cell = mapping.coarse_cells[0]
+    ids = iter(range(24))
+    fan = [IntraCellDemand(cell=0, kind="ingress_distribution", identity=(100, next(ids)),
+                           src_gpu=g, dst_gpus=tuple(cell.gpus), volume=1.0, deadline_epoch=1)
+           for g in cell.gpus for _ in range(out[g][2])]
+    rounds = rounds_in(schedule_cell(0, cell, fan))
+    assert rounds == 21, rounds
+
+    # Rail: a leaf reaches 2 of the GPUs, 2 chunks each, so a bundle fills its port and the split
+    # is forced. Asking for spread must not make it infeasible or move it.
+    rail, mapping = topology("teccl/topologies/topology-dsl-frontend/examples/"
+                             "rail_optimized_256gpu_dual_plane.topo")
+    leaves = sorted(nb for (cell, nb) in mapping.boundary_gpu if cell == 0)
+    columns = {(i + 1, 0): [_send((i + 1, 0), i + 1, 0, (0, (leaf,)))]
+               for i, leaf in enumerate(leaves[:6])}
+    out, _ = _landed(rail, mapping, 0, columns, dict.fromkeys(columns, 4), 0.04)
+    want = {g: sum(2 for leaf in leaves[:6] if g in mapping.boundary_gpu[(0, leaf)])
+            for g in range(8)}
+    assert {g: at[1] for g, at in out.items()} == {g: k for g, k in want.items() if k}, (out, want)
+
+    # A relay saved outranks the spread: host 3 (gpus 6, 7) lands two chunks and forwards both an
+    # epoch later, when its own two sends fill gpu 6's uplink. 1 + 1 would relay one of them.
+    mini, mapping = topology("teccl/topologies/topology-dsl-frontend/examples/mini_2gpu_2nic.topo")
+    leaf0, leaf1, sp0 = 4, 5, 6
+    columns = {(0, c): [_send((0, c), 0, 0, (3, (leaf0, sp0, leaf1))),
+                        _send((0, c), 3, 2, (2, (leaf1,)))] for c in range(2)}
+    columns |= {(3, c): [_send((3, c), 3, 2, (2, (leaf1,)))] for c in range(2)}
+    own = [(6, 0), (6, 1)]
+    group = MilpGroup(cell=3, dest_cells=(2,), identities=own, holders=dict.fromkeys(own, 6),
+                      columns=[0, 1])
+    out, placed = _landed(mini, mapping, 3, columns, dict.fromkeys(columns, 1), 0.16, [group])
+    assert out == {7: {1: 2}}, f"both must land on gpu 7, which can forward them: {out}"
+    assert all(gw == 6 for _c, gws in placed.picks.values() for gw in gws.values()), placed.picks
+    print("  [4f] landings spread: 24 on 8 GPUs is 3 each (21 rounds, not 28); a forced split and "
+          "a saved relay both stand")
 
 
 def test_multicast_survives_the_fold():
@@ -485,6 +557,7 @@ if __name__ == "__main__":
     test_shared_leg_once()
     test_transit_lands_where_it_can_forward()
     test_switch_copy_send_charged_once()
+    test_landings_spread()
     test_multicast_survives_the_fold()
     test_crossbar_multicast()
     test_occupancy_pacing()
