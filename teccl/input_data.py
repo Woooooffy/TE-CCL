@@ -76,12 +76,16 @@ class ObjectiveType(Enum):
             multi-objective support, in strictly decreasing priority. The tiers differ by
             formulation (LPFormulation / MILPFormulation.hierarchical_objective_tiers):
               LP    latency > host relay > switch chain
-              MILP  makespan > host relay (unless InstanceParams.reduce_relay is off) >
+              MILP  makespan > last epoch (only with InstanceParams.reduce_last_epoch) >
+                    host relay (unless InstanceParams.reduce_relay is off) >
                     switch chain
             where
               makespan       MILP only: the epoch by which EVERY demand is met (the collective's
                              finish time), so the tiers below only choose among the fastest
                              schedules,
+              last epoch     MILP only: how many demands complete in the schedule's last epoch, so
+                             schedules of the same makespan are told apart by how much arrives
+                             at the very end,
               latency        LP only: the demand-weighted completion time,
               host relay     the volume a GPU forwards on behalf of another GPU. On the LP it
                              burns that host's link bandwidth and its copy engines; on the MILP it
@@ -343,13 +347,26 @@ class InstanceParams:
     # lets the lower tiers get any time at all.
     objective_tier_time_limit: List[Optional[float]] = None
     # MILP only, LEXICOGRAPHIC: after the makespan solve, reduce traffic -- the tiers below makespan
-    # (host_relay if reduce_relay, switch_chain) -- in a second step with makespan pinned
+    # (last_epoch if reduce_last_epoch, host_relay if reduce_relay, switch_chain) -- in a second
+    # step with makespan pinned
     # (teccl/solvers/lexicographic.py). False keeps the makespan solve's schedule as it is.
     reduce_traffic: bool = True
-    # MILP only, LEXICOGRAPHIC: start that second step by minimizing the sends GPUs forward for
+    # MILP only, LEXICOGRAPHIC: start that second step by minimizing how many demands complete in
+    # the last epoch (MILPFormulation.last_epoch_tier). The makespan counts whole epochs, so it
+    # cannot tell a last epoch in which one chunk lands from a full one, and whatever is done with
+    # a chunk after it lands can start sooner when it lands sooner. The tier reads only this
+    # level's demands and epochs, so every MILP level of a hierarchical solve gets the same one.
+    # Does nothing with reduce_traffic off. Off by default.
+    reduce_last_epoch: bool = False
+    # MILP only, LEXICOGRAPHIC: next in that second step, minimize the sends GPUs forward for
     # others, before switch_chain, for shorter dependency chains. False leaves that tier out, and it
     # does nothing with reduce_traffic off. On by default since 2026-12-20.
     reduce_relay: bool = True
+    # MILP only, LEXICOGRAPHIC: solve all the tiers after makespan in ONE Gurobi multi-objective
+    # call (lexicographic._tiers_in_one_call); makespan is always a call of its own. False solves
+    # them one call each, every tier above pinned by a row, as does compare_traffic_tiers, which
+    # needs to start several searches from the same point.
+    tiers_in_one_call: bool = True
     # LEXICOGRAPHIC: what the traffic tier charges. "switch_chain" (the default): every unit of flow
     # into a switch, i.e. switch hops. "uplink": only flow into a switch that is not going down --
     # GPU -> first switch, and switch -> switch where the receiver's level (switch_levels: hops

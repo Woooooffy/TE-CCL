@@ -1426,7 +1426,11 @@ class MILPFormulation(BaseFormulation):
 
           tier 0, makespan:     the epoch by which every demand is met (makespan_tier), with the
                                 epochs before makespan_lower_bound fixed as not done.
-          tier 1, host_relay:   unless InstanceParams.reduce_relay is off: flow leaving a host for
+          last_epoch:           only with InstanceParams.reduce_last_epoch: the demands that
+                                complete in the schedule's last epoch (last_epoch_tier). Which
+                                epoch that is comes out of the makespan solve, so the entry here
+                                has no expression (None) and solve_lexicographic fills it in.
+          next, host_relay:     unless InstanceParams.reduce_relay is off: flow leaving a host for
                                 a chunk that did not originate there, one unit per forwarding send
                                 (a send a switch copies is still one).
           last,   switch_chain: flow on every link INTO a switch (switch_ingress_links), one unit
@@ -1445,6 +1449,11 @@ class MILPFormulation(BaseFormulation):
         downward half of every route free. traffic_before_relay moves the traffic tier ahead of
         host_relay, and compare_traffic_tiers solves the last tier with both objectives from one
         start (lexicographic.compare_last_tier), to compare how fast each search closes.
+
+        last_epoch is one epoch's term of the latency tier that used to be here (every demand
+        paying for every epoch it has not landed). That sum also rewarded landing in epoch 0
+        rather than 1, which does not shorten the end of the schedule, and so fixed the routing
+        throughout; this one only asks what lands in the last epoch.
 
         There is no latency half: the left shift (teccl/retime.py) re-times the schedule
         afterwards, and on SyCCL's 32-GPU ReduceScatter latency + hops ran to its 2 h cap at a
@@ -1500,6 +1509,8 @@ class MILPFormulation(BaseFormulation):
                     self.traffic_alternatives.append((kind, traffic_expr(self.traffic_tier(kind)[1])))
 
         tiers = [("makespan", makespan, instance.objective_makespan_rel_tol)]
+        if instance.reduce_last_epoch:
+            tiers.append(("last_epoch", None, 0.0))     # last_epoch_tier, once K* is known
         if instance.reduce_relay:
             relay = gp.LinExpr(0.0)
             for n in self.host_indices():
@@ -1518,6 +1529,38 @@ class MILPFormulation(BaseFormulation):
             tiers.append(("host_relay", relay, instance.objective_relay_rel_tol))
         tiers.append((traffic_name, traffic, 0.0))
         return tiers
+
+    def last_epoch_tier(self) -> Optional[gp.LinExpr]:
+        """
+        How many demands complete in the last epoch of the schedule the model holds, as an
+        expression to MINIMIZE; None when that schedule is one epoch long (all of them do).
+
+        With K* the epoch in which the last demand completes and met[d, k] the indicator that
+        demand d is complete by the end of epoch k (total_demand_sat),
+
+            minimize  sum over demands d of (1 - met[d, K* - 1])
+
+        that is, the demands still open when the last epoch starts. It needs no variables of its
+        own, and with makespan pinned at K* its value is the number of completions in K*. It is 0
+        only for a schedule that ends an epoch sooner, which exists only if the makespan solve
+        stopped short of its optimum.
+
+        It says nothing about the order INSIDE the last epoch, and where the links are full in
+        every epoch its value is forced. On a reduction this is the dual, so the mirrored schedule
+        has the fewest contributions in its FIRST epoch.
+        """
+        demanded = [(s, d, c) for s in self.sources for d in self.nodes for c in self.live_chunks[s]
+                    if self.demand[s][d][c]]
+        last = 0
+        for s, d, c in demanded:
+            met = self.model.getAttr("X", [self.total_demand_sat[s][d][c][k] for k in self.epochs])
+            last = max(last, next(k for k, x in enumerate(met) if x > 0.5))
+        if last == 0:
+            return None
+        tier = gp.LinExpr(float(len(demanded)))
+        for s, d, c in demanded:
+            tier.add(self.total_demand_sat[s][d][c][last - 1], -1.0)
+        return tier
 
     def encode_problem(self, use_one_less_epoch: bool = False) -> int:
         setup_start = time.time()

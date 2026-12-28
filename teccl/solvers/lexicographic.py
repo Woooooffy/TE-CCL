@@ -1,11 +1,15 @@
 """
-ObjectiveType.LEXICOGRAPHIC for the MILP, solved one tier at a time.
+ObjectiveType.LEXICOGRAPHIC for the MILP: makespan in one Gurobi call, every tier after it in a
+second, multi-objective call.
 
-The MILP's tiers are makespan > host_relay > switch_chain, without host_relay when
-InstanceParams.reduce_relay is off (MILPFormulation.hierarchical_objective_tiers).
-Gurobi's multi-objective optimize() would run both inside one call, with every per-tier setting
-in a pass environment the log does not show, and its last pass hung in concurrent LP on the
-256-GPU model. So the MILP solves its tiers itself (solve_lexicographic):
+The MILP's tiers are makespan > last_epoch > host_relay > switch_chain, with last_epoch only when
+InstanceParams.reduce_last_epoch is on and without host_relay when InstanceParams.reduce_relay is
+off (MILPFormulation.hierarchical_objective_tiers).
+Makespan is a call of its own because it is searched differently: restricted to equivariant
+schedules first, with its own stops, and what follows depends on its answer (solve_lexicographic).
+A multi-objective call for all of them, makespan included, was dropped earlier: its last pass hung
+in concurrent LP on the 256-GPU model. The call for the later tiers uses barrier alone
+(LAST_TIER_METHOD), which is what ended that hang when the tiers were solved one call each:
 
   1. Tier 0 (makespan): one MIP solve to the run's gap, with the same pre-root search and floor
      stop as every tier (below; not the last-tier gap or method). The first tier has no previous
@@ -27,9 +31,17 @@ in a pass environment the log does not show, and its last pass hung in concurren
      takes any rung schedule, and never sees a rung's INFEASIBLE. On pod_tapered_256gpu b4 the
      order-32 rung reaches the floor in seconds with and without switch copies, where the
      unrestricted solve took 704 s and never reached it.
+     last_epoch depends on the epoch this solve finishes in, so its expression is built here,
+     between the two steps (MILPFormulation.last_epoch_tier).
   2. Every later tier, unless InstanceParams.reduce_traffic is off: the tier above is PINNED at
      its value (a row, expr <= value + max(rel_tol * |value|, 1e-6), as Gurobi's own reltol),
      the tier is installed as THE objective, and the previous tier's solution is the start.
+     By default Gurobi does this inside one multi-objective call (_tiers_in_one_call): makespan is
+     pinned by a row, and each pass keeps the values of the passes before it. With
+     InstanceParams.tiers_in_one_call off, or compare_traffic_tiers on, it is one call per tier.
+     The settings below are the same either way, except that one call has to fix every tier's
+     LP-relaxation bound up front, with only makespan pinned: still a true bound, but a weaker
+     one for the tiers after the first.
   Every tier's solve gets (_tier_params):
        - a pre-root NoRel search (Gurobi's only heuristic before the root LP), which on large
          coarse levels does all the useful work -- the root LP of rail 256-GPU b4 gives the
@@ -221,6 +233,21 @@ def solve_lexicographic(f) -> int:
                     f"same-epoch path that goes down and then up or sideways again, which the loop "
                     f"rule leaves out (switch_levels.py), might do better")
 
+    # last_epoch is written for the epoch this schedule finishes in. The original model holds the
+    # schedule even when a rung's quotient found it, and the expression only names its variables, so
+    # the quotient below maps it like any other tier's.
+    for index, (name, tier, tol) in enumerate(tiers):
+        if tier is None:
+            built = f.last_epoch_tier()
+            if built is None:
+                _log(model, f"lexicographic: the schedule is one epoch long, no {name} tier")
+                del limits[index]
+            tiers = (tiers[:index] + ([] if built is None else [(name, built, tol)])
+                     + tiers[index + 1:])
+            f.objective_tiers = tiers
+            f.objective_tier_names = [n for n, _, _ in tiers]
+            break
+
     # The traffic tiers keep the certified rung's restriction: they go on solving its quotient
     # (quotient.py), which holds its schedule, so Gurobi never presolves the original plus its
     # ties; when the rung had no quotient, its tie rows stay in the original.
@@ -243,7 +270,16 @@ def solve_lexicographic(f) -> int:
         quot = None
     moved = False                         # whether a traffic tier solved on the quotient
 
-    for index in range(1, len(tiers)):
+    one_call = traffic and instance.tiers_in_one_call and not alts and len(tiers) > 2
+    if one_call:
+        rows = getattr(f, "equivariance_rows", None)
+        if quot is None and rows:
+            for name, _, _ in tiers[1:]:
+                _log(model, f"equivariance: {len(rows)} tie rows kept, {name} is solved among "
+                            f"equivariant schedules; its bounds bound that restriction")
+        status = _tiers_in_one_call(model, tiers, limits, remaining)
+        moved = quot is not None
+    for index in range(1, 1 if one_call else len(tiers)):
         if not instance.reduce_traffic:
             _log(model, f"lexicographic: reduce_traffic off, tiers after {tiers[0][0]} not "
                         f"optimized")
@@ -569,6 +605,78 @@ def relaxation_bound(model: gp.Model, limit: float) -> Optional[float]:
         return relaxed.ObjVal if relaxed.Status == GRB.OPTIMAL else None
     finally:
         relaxed.dispose()
+
+
+def _tiers_in_one_call(model: gp.Model, tiers, limits, remaining) -> int:
+    """Solve tiers[1:] in one Gurobi multi-objective call, from the schedule the model holds, whose
+    makespan (tiers[0]) is pinned by a row. Pass i is tiers[i + 1]. Returns the call's status.
+
+    Each pass has its own settings: _tier_params writes them on the model and getMultiobjEnv copies
+    the model's settings at that moment into the pass's environment. The bound a pass stops at is
+    its tier's LP relaxation with makespan pinned. The tiers between are not pinned yet when it is
+    computed, so it can only be too low, which costs time and never a better schedule."""
+    all_vars = model.getVars()
+    x = model.getAttr("X", all_vars)
+    name0, expr0, tol0 = tiers[0]
+    value0 = expr0.getValue()
+    later = tiers[1:]
+    starts = [expr.getValue() for _, expr, _ in later]
+    model.addConstr(expr0 <= value0 + max(tol0 * abs(value0), 1e-6), name=f"lex_pin_{name0}")
+    bounds = []
+    for (name, expr, _), hours in zip(later, limits[1:]):
+        model.setObjective(expr)
+        model.update()
+        began = time.time()
+        bound = relaxation_bound(model, RELAXATION_SHARE_OF_LIMIT * min(
+            remaining(), _hours(hours, LAST_TIER_TIME_LIMIT)))
+        integral = _integral(model, expr)
+        if bound is not None and integral:
+            bound = float(np.ceil(bound - INTEGRAL_BOUND_TOL))
+        bounds.append((bound, integral))
+        _log(model, f"lexicographic: {name} is at least "
+                    + ("unknown" if bound is None else f"{bound:g}")
+                    + f" with {name0} pinned (LP relaxation{', rounded up' if integral else ''}, "
+                    + f"{time.time() - began:.0f} s)")
+    model.ModelSense = GRB.MINIMIZE
+    model.NumObj = len(later)
+    for i, (name, expr, tol) in enumerate(later):
+        model.setObjectiveN(expr, index=i, priority=len(later) - i, abstol=1e-6, reltol=tol,
+                            name=name)
+    model.update()
+    model.setAttr("Start", all_vars, x)
+    for i, (name, expr, _) in enumerate(later):
+        bound, integral = bounds[i]
+        text = _tier_params(model, expr, limits[i + 1], remaining(), after_makespan=True,
+                            last=i == len(later) - 1, bound=bound, integral=integral)
+        model.getMultiobjEnv(i)                    # copies what _tier_params just set
+        _log(model, f"lexicographic: pass {i + 1} of {len(later)} ({name}), start {starts[i]:g}, "
+                    + text)
+    model.Params.BestObjStop = -GRB.INFINITY
+    model.Params.TimeLimit = remaining()           # the whole call's; each pass has its own
+    began = time.time()
+    ends = []
+
+    def on_pass(_model, where):
+        if where == GRB.Callback.MULTIOBJ:
+            ends.append(time.time() - began)
+
+    model.optimize(on_pass)
+    status = model.Status
+    model.discardMultiobjEnvs()
+    if model.SolCount == 0:
+        _log(model, f"lexicographic: the tiers after {name0} ended before reading their start "
+                    f"(status {status}); keeping the schedule of the {name0} solve")
+        model.NumObj = 1
+        _load_start(model, all_vars, x)
+        if model.SolCount == 0:                    # cannot happen: x is feasible
+            raise RuntimeError(f"lexicographic: the tiers after {name0} lost their start schedule "
+                               f"(status {model.Status})")
+    for i, (name, expr, _) in enumerate(later):
+        value, bound = expr.getValue(), bounds[i][0]
+        _log(model, f"lexicographic: {name} {starts[i]:g} -> {value:g}"
+                    + ("" if bound is None else f", at least {bound:g}")
+                    + (f", pass ended at {ends[i]:.0f} s" if i < len(ends) else ", pass not run"))
+    return status
 
 
 def _load_start(model: gp.Model, variables, values, time_limit: float = GRB.INFINITY) -> None:

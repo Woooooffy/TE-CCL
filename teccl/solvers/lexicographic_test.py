@@ -1,5 +1,5 @@
 """
-The MILP's one-tier-at-a-time lexicographic solve (teccl/solvers/lexicographic.py), on AllGather
+The MILP's lexicographic solve, makespan and then the tiers after it (teccl/solvers/lexicographic.py), on AllGather
 with switch copy and on a ReduceScatter's dual with bounded reducing switches:
 
   [1] reduce_traffic off keeps the makespan solve's schedule; on, the finish epoch is the same
@@ -35,14 +35,14 @@ EXAMPLES = "teccl/topologies/topology-dsl-frontend/examples"
 
 def _ui(epoch_type=EpochType.SLOWEST_LINK, reduce_traffic=True, reduce_relay=False,
         collective=Collective.ALLGATHER,
-        num_epochs=-1, epoch_duration=-1):
+        num_epochs=-1, epoch_duration=-1, **instance):
     ui = UserInputParams()
     ui.instance = InstanceParams(
         collective=collective, formulation=Formulation.MILP, num_chunks=1,
         epoch_type=epoch_type, epoch_duration=epoch_duration, num_epochs=num_epochs,
         objective_type=ObjectiveType.LEXICOGRAPHIC, solution_method=SolutionMethod.ONE_SHOT,
         switch_copy=True, reduce_traffic=reduce_traffic, reduce_relay=reduce_relay,
-        schedule_output_file=os.path.join(tempfile.mkdtemp(), "s.json"))
+        schedule_output_file=os.path.join(tempfile.mkdtemp(), "s.json"), **instance)
     ui.gurobi.output_flag = 0
     return ui
 
@@ -190,7 +190,7 @@ def test_out_of_time():
 
 
 if __name__ == "__main__":
-    print("one-tier-at-a-time lexicographic MILP:")
+    print("lexicographic MILP:")
     test_all()
     test_out_of_time()
     print("lexicographic tests OK")
