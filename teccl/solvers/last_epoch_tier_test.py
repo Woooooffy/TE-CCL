@@ -10,12 +10,21 @@ schedules of the same makespan, the one with the fewest demands completing in th
       raise it, and the schedule passes milp_trace_test's validator.
   [3] a one-epoch schedule has no such tier, and the tiers after it still run with their own limits.
   [4] off (the default), the tier list is what it was; with reduce_traffic off it is not optimized.
-  [5] tiers_in_one_call: one multi-objective call for the tiers after makespan and one call per tier
-      reach the same values (solved to gap 0).
+  [5] the multi-objective call for the tiers after makespan, solved to gap 0: each tier's value is
+      its least with the tiers above it pinned (checked by solving them one by one here), and the
+      log reports that value as its lower bound. Also with a single tier after makespan.
+  [6] the traffic tier's search in an equivariant solve ends once it stalls, only in its own pass.
 
 Run from the repo root (in the teccl env; `source ~/gurobi.sh` for the larger models):
     python -m teccl.solvers.last_epoch_tier_test
 """
+import random
+import re
+import time
+
+import gurobipy as gp
+from gurobipy import GRB
+
 from teccl.input_data import TopologyParams
 from teccl.solvers import lexicographic
 from teccl.solvers.lexicographic_test import _check_schedule, _dsl, _instances, _solve, _tiers
@@ -97,34 +106,89 @@ def test_off():
     print("  [4] reduce_traffic off: the tier is only read, not optimized")
 
 
+def _least_values(f):
+    """Every tier's least value with the tiers above it pinned at theirs, one solve per tier."""
+    model, least = f.model, {}
+    model.NumObj = 1
+    model.Params.TimeLimit, model.Params.MIPGap = 60, 0.0
+    model.Params.BestObjStop, model.Params.NoRelHeurTime = -GRB.INFINITY, 0
+    for name, expr, _ in f.objective_tiers:
+        model.setObjective(expr, GRB.MINIMIZE)
+        model.optimize()
+        assert model.Status == GRB.OPTIMAL, (name, model.Status)
+        least[name] = expr.getValue()
+        model.addConstr(expr <= least[name] + 1e-6)
+    return least
+
+
 def test_one_call():
-    calls, real = [], lexicographic._tiers_in_one_call
-    gap = lexicographic.LAST_TIER_MIP_GAP
-
-    def counted(*args):
-        calls.append(1)
-        return real(*args)
-
-    lexicographic._tiers_in_one_call = counted
+    gap, log = lexicographic.LAST_TIER_MIP_GAP, lexicographic._log
+    ladder = lexicographic.equivariance.ladder
+    # Among equivariant schedules the least traffic can be more: 14 against 13 on mini_1gpu_1nic.
+    lexicographic.equivariance.ladder = lambda f: ([], "off")
+    lines = []
     lexicographic.LAST_TIER_MIP_GAP = 0.0
+    lexicographic._log = lambda _model, text: lines.append(text)
+    star = dict(num_epochs=5, epoch_duration=1.0)
+    mini = lambda: _dsl("mini_1gpu_1nic")
     try:
-        for name, build in (("SlowGpuStar", _probe(SlowGpuStar)),
-                            ("mini_1gpu_1nic", lambda: _dsl("mini_1gpu_1nic"))):
-            ui = dict(reduce_relay=True, reduce_last_epoch=True)
-            if name == "SlowGpuStar":
-                ui.update(num_epochs=5, epoch_duration=1.0)
-            one = _solve(build, **ui)
-            assert len(calls) == 1, (name, calls)
-            each = _solve(build, tiers_in_one_call=False, **ui)
-            assert len(calls) == 1, f"{name}: tiers_in_one_call off still made the one call"
-            calls.clear()
-            a, b = _tiers(one), _tiers(each)
-            assert list(a) == list(b) and all(abs(a[n] - b[n]) < 1e-3 for n in a), (name, a, b)
-            _check_schedule(one, name)
-            print(f"  [5] {name}: one call and one call per tier agree: {a}")
+        for name, build, ui in (
+                ("SlowGpuStar", _probe(SlowGpuStar), dict(star, reduce_last_epoch=True,
+                                                          reduce_relay=True)),
+                ("mini_1gpu_1nic", mini, dict(reduce_last_epoch=True, reduce_relay=True)),
+                ("mini_1gpu_1nic, one later tier", mini, {})):
+            lines.clear()
+            f = _solve(build, **ui)
+            _check_schedule(f, name)
+            got = _tiers(f)
+            for tier in list(got)[1:]:
+                ends = [re.search(r"-> (\S+), at least (\S+?):? ?(?:gap|,)", l) for l in lines
+                        if l.startswith(f"lexicographic: {tier} ") and " -> " in l]
+                assert len(ends) == 1 and ends[0], (name, tier, lines)
+                value, bound = map(float, ends[0].groups())
+                assert abs(value - got[tier]) < 1e-3 and abs(bound - value) < 1e-3, (name, tier,
+                                                                                    value, bound)
+            least = _least_values(f)
+            assert list(least) == list(got) and all(abs(least[n] - got[n]) < 1e-3 for n in got), \
+                (name, got, least)
+            print(f"  [5] {name}: every tier at its least, and reported so: {got}")
     finally:
-        lexicographic._tiers_in_one_call = real
-        lexicographic.LAST_TIER_MIP_GAP = gap
+        lexicographic.LAST_TIER_MIP_GAP, lexicographic._log = gap, log
+        lexicographic.equivariance.ladder = ladder
+
+
+def test_stalled_search():
+    """A covering model Gurobi does not close, two objectives, 12 s of NoRel search each."""
+    rng = random.Random(1)
+    model = gp.Model()
+    model.Params.OutputFlag = 0
+    model.Params.Threads = 4
+    x = [model.addVar(vtype="B") for _ in range(300)]
+    for _ in range(250):
+        model.addConstr(gp.quicksum(rng.sample(x, 12)) >= 3)
+    model.NumObj = 2
+    for i in range(2):
+        model.setObjectiveN(gp.quicksum(rng.randint(1, 9) * v for v in x), i, priority=2 - i)
+        model.Params.NoRelHeurTime, model.Params.TimeLimit = 12, 14
+        model.getMultiobjEnv(i)
+    model.Params.TimeLimit = 60       # the whole call's: the first pass runs into its own limit
+    left = {}                         # pass -> when it left its NoRel search
+
+    class Watched(lexicographic._StalledSearch):
+        def __call__(self, m, where):
+            super().__call__(m, where)
+            if where == GRB.Callback.MIP and self.passes_done not in left:
+                if m.cbGet(GRB.Callback.MIP_PHASE) == GRB.PHASE_MIP_NOREL:
+                    began.setdefault(self.passes_done, time.time())
+                elif self.passes_done in began:
+                    left[self.passes_done] = time.time() - began[self.passes_done]
+
+    began = {}
+    model.optimize(Watched(1, 2.0))
+    assert model.NumObjPasses == 2 and len(left) == 2, (model.NumObjPasses, left)
+    assert left[0] > 11 and left[1] < 11, left
+    print(f"  [6] a stall of 2 s ended the last pass's search after {left[1]:.0f} s; the pass "
+          f"before it searched its {left[0]:.0f} s")
 
 
 if __name__ == "__main__":
@@ -134,4 +198,5 @@ if __name__ == "__main__":
     test_one_epoch()
     test_off()
     test_one_call()
+    test_stalled_search()
     print("last_epoch tier tests OK")

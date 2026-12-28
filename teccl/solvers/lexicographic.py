@@ -9,7 +9,7 @@ Makespan is a call of its own because it is searched differently: restricted to 
 schedules first, with its own stops, and what follows depends on its answer (solve_lexicographic).
 A multi-objective call for all of them, makespan included, was dropped earlier: its last pass hung
 in concurrent LP on the 256-GPU model. The call for the later tiers uses barrier alone
-(LAST_TIER_METHOD), which is what ended that hang when the tiers were solved one call each:
+(LAST_TIER_METHOD), which ended that hang:
 
   1. Tier 0 (makespan): one MIP solve to the run's gap, with the same pre-root search and floor
      stop as every tier (below; not the last-tier gap or method). The first tier has no previous
@@ -33,15 +33,12 @@ in concurrent LP on the 256-GPU model. The call for the later tiers uses barrier
      unrestricted solve took 704 s and never reached it.
      last_epoch depends on the epoch this solve finishes in, so its expression is built here,
      between the two steps (MILPFormulation.last_epoch_tier).
-  2. Every later tier, unless InstanceParams.reduce_traffic is off: the tier above is PINNED at
-     its value (a row, expr <= value + max(rel_tol * |value|, 1e-6), as Gurobi's own reltol),
-     the tier is installed as THE objective, and the previous tier's solution is the start.
-     By default Gurobi does this inside one multi-objective call (_tiers_in_one_call): makespan is
-     pinned by a row, and each pass keeps the values of the passes before it. With
-     InstanceParams.tiers_in_one_call off, or compare_traffic_tiers on, it is one call per tier.
-     The settings below are the same either way, except that one call has to fix every tier's
-     LP-relaxation bound up front, with only makespan pinned: still a true bound, but a weaker
-     one for the tiers after the first.
+  2. Every later tier, unless InstanceParams.reduce_traffic is off, in one Gurobi multi-objective
+     call (_later_tiers), one pass per tier: makespan is PINNED at its value by a row (expr <=
+     value + max(rel_tol * |value|, 1e-6), as Gurobi's own reltol), its schedule is the start, and
+     each pass keeps the values of the passes before it. Every tier's LP-relaxation bound is
+     computed before the call, with only makespan pinned: a true bound, but for the tiers after the
+     first a weaker one than their pass goes on to prove, which is what the log reports at the end.
   Every tier's solve gets (_tier_params):
        - a pre-root NoRel search (Gurobi's only heuristic before the root LP), which on large
          coarse levels does all the useful work -- the root LP of rail 256-GPU b4 gives the
@@ -84,7 +81,10 @@ in concurrent LP on the 256-GPU model. The call for the later tiers uses barrier
          optimal. Without it the search ran its whole budget: on the 256-GPU pod and rail b4 with
          host_relay, switch_chain 810 s against incumbents within 5% of the optimum after 124 s
          and 669 s; on pod b4 without switch copies, host_relay 900 s against its optimum (1280,
-         by the pod-entry count) after 52 s.
+         by the pod-entry count) after 52 s;
+       - the LAST tier of an EQUIVARIANT solve leaves its pre-root search once that has gone
+         NOREL_STALL_SECONDS without a better schedule (_StalledSearch), and spends the rest of its
+         limit on the root and branch-and-bound.
      objective_tier_time_limit (hours per tier) overrides a tier's limit, and the run's own time
      limit covers all tiers together. A tier the run has no time left for is skipped, and one that
      ends before Gurobi has even read its start gives that start back: the schedule in hand is
@@ -145,6 +145,14 @@ NOREL_SECONDS_PER_NZ = 1e-4
 NOREL_MAX_SECONDS = 600.0
 LAST_TIER_NOREL_SECONDS_PER_NZ = 1e-3
 NOREL_SHARE_OF_LIMIT = 0.9
+# The last tier of an equivariant solve leaves the pre-root search after this many seconds without a
+# better schedule. The quotient is small, so the search is soon done, and only the root and
+# branch-and-bound after it closed any of the gap. In the logs of 2026-12-15 to 28, at 256 GPUs:
+#   b4, with and without switch copies: the last improvement came within 6 s, of 190-890 s given.
+#   fine chunks: within 7-53 s, except on the rail fabrics with copies, where it kept improving for
+#     150-250 s (3936 after 16 s, 2176 after 147 s). Hence a stall rule and not a fixed 30 s.
+# The unrestricted tiers do not get it: their searches paused for minutes before large improvements.
+NOREL_STALL_SECONDS = 30.0
 # Cuts of a pure-feasibility makespan solve (feasibility_tier): off. Its bound is already the floor.
 FEASIBILITY_CUTS = 0
 # Time of each equivariant rung of the makespan solve (_equivariant_rungs): this share of what is
@@ -248,111 +256,42 @@ def solve_lexicographic(f) -> int:
             f.objective_tier_names = [n for n, _, _ in tiers]
             break
 
-    # The traffic tiers keep the certified rung's restriction: they go on solving its quotient
+    # The later tiers keep the certified rung's restriction: they go on solving its quotient
     # (quotient.py), which holds its schedule, so Gurobi never presolves the original plus its
     # ties; when the rung had no quotient, its tie rows stay in the original.
     original, original_tiers = model, tiers
     quot = getattr(f, "equivariance_quotient", None)
     f.equivariance_quotient = None
-    traffic = len(tiers) > 1 and instance.reduce_traffic and not probe and remaining() > 0
-    # InstanceParams.compare_traffic_tiers: the last tier is also solved with each other traffic
-    # objective, from the same start and pins, before the configured one (compare_last_tier).
-    alts = (list(getattr(f, "traffic_alternatives", None) or [])
-            if instance.compare_traffic_tiers else [])
-    if quot is not None and traffic:
-        model = quot.model
-        tiers = [(n, quot.expr(e), tol) for n, e, tol in tiers]
-        alts = [(n, quot.expr(e)) for n, e in alts]
-        _log(model, f"equivariance: traffic tiers on the certified rung's quotient model; they are "
-                    f"solved among equivariant schedules and their bounds bound that restriction")
-    elif quot is not None:
+    later = False                         # whether the later tiers are solved
+    if len(tiers) > 1:
+        skipped = f"tiers after {tiers[0][0]} not optimized"
+        if not instance.reduce_traffic:
+            _log(model, f"lexicographic: reduce_traffic off, {skipped}")
+        elif probe:                       # any schedule will do
+            _log(model, f"lexicographic: SolutionLimit {model.Params.SolutionLimit}, {skipped}")
+        elif remaining() <= 0:
+            _log(model, f"lexicographic: time limit reached, {skipped}")
+        else:
+            later = True
+    if quot is not None and not later:
         quot.model.dispose()
         quot = None
-    moved = False                         # whether a traffic tier solved on the quotient
-
-    one_call = traffic and instance.tiers_in_one_call and not alts and len(tiers) > 2
-    if one_call:
+    if later:
         rows = getattr(f, "equivariance_rows", None)
-        if quot is None and rows:
+        if quot is not None:
+            model = quot.model
+            tiers = [(n, quot.expr(e), tol) for n, e, tol in tiers]
+            _log(model, f"equivariance: traffic tiers on the certified rung's quotient model; they "
+                        f"are solved among equivariant schedules and their bounds bound that "
+                        f"restriction")
+        elif rows:
             for name, _, _ in tiers[1:]:
                 _log(model, f"equivariance: {len(rows)} tie rows kept, {name} is solved among "
                             f"equivariant schedules; its bounds bound that restriction")
-        status = _tiers_in_one_call(model, tiers, limits, remaining)
-        moved = quot is not None
-    for index in range(1, 1 if one_call else len(tiers)):
-        if not instance.reduce_traffic:
-            _log(model, f"lexicographic: reduce_traffic off, tiers after {tiers[0][0]} not "
-                        f"optimized")
-            break
-        if probe:                         # any schedule will do
-            _log(model, f"lexicographic: SolutionLimit {model.Params.SolutionLimit}, tiers after "
-                        f"{tiers[0][0]} not optimized")
-            break
-        if remaining() <= 0:
-            _log(model, f"lexicographic: time limit reached, tiers after {tiers[index - 1][0]} not "
-                        f"optimized")
-            break
-        # Read everything off the solution first: any change to the model discards it.
-        all_vars = model.getVars()
-        x = model.getAttr("X", all_vars)
-        prev_name, prev_expr, prev_tol = tiers[index - 1]
-        prev_value = prev_expr.getValue()
-        name, expr, _ = tiers[index]
-        start_value = expr.getValue()
-        rows = getattr(f, "equivariance_rows", None)
-        if quot is None and rows:
-            _log(model, f"equivariance: {len(rows)} tie rows kept, {name} is solved among "
-                        f"equivariant schedules; its bounds bound that restriction")
-        model.addConstr(prev_expr <= prev_value + max(prev_tol * abs(prev_value), 1e-6),
-                        name=f"lex_pin_{prev_name}")
-        last = index == len(tiers) - 1
-        compare = last and bool(alts)
-        if compare:
-            for alt_name, alt_expr in alts:
-                compare_last_tier(model, alt_name, alt_expr, name, expr, all_vars, x,
-                                  limits[index], remaining)
-            model.reset(0)
-        model.setObjective(expr)
-        model.update()
-        began = time.time()
-        bound = relaxation_bound(model, RELAXATION_SHARE_OF_LIMIT * min(
-            remaining(), _hours(limits[index], LAST_TIER_TIME_LIMIT)))
-        integral = _integral(model, expr)
-        if bound is not None and integral:
-            bound = float(np.ceil(bound - INTEGRAL_BOUND_TOL))
-        _log(model, f"lexicographic: {name} is at least "
-                    + ("unknown" if bound is None else f"{bound:g}")
-                    + f" (LP relaxation{', rounded up' if integral else ''}, "
-                    + f"{time.time() - began:.0f} s)")
-        model.setAttr("Start", all_vars, x)
-        _log(model, f"lexicographic: tier {index + 1} ({name}), {prev_name} pinned at "
-                    f"{prev_value:g}, start {start_value:g}, "
-                    + _tier_params(model, expr, limits[index], remaining(),
-                                   after_makespan=True, last=last, bound=bound,
-                                   integral=integral))
-        trajectory = _Trajectory(start_value) if compare else None
-        model.optimize(trajectory) if compare else model.optimize()
-        moved = quot is not None
-        if compare and model.SolCount > 0:
-            _log(model, trajectory.summary(name, expr.getValue(), bound, "configured, kept",
-                                           [(n, e.getValue()) for n, e in alts],
-                                           _obj_bound(model)))
-        status = model.Status
-        if model.SolCount == 0:
-            _log(model, f"lexicographic: {name} ended before reading its start (status {status}); "
-                        f"keeping the schedule of the tier before")
-            _load_start(model, all_vars, x)
-            if model.SolCount == 0:      # cannot happen: x is feasible
-                raise RuntimeError(f"lexicographic tier {name} lost its start schedule "
-                                   f"(status {model.Status})")
-            break
-        if bound is not None and expr.getValue() > 0:
-            value = expr.getValue()
-            best = max(bound, model.ObjBound)
-            _log(model, f"lexicographic: {name} {value:g}, at least {best:g}: gap "
-                        f"{max(0.0, 1 - best / value):.1%}")
+        status = _later_tiers(model, tiers, limits, remaining,
+                              equivariant=quot is not None or bool(rows))
 
-    if quot is not None and moved:        # the schedule back on the original's variables
+    if quot is not None:                  # the schedule back on the original's variables
         lifted = quot.lift(model.getAttr("X", quot.vars))
         found = [e.getValue() for _, e, _ in tiers]
         model, tiers = original, original_tiers
@@ -368,93 +307,12 @@ def solve_lexicographic(f) -> int:
                     f"({time.time() - began:.0f} s)"
                     + ("" if np.allclose(kept, found, rtol=1e-6, atol=1e-3) else
                        f"; WARNING its tier values {kept} differ from the quotient's {found}"))
-    if quot is not None:
-        model, tiers = original, original_tiers
         quot.model.dispose()
 
     f.objective_tier_values = [(n, e.getValue()) for n, e, _ in tiers]
     _log(model, "lexicographic: " + ", ".join(f"{n} {v:g}" for n, v in f.objective_tier_values) +
                 f" after {time.time() - start:.0f} s")
     return status
-
-
-class _Trajectory:
-    """Gurobi callback for compare_traffic_tiers: every improving schedule of one solve, as
-    (seconds into the solve, objective), from MIPSOL (NoRel's schedules included)."""
-
-    GAPS = (0.30, 0.20, 0.15, 0.10, 0.05)
-
-    def __init__(self, start_value: float) -> None:
-        self.points = [(0.0, start_value)]
-
-    def __call__(self, model: gp.Model, where: int) -> None:
-        if where == GRB.Callback.MIPSOL:
-            obj = model.cbGet(GRB.Callback.MIPSOL_OBJ)
-            if obj < self.points[-1][1] - 1e-6:
-                self.points.append((model.cbGet(GRB.Callback.RUNTIME), obj))
-
-    def summary(self, name: str, value: float, bound: Optional[float], role: str,
-                others, obj_bound: Optional[float] = None) -> str:
-        """One log line: the end value and gap, when each gap in GAPS was first reached (against
-        the tier's LP relaxation, the same fixed bound for the whole solve), the improvements, and
-        the schedule scored on the other objectives."""
-        def gap(v):
-            return max(0.0, 1 - bound / v) if bound is not None and v > 0 else float("nan")
-        reached = []
-        for g in self.GAPS:
-            t = next((t for t, v in self.points if gap(v) <= g + 1e-12), None)
-            reached.append(f"{g:.0%} " + ("never" if t is None else f"{t:.0f}s"))
-        steps = " ".join(f"{t:.0f}s:{v:g}" for t, v in self.points)
-        scored = ", ".join(f"{n} {v:g}" for n, v in others)
-        return (f"compare_traffic_tiers: {name} ({role}): {value:g}, LP bound "
-                + ("unknown" if bound is None else f"{bound:g}") + f", gap {gap(value):.1%}"
-                + ("" if obj_bound is None else f" (branch-and-bound's bound {obj_bound:g})")
-                + f"; gap reached: {', '.join(reached)}; improvements {steps}"
-                + (f"; this schedule scores {scored}" if scored else ""))
-
-
-def compare_last_tier(model: gp.Model, name: str, expr: gp.LinExpr, kept_name: str,
-                      kept_expr: gp.LinExpr, all_vars, x, hours: Optional[float],
-                      remaining) -> None:
-    """InstanceParams.compare_traffic_tiers: solve the last tier with the objective `expr` in place
-    of the configured `kept_expr`, from the same start x and under the same pins, with the same
-    rules (LP relaxation first, then _tier_params as for a last tier), and log how its search went.
-    Its schedule is dropped: the configured tier is solved after it, from x again."""
-    model.reset(0)
-    model.setObjective(expr)
-    model.update()
-    began = time.time()
-    bound = relaxation_bound(model, RELAXATION_SHARE_OF_LIMIT * min(
-        remaining(), _hours(hours, LAST_TIER_TIME_LIMIT)))
-    integral = _integral(model, expr)
-    if bound is not None and integral:
-        bound = float(np.ceil(bound - INTEGRAL_BOUND_TOL))
-    _log(model, f"compare_traffic_tiers: {name} is at least "
-                + ("unknown" if bound is None else f"{bound:g}")
-                + f" (LP relaxation, {time.time() - began:.0f} s)")
-    model.setAttr("Start", all_vars, x)
-    start_value = expr.getConstant() + sum(expr.getCoeff(i) * x[expr.getVar(i).index]
-                                           for i in range(expr.size()))
-    _log(model, f"compare_traffic_tiers: {name} in place of {kept_name}, start {start_value:g}, "
-                + _tier_params(model, expr, hours, remaining(), after_makespan=True, last=True,
-                               bound=bound, integral=integral))
-    trajectory = _Trajectory(start_value)
-    model.optimize(trajectory)
-    if model.SolCount == 0:
-        _log(model, f"compare_traffic_tiers: {name} ended before reading its start "
-                    f"(status {model.Status})")
-        return
-    _log(model, trajectory.summary(name, expr.getValue(), bound, "compared, dropped",
-                                   [(kept_name, kept_expr.getValue())], _obj_bound(model)))
-
-
-def _obj_bound(model: gp.Model) -> Optional[float]:
-    """The solve's best bound, or None where it has none (stopped before its root LP)."""
-    try:
-        b = model.ObjBound
-    except gp.GurobiError:
-        return None
-    return b if np.isfinite(b) else None
 
 
 def _equivariant_rungs(f, model: gp.Model, expr: gp.LinExpr, floor: Optional[float], probe: bool,
@@ -593,6 +451,29 @@ def _first_schedule_then_branch(model: gp.Model, expr: gp.LinExpr) -> None:
         _load_start(model, all_vars, x)
 
 
+class _StalledSearch:
+    """Gurobi callback for a multi-objective call: end the pre-root NoRel search of pass `index`
+    (from 0) once it has gone `seconds` without a better schedule. The pass goes on to its root LP
+    and branch-and-bound; the passes before it are left alone."""
+
+    def __init__(self, index: int, seconds: float) -> None:
+        self.index, self.seconds = index, seconds
+        self.passes_done = 0
+        self.best = None                # the pass's best objective, and when it was first seen
+        self.since = 0.0
+
+    def __call__(self, model: gp.Model, where: int) -> None:
+        if where == GRB.Callback.MULTIOBJ:                  # after each pass
+            self.passes_done = model.cbGet(GRB.Callback.MULTIOBJ_OBJCNT)
+        elif (where == GRB.Callback.MIP and self.passes_done == self.index
+              and model.cbGet(GRB.Callback.MIP_PHASE) == GRB.PHASE_MIP_NOREL):
+            best, now = model.cbGet(GRB.Callback.MIP_OBJBST), model.cbGet(GRB.Callback.RUNTIME)
+            if best != self.best:
+                self.best, self.since = best, now
+            elif now - self.since >= self.seconds:
+                model.cbProceed()
+
+
 def relaxation_bound(model: gp.Model, limit: float) -> Optional[float]:
     """The value of the model's LP relaxation, a lower bound on its objective, or None if barrier
     does not finish in `limit` seconds."""
@@ -607,14 +488,17 @@ def relaxation_bound(model: gp.Model, limit: float) -> Optional[float]:
         relaxed.dispose()
 
 
-def _tiers_in_one_call(model: gp.Model, tiers, limits, remaining) -> int:
+def _later_tiers(model: gp.Model, tiers, limits, remaining, equivariant: bool) -> int:
     """Solve tiers[1:] in one Gurobi multi-objective call, from the schedule the model holds, whose
     makespan (tiers[0]) is pinned by a row. Pass i is tiers[i + 1]. Returns the call's status.
 
     Each pass has its own settings: _tier_params writes them on the model and getMultiobjEnv copies
     the model's settings at that moment into the pass's environment. The bound a pass stops at is
     its tier's LP relaxation with makespan pinned. The tiers between are not pinned yet when it is
-    computed, so it can only be too low, which costs time and never a better schedule."""
+    computed, so it can only be too low, which costs time and never a better schedule. The bound
+    logged at the end is the better of that one and the pass's own (ObjPassNObjBound), which holds
+    among the schedules that keep the tiers above.
+    equivariant: the model holds only the equivariant schedules (NOREL_STALL_SECONDS)."""
     all_vars = model.getVars()
     x = model.getAttr("X", all_vars)
     name0, expr0, tol0 = tiers[0]
@@ -631,7 +515,7 @@ def _tiers_in_one_call(model: gp.Model, tiers, limits, remaining) -> int:
             remaining(), _hours(hours, LAST_TIER_TIME_LIMIT)))
         integral = _integral(model, expr)
         if bound is not None and integral:
-            bound = float(np.ceil(bound - INTEGRAL_BOUND_TOL))
+            bound = float(np.ceil(bound - INTEGRAL_BOUND_TOL)) + 0.0      # + 0.0: no -0
         bounds.append((bound, integral))
         _log(model, f"lexicographic: {name} is at least "
                     + ("unknown" if bound is None else f"{bound:g}")
@@ -649,19 +533,21 @@ def _tiers_in_one_call(model: gp.Model, tiers, limits, remaining) -> int:
         text = _tier_params(model, expr, limits[i + 1], remaining(), after_makespan=True,
                             last=i == len(later) - 1, bound=bound, integral=integral)
         model.getMultiobjEnv(i)                    # copies what _tier_params just set
+        if equivariant and i == len(later) - 1:
+            text += f"; NoRel ends after {NOREL_STALL_SECONDS:.0f} s without a better schedule"
         _log(model, f"lexicographic: pass {i + 1} of {len(later)} ({name}), start {starts[i]:g}, "
                     + text)
     model.Params.BestObjStop = -GRB.INFINITY
     model.Params.TimeLimit = remaining()           # the whole call's; each pass has its own
-    began = time.time()
-    ends = []
-
-    def on_pass(_model, where):
-        if where == GRB.Callback.MULTIOBJ:
-            ends.append(time.time() - began)
-
-    model.optimize(on_pass)
+    if equivariant:
+        model.optimize(_StalledSearch(len(later) - 1, NOREL_STALL_SECONDS))
+    else:
+        model.optimize()
     status = model.Status
+    passes = []                                    # per pass that ran: (its bound, its seconds)
+    for i in range(model.NumObjPasses):
+        model.Params.ObjPassNumber = i
+        passes.append((model.ObjPassNObjBound, model.ObjPassNRuntime))
     model.discardMultiobjEnvs()
     if model.SolCount == 0:
         _log(model, f"lexicographic: the tiers after {name0} ended before reading their start "
@@ -672,10 +558,17 @@ def _tiers_in_one_call(model: gp.Model, tiers, limits, remaining) -> int:
             raise RuntimeError(f"lexicographic: the tiers after {name0} lost their start schedule "
                                f"(status {model.Status})")
     for i, (name, expr, _) in enumerate(later):
-        value, bound = expr.getValue(), bounds[i][0]
-        _log(model, f"lexicographic: {name} {starts[i]:g} -> {value:g}"
-                    + ("" if bound is None else f", at least {bound:g}")
-                    + (f", pass ended at {ends[i]:.0f} s" if i < len(ends) else ", pass not run"))
+        value, (bound, integral) = expr.getValue(), bounds[i]
+        best = -np.inf if bound is None else bound
+        if i < len(passes) and np.isfinite(passes[i][0]) and abs(passes[i][0]) < GRB.INFINITY:
+            proven = passes[i][0]
+            best = max(best, float(np.ceil(proven - INTEGRAL_BOUND_TOL)) if integral else proven)
+        text = f"lexicographic: {name} {starts[i]:g} -> {value:g}"
+        if np.isfinite(best):
+            text += f", at least {best:g}"
+            if value > 0:
+                text += f": gap {max(0.0, 1 - best / value):.1%}"
+        _log(model, text + (f", {passes[i][1]:.0f} s" if i < len(passes) else ", pass not run"))
     return status
 
 

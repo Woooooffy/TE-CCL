@@ -1,5 +1,5 @@
 {
-    "_comment": "pod_tapered_256gpu_hierarchical_allgather_milp_b4_relay_nocopy.json with reduce_last_epoch: tiers makespan > last_epoch > host_relay > switch_chain. Makespan is a call of its own; the three after it are ONE Gurobi multi-objective call (tiers_in_one_call true). For timing against ..._separate.json, which differs only in that switch and the output names.",
+    "_comment": "pod_tapered_256gpu_hierarchical_allgather_milp_b4_relay_nocopy.json with reduce_last_epoch: tiers makespan > last_epoch > host_relay > switch_chain. Makespan is a call of its own; the three after it are one Gurobi multi-objective call.",
     "TopologyParams": {
         "topo_file": "teccl/topologies/pod_tapered_256gpu.topo",
         "name": "PodTapered256",
@@ -41,7 +41,6 @@
         "schedule_output_file": "Schedules/pod_tapered_256gpu_hierarchical_allgather_milp_b4_last_epoch_nocopy_onecall_flat.json",
         "milp_chunking": 4,
         "reduce_relay": true,
-        "reduce_last_epoch": true,
-        "tiers_in_one_call": true
+        "reduce_last_epoch": true
     }
 }

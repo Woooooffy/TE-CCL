@@ -246,12 +246,10 @@ class BaseFormulation(ABC):
         level = switch_levels(self.topology.capacity, self.topology.switch_indices)
         return [(i, j) for (i, j) in self.switch_ingress_links() if level[j] >= level[i]]
 
-    TRAFFIC_TIERS = ("switch_chain", "uplink")
-
-    def traffic_tier(self, kind: str = None) -> Tuple[str, List[Tuple[int, int]]]:
-        """(name, links) of the LEXICOGRAPHIC traffic tier, by InstanceParams.traffic_tier (or
-        `kind`): every unit of flow on these links costs one."""
-        kind = kind or self.user_input.instance.traffic_tier
+    def traffic_tier(self) -> Tuple[str, List[Tuple[int, int]]]:
+        """(name, links) of the LEXICOGRAPHIC traffic tier, by InstanceParams.traffic_tier: every
+        unit of flow on these links costs one."""
+        kind = self.user_input.instance.traffic_tier
         if kind == "switch_chain":
             return kind, self.switch_ingress_links()
         if kind == "uplink":

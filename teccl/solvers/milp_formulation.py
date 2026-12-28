@@ -1447,8 +1447,7 @@ class MILPFormulation(BaseFormulation):
         InstanceParams.traffic_tier = "uplink" charges only the switch_ingress_links that do not go
         down (switch_uplink_links): "don't send up the network unless you have to", with the
         downward half of every route free. traffic_before_relay moves the traffic tier ahead of
-        host_relay, and compare_traffic_tiers solves the last tier with both objectives from one
-        start (lexicographic.compare_last_tier), to compare how fast each search closes.
+        host_relay.
 
         last_epoch is one epoch's term of the latency tier that used to be here (every demand
         paying for every epoch it has not landed). That sum also rewarded landing in epoch 0
@@ -1471,9 +1470,9 @@ class MILPFormulation(BaseFormulation):
         back onto the source and cost up to 96 units of the last tier; what it also guarded before
         that, a cell forwarding in its arrival epoch, is forward_dwell_constraints now.)
 
-        The tiers are solved one at a time (SEQUENTIAL_LEXICOGRAPHIC,
-        teccl/solvers/lexicographic.py): makespan first, then -- unless
-        InstanceParams.reduce_traffic is off -- the tiers after it, each with those above pinned.
+        makespan is solved first, in a Gurobi call of its own, then -- unless
+        InstanceParams.reduce_traffic is off -- the tiers after it, in one multi-objective call
+        (SEQUENTIAL_LEXICOGRAPHIC, teccl/solvers/lexicographic.py).
         Both have no negative coefficient, so they are COST tiers: each gets a pre-root NoRel
         search, stops the moment it reaches its floor, and stops after
         lexicographic.LAST_TIER_TIME_LIMIT at the latest (switch_chain also at LAST_TIER_MIP_GAP).
@@ -1500,14 +1499,6 @@ class MILPFormulation(BaseFormulation):
 
         traffic_name, traffic_links = self.traffic_tier()
         traffic = traffic_expr(traffic_links)
-        # InstanceParams.compare_traffic_tiers: the other traffic objectives, which
-        # lexicographic.compare_last_tier solves in the last tier's place (and logs, then drops).
-        self.traffic_alternatives = []
-        if instance.compare_traffic_tiers:
-            for kind in self.TRAFFIC_TIERS:
-                if kind != traffic_name:
-                    self.traffic_alternatives.append((kind, traffic_expr(self.traffic_tier(kind)[1])))
-
         tiers = [("makespan", makespan, instance.objective_makespan_rel_tol)]
         if instance.reduce_last_epoch:
             tiers.append(("last_epoch", None, 0.0))     # last_epoch_tier, once K* is known

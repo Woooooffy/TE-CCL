@@ -14,10 +14,6 @@ two-pod tapered fabric without switch copies -- pod_tapered_256gpu's aggregation
   [3] makespan > uplink > host_relay: 2 crossings into each pod (once per chunk), the same finish,
       one more relay per pod. Both schedules trace under milp_trace_test's validator.
   [4] an unknown traffic_tier is refused.
-  [5] compare_traffic_tiers (mini_2gpu_2nic, switch copy, default tiers): the last tier is solved
-      with uplink and then with switch_chain from the same start; both log a summary, the kept
-      schedule's tier values equal a run without the comparison, and each summary scores its
-      schedule on the other objective.
 
 Each model solves in a second. Run from the repo root (in the teccl env):
     python -m teccl.solvers.uplink_tier_test
@@ -124,33 +120,6 @@ def test_all():
         print("[4] unknown traffic_tier refused")
     else:
         raise AssertionError("traffic_tier='uplinks' was accepted")
-
-    # [5]
-    from teccl.solvers.lexicographic_test import _solve as _lex_solve, _dsl
-    import teccl.solvers.lexicographic_test as lt
-    base = _lex_solve(lambda: _dsl("mini_2gpu_2nic"), reduce_relay=True)
-    ui = lt._ui
-    def _ui_compare(**kw):
-        u = ui(**kw)
-        u.instance.compare_traffic_tiers = True
-        return u
-    lt._ui = _ui_compare
-    out = io.StringIO()
-    try:
-        from teccl.scheduler import solve_on_topology
-        with contextlib.redirect_stdout(out):
-            cmp = solve_on_topology(_ui_compare(reduce_relay=True), _dsl("mini_2gpu_2nic")).best_solver
-    finally:
-        lt._ui = ui
-    lines = [l for l in out.getvalue().splitlines() if l.startswith("compare_traffic_tiers: ")]
-    summaries = [l for l in lines if "gap reached" in l]
-    assert len(summaries) == 2, lines
-    assert "uplink (compared, dropped)" in summaries[0] and "scores switch_chain" in summaries[0]
-    assert "switch_chain (configured, kept)" in summaries[1] and "scores uplink" in summaries[1]
-    assert _tiers(cmp) == _tiers(base), (_tiers(cmp), _tiers(base))
-    print("[5] compare_traffic_tiers: kept tiers", _tiers(cmp), "as without it")
-    for l in summaries:
-        print("   ", l)
 
 
 if __name__ == "__main__":
