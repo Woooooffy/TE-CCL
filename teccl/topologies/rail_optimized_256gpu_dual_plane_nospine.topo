@@ -1,0 +1,89 @@
+// rail_optimized_256gpu_dual_plane.topo WITHOUT its spine tier (2026-12-21, docs/sim-diagnostics-2026-12-21.md):
+// the fabric SyCCL plans on (spine=false), but keeping each leaf's two rails {l, l+4}. GPUs, NVSwitches and
+// leaves keep their node numbers (the spines were declared last), so a schedule solved here lowers and
+// simulates on the full fabric unchanged.
+// Rail-optimized DUAL-PLANE spine-leaf tree.
+// 32 nodes x 8 GPUs = 256 GPUs, 8 leaf switches, 4 spine switches.
+// The leaves here are 128-port, not the doc's 64-port part: each GPU's 800Gbps port is
+// broken out into 2x400Gbps, one rail into its plane-A leaf and one into its plane-B leaf,
+// so a leaf carries 2 rails x 32 nodes = 64 downlinks plus 32 uplinks (below). The spines
+// stay within 64 ports -- see the port budget below.
+// https://docs.nvidia.com/enterprise-reference-architectures/hgx-ai-factory/latest/network-logical-architecture.html
+// ("GPU Compute (East/West) Network uses separate, isolated dual-plane leaf-spine
+// architecture ... dual-plane rail-optimized, non-blocking Spectrum fabric with 64-port
+// switches ... 4 leaf switches per plane, each supporting 2 rails (1+5, 2+6, 3+7, 4+8) ...
+// each GPU has an individual 400Gb connection to each plane via an 800Gb port broken out
+// to 2x400Gb").
+//
+// NOTE this file departs from the doc on one point, deliberately: the doc's fabric is
+// non-blocking, this one is 2:1 oversubscribed at the spine (see below). The single-plane
+// rail_optimized_256gpu.topo carries the same 2:1 taper, so the two differ only in the
+// per-GPU rail count and the plane isolation.
+//
+// Plane A = leafA0-3 + spineA0-1. Plane B = leafB0-3 + spineB0-1 (mirror, fully isolated
+// from plane A -- no link crosses planes). Each of the 4 leaves in a plane carries 2 rails
+// (0-indexed: leaf0 <- gpu0,gpu4; leaf1 <- gpu1,gpu5; leaf2 <- gpu2,gpu6; leaf3 <- gpu3,gpu7),
+// matching the doc's "1+5, 2+6, 3+7, 4+8" pairing.
+//
+// Leaf-spine bandwidth, 2:1 OVERSUBSCRIBED per plane: a leaf's 64 downlinks x 400Gbps =
+// 25600Gbps aggregate, but only 12800Gbps of uplink, split evenly over the plane's 2 spines
+// -> 6400Gbps per leaf-spine edge. A rail-optimized collective keeps most traffic on the
+// leaf, so the spine tier is provisioned for the residual cross-rail share rather than for
+// a full non-blocking cut; anything that does saturate the cut (e.g. alltoall) sees the 2:1
+// taper. Each edge is cabled as 16 parallel 400Gbps links rather than declared as one
+// 6400Gbps link: the solver sees the same 6400Gbps aggregate either way, but the cable count
+// reaches Topology.ports, so the post-solve packing (teccl/ncclize/port_split.py) pins each
+// flow to one 400Gbps cable instead of letting it spread across the whole bundle.
+//
+// Port budget per leaf:  64 down (2 rails x 32 nodes) + 32 up (2 spines x 16) = 96 of 128.
+// Port budget per spine: 4 leaves x 16 = 64 ports -- at 2:1 the spine tier fits the doc's
+// 64-port part exactly; only the leaves need the 128-port switch.
+//
+// Latency is a uniform 700 ns on every fabric link, matching rail_optimized_256gpu.topo.
+// One node: 8 GPUs fully served by a single NVSwitch at 900 GBps per GPU in each direction: NVLink 5,
+// 1.8 TB/s counting both. A DSL link gives its bandwidth to each direction. Until 2026-12-27 this file
+// said 1800[GBps], twice the intent; every solve in results/clean/rail256-nospine/ ran on that, and the
+// re-solves at 900 are in results/clean/rail256-nospine-nv900/.
+
+module server() {
+    node nvsw type=nvswitch;
+    for g in (0, 7) {
+        node gpu{g} type=gpu;
+        link gpu{g} nvsw bandwidth=900[GBps] latency=700[ns];
+    }
+}
+
+module main() {
+    rdma L2AckInterval=0 L2ChunkSize=4000 Mtu=4096 CcMode=12;
+    // 32 nodes.
+    for s in (0, 31) {
+        use server() as srv{s} cell;
+    }
+
+    // 4 leaf switches per plane (8 total), 2 spine switches per plane (4 total).
+    for l in (0, 3) {
+        node leafA{l} type=switch;
+        node leafB{l} type=switch;
+    }
+
+    // Rail-to-leaf mapping, mirrored identically in both planes: leaf l <- rails {l, l+4}
+    // of every node. Each GPU's broken-out port lands one 400Gbps rail on plane A and one
+    // 400Gbps rail on plane B.
+    for s in (0, 31) {
+        // A name's {...} suffix takes a variable or a literal, never arithmetic, so the
+        // second rail of leaf i -- gpu i+4 -- is bound by a one-iteration loop, whose
+        // bounds ARE expressions.
+        for i in (0, 3) {
+            link leafA{i} srv{s}.gpu{i} bandwidth=400[Gbps] latency=700[ns];
+            for j in ({i}+4, {i}+4) {
+                link leafA{i} srv{s}.gpu{j} bandwidth=400[Gbps] latency=700[ns];
+            }
+        }
+        for i in (0, 3) {
+            link leafB{i} srv{s}.gpu{i} bandwidth=400[Gbps] latency=700[ns];
+            for j in ({i}+4, {i}+4) {
+                link leafB{i} srv{s}.gpu{j} bandwidth=400[Gbps] latency=700[ns];
+            }
+        }
+    }
+}

@@ -1,0 +1,45 @@
+{
+    "_comment": "Hierarchical AllToAll on the DUAL-PLANE rail-optimized 256-GPU cluster (300 fine nodes -> 44 coarse: 32 host cells + 8 leaves + 4 spines, planes fully isolated). Topology comes from teccl/topologies/topology-dsl-frontend/examples/rail_optimized_256gpu_dual_plane.topo; the path is relative to the repo root, i.e. to the directory `teccl solve` runs from. A/B partner of rail_optimized_256gpu_hierarchical_alltoall.json: same 32x8 GPUs, same switch count, same NVSwitch host fabric -- both tiers are 2:1 tapered, and the difference is the per-GPU rail count: 2x400 Gbps into two isolated planes here versus one 400 Gbps rail into a single plane there.",
+    "_epoch_note": "epoch_duration is PINNED to 1.24 s at the ROOT level only (list form: [USER_INPUT, FASTEST_LINK] / [1.24, -1]; depths past the end of a list take its last entry, so every level below the coarse LP keeps deriving its own epoch). 1.24 s makes the 3.72 s spine-cut bound land on an integer epoch count (3) with nothing lost to the final ceiling, and is the SAME quantum the single-plane sibling pins, so the two runs are comparable epoch for epoch. FASTEST_LINK at the root would size the epoch off the coarse leaf-spine link, 2048 GB (a host's whole send buffer, the coarse chunk) / 800 GB/s = 2.56 s, which ceilings 3.72 s up to 5.12 s -- a 38% quantization loss, and a loss that grew when the fabric was tapered (at the old 12800 Gbps edges the derived epoch was 1.28 s). A flat scalar pin of 1.28 s -- what the dual-plane allgather sibling uses -- also gives 3 epochs, at 3.84 s; 1.24 s is the value that lands the bound exactly. The pin is legal because the root is solved by a real formulation (the LP answers a shorter epoch with more epochs); the >= fastest-link floor in hierarchy/solve.level_epoch_duration only guards the closed-form levels, which is why they are left on FASTEST_LINK.",
+    "TopologyParams": {
+        "topo_file": "teccl/topologies/rail_optimized_256gpu_dual_plane_nospine.topo",
+        "name": "RailOptimizedDualPlane",
+        "chassis": 1,
+        "chunk_size": 1
+    },
+    "GurobiParams": {
+        "time_limit": 5,
+        "feasibility_tol": 1e-05,
+        "optimality_tol": 1e-05,
+        "output_flag": 1,
+        "log_file": "_rail_dp_nospine_alltoall",
+        "log_to_console": 0,
+        "method": -1,
+        "crossover": -1
+    },
+    "InstanceParams": {
+        "collective": 2,
+        "formulation": 2,
+        "switch_copy": false,
+        "num_chunks": 1,
+        "epoch_type": [
+            3,
+            1
+        ],
+        "epoch_duration": [
+            1.24,
+            -1
+        ],
+        "epoch_multiplier": 1,
+        "num_epochs": -1,
+        "alpha_threshold": 0.1,
+        "switch_pipeline": true,
+        "symmetry": true,
+        "objective_type": 6,
+        "solution_method": 1,
+        "hierarchical": true,
+        "hierarchy_prefix": "rail_dp_nospine_alltoall_epochs",
+        "hierarchy_side_outputs": true,
+        "schedule_output_file": "Schedules/rail_optimized_256gpu_dual_plane_nospine_alltoall_flat.json"
+    }
+}

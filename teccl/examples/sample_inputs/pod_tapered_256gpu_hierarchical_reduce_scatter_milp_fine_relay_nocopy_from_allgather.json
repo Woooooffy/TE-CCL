@@ -1,0 +1,16 @@
+{
+    "_comment": "ReduceScatter WITHOUT a solve: the schedule of pod_tapered_256gpu_hierarchical_allgather_milp_fine_relay_nocopy.json reversed in time, left-shifted and checked (InstanceParams.dual_schedule_file; teccl/reduction_design.md 12.4), merging at GPUs only. Solve that input first: this one reads the schedule file it writes.",
+    "TopologyParams": {
+        "topo_file": "teccl/topologies/pod_tapered_256gpu.topo",
+        "name": "PodTapered256",
+        "chassis": 1,
+        "chunk_size": 1
+    },
+    "GurobiParams": {},
+    "InstanceParams": {
+        "collective": 5,
+        "num_chunks": 1,
+        "dual_schedule_file": "Schedules/pod_tapered_256gpu_hierarchical_allgather_milp_fine_relay_nocopy_flat.json",
+        "schedule_output_file": "Schedules/pod_tapered_256gpu_hierarchical_reduce_scatter_milp_fine_relay_nocopy_from_allgather_flat.json"
+    }
+}

@@ -1,0 +1,39 @@
+{
+    "_comment": "Flat AllToAll LP on rail256 dual plane WITHOUT its spine tier (SyCCL is given no spines either), 0.62 s epochs. No hierarchy, so the lowering choice does not affect it.",
+    "TopologyParams": {
+        "topo_file": "teccl/topologies/rail_optimized_256gpu_dual_plane_nospine.topo",
+        "name": "RailOptimizedDualPlane",
+        "chassis": 1,
+        "chunk_size": 1
+    },
+    "GurobiParams": {
+        "time_limit": 3,
+        "feasibility_tol": 0.0001,
+        "intfeas_tol": 0.0001,
+        "optimality_tol": 0.0001,
+        "output_flag": 1,
+        "log_file": "_rail_dp_nospine_flat_alltoall",
+        "log_to_console": 0,
+        "mip_gap": 0.001,
+        "mip_focus": 1,
+        "crossover": -1,
+        "method": -1,
+        "heuristics": 0.05
+    },
+    "InstanceParams": {
+        "collective": 2,
+        "num_chunks": 1,
+        "epoch_type": 3,
+        "epoch_duration": 0.62,
+        "num_epochs": -1,
+        "alpha_threshold": 0.1,
+        "switch_copy": false,
+        "switch_pipeline": true,
+        "debug": false,
+        "debug_output_file": "",
+        "objective_type": 6,
+        "solution_method": 1,
+        "symmetry": true,
+        "schedule_output_file": "Schedules/rail_optimized_256gpu_dual_plane_nospine_flat_alltoall.json"
+    }
+}
