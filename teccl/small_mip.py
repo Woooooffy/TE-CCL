@@ -21,7 +21,8 @@ NOT_PROVEN = "stopped at the work limit, not proven optimal"
 def solve_mip(cost: np.ndarray, A, lb: np.ndarray, ub: np.ndarray, integer: np.ndarray,
               upper: np.ndarray, name: str = "mip",
               limit: Optional[float] = None,
-              exact: bool = False) -> Tuple[Optional[np.ndarray], str]:
+              exact: bool = False,
+              start: Optional[np.ndarray] = None) -> Tuple[Optional[np.ndarray], str]:
     """min cost.x  s.t.  lb <= A x <= ub,  0 <= x <= upper,  x[integer] integral.
 
     Returns (x, "") at an optimum, (None, why) when there is none. With `limit`, the search stops
@@ -31,6 +32,9 @@ def solve_mip(cost: np.ndarray, A, lb: np.ndarray, ub: np.ndarray, integer: np.n
 
     An optimum is within the solvers' default relative gap, 1e-4. `exact` closes it to zero, for a
     cost whose small terms only break ties between equal large ones.
+
+    `start` is a feasible x to search from, nan where a value is not known. Gurobi uses it, so a
+    limited run returns something at least as good; HiGHS ignores it (scipy takes no starting point).
 
     Gurobi first, HiGHS when gurobipy cannot solve it -- not installed, or a size-limited licence.
     The choice is about speed, not answers: both prove the same optimum, but HiGHS can branch for
@@ -55,6 +59,8 @@ def solve_mip(cost: np.ndarray, A, lb: np.ndarray, ub: np.ndarray, integer: np.n
             model.Params.IntFeasTol = 1e-9           # a 1e-5 fraction of a relay outweighs a tie-break
         x = model.addMVar(A.shape[1], lb=0.0, ub=upper,
                           vtype=np.where(integer, GRB.INTEGER, GRB.CONTINUOUS), obj=cost)
+        if start is not None:
+            x.Start = np.where(np.isnan(start), GRB.UNDEFINED, start)
         eq = lb == ub
         lo = np.isfinite(lb) & ~eq
         hi = np.isfinite(ub) & ~eq

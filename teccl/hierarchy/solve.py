@@ -50,6 +50,7 @@ than the outer one, and where that premise holds the deadline is met with 6-25x 
 """
 import copy
 import logging
+import os
 from collections import defaultdict
 from dataclasses import replace
 from typing import Callable, Dict, List, NamedTuple, Optional, Sequence, Tuple
@@ -59,6 +60,7 @@ from teccl.hierarchy.abstract import abstract, classify_identities, lift_demand
 from teccl.hierarchy.bands import PROLOGUE_BAND, assign_bands, release_of, spread_over_bands
 from teccl.hierarchy.crossbar_solve import IntraFlow, band_rounds
 from teccl.hierarchy.problem import CoarseSolution, LevelDemand, LevelSolution, Subproblem
+from teccl.hierarchy.lowering import lower_volumes, read_volumes
 from teccl.hierarchy.reconstruct import (IdentityResolution, IntraCellDemand,
                                          assign_identities_free, assign_identities_preserving,
                                          build_child_problems, identity_sets, resolve_max_denom,
@@ -732,6 +734,12 @@ def _solve_recursive(problem: Subproblem, ctx: LevelContext) -> LevelSolution:
                          delta=delta, rounds_per_epoch=m)
 
 
+def unified_lowering() -> bool:
+    """Whether levels are lowered by teccl/hierarchy/lowering.py (TECCL_LOWERING=new) or by the three
+    paths it is to replace (the default until the comparison is done)."""
+    return os.environ.get("TECCL_LOWERING", "old") == "new"
+
+
 def _lower(solution: CoarseSolution, problem: Subproblem, coarse, mapping, fine_tensor,
            g: int, level_demand, padded: bool = False) -> IdentityResolution:
     """Steps A and B for this level: recover identity, then build the child problems.
@@ -748,6 +756,11 @@ def _lower(solution: CoarseSolution, problem: Subproblem, coarse, mapping, fine_
     """
     relabel = level_demand.relabel if level_demand is not None else None
     holder = level_demand.holders if level_demand is not None else None
+    if unified_lowering():
+        volumes, cut = read_volumes(solution, mapping, g)
+        return lower_volumes(volumes, cut, mapping, fine_tensor, problem.topology,
+                             solution.epoch_duration, scale=problem.scale, relabel=relabel,
+                             slack=(g - 1) * cut)
     if solution.step_a == "integral":
         from teccl.hierarchy.milp_routing import lower_integral
         return lower_integral(solution.sends, solution.milp_demand, mapping, fine_tensor,

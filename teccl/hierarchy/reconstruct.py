@@ -1198,8 +1198,9 @@ def dust_threshold(snap_tol: float, max_denom: int = MAX_DENOM) -> float:
 
 
 def _snap_group(vols: Sequence[float], snap_tol: float, key,
-                max_denom: int = MAX_DENOM) -> List[Fraction]:
-    """Snap ONE (identity, dst_cell) group's volumes onto a shared rational grid summing to 1.
+                max_denom: int = MAX_DENOM, total: int = 1) -> List[Fraction]:
+    """Snap ONE (identity, dst_cell) group's volumes onto a shared rational grid summing to `total`:
+    1 for the shares of one identity, a host pair's chunk count for its volumes (lowering.py).
 
     Group-aware on purpose. Snapping each volume independently would be simpler, but the group's
     volumes PARTITION the identity -- `_emit_refined`'s `cursor == q` check is exactly that -- and
@@ -1219,13 +1220,13 @@ def _snap_group(vols: Sequence[float], snap_tol: float, key,
         "the coarse solution is split more finely than MAX_DENOM admits" signal.
     """
     n = len(vols)
-    total = sum(vols)
+    summed = sum(vols)
     # The group must already partition the identity to within solver noise. If it does not, no
     # rounding scheme can fix it and the largest-remainder repair below would quietly paper over a
     # real assignment bug, so say so here instead.
-    if abs(total - 1.0) > snap_tol * max(1, n):
+    if abs(summed - total) > snap_tol * max(1, n):
         raise AssertionError(
-            f"identity {key[0]} -> cell {key[1]}: assignment volumes sum to {total!r}, not 1 "
+            f"identity {key[0]} -> cell {key[1]}: assignment volumes sum to {summed!r}, not {total} "
             f"(tolerance {snap_tol * max(1, n):g} over {n} assignments). They must partition the "
             f"identity; this is an assignment defect, not rounding.")
 
@@ -1269,11 +1270,11 @@ def _snap_group(vols: Sequence[float], snap_tol: float, key,
         G = lcm(G, d)
 
     # Only the live entries take sub-chunks; dust gets exactly zero. Their volumes sum to
-    # 1 - dust_total, so the residual below absorbs the dropped dust as well as the floor loss and
+    # total - dust_total, so the residual below absorbs the dropped dust as well as the floor loss and
     # largest-remainder hands it back to whichever entry the dust was taken from.
     scaled = [vols[i] * G for i in live]
     counts = [floor(x) for x in scaled]
-    residual = G - sum(counts)
+    residual = total * G - sum(counts)
     if abs(residual) > len(live):
         # Each entry can absorb at most one unit, so a residual this large is not floor loss.
         raise AssertionError(
@@ -1968,17 +1969,17 @@ def _emit_self_distribution(result: IdentityResolution, fine_demand,
 
     `relabel` is the tensor-coordinate-to-identity map, required below the root for the same reason
     identity_sets needs it."""
+    demand = np.asarray(fine_demand)
+    if not demand.size:
+        return
     f2c = _cell_of(mapping)
-    n_fine = len(fine_demand)
+    cell = np.array([f2c[i] for i in range(len(demand))])
+    src, dst = np.nonzero(cell[:, None] == cell[None, :])                 # pairs inside one cell
+    pair, chunk = np.nonzero(demand[src, dst] > 0)
     per_cell_targets: Dict[Tuple[int, Identity, int], List[int]] = defaultdict(list)
-    for s in range(n_fine):
-        cs = f2c[s]
-        chunks = len(fine_demand[s][s]) if n_fine else 0
-        for ci in range(chunks):
-            ident: Identity = relabel((s, ci)) if relabel else (s, ci)
-            for t in range(n_fine):
-                if fine_demand[s][t][ci] > 0 and f2c[t] == cs:
-                    per_cell_targets[(cs, ident, s)].append(t)
+    for s, t, ci in zip(src[pair].tolist(), dst[pair].tolist(), chunk.tolist()):
+        ident: Identity = relabel((s, ci)) if relabel else (s, ci)
+        per_cell_targets[(f2c[s], ident, s)].append(t)
     for (cell, identity, src), tgts in sorted(per_cell_targets.items()):
         s, ci = identity
         for j in range(q):

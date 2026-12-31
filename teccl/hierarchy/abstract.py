@@ -3,6 +3,8 @@ from dataclasses import dataclass, field
 from math import gcd
 from typing import Dict, List, Optional, Tuple
 
+import numpy as np
+
 from teccl.input_data import TopologyParams
 from teccl.hierarchy.cell import Cell
 from teccl.hierarchy.scale import ChunkScale
@@ -430,19 +432,18 @@ def classify_identities(fine_demand, mapping: HierarchyMapping, relabel=None
     `relabel` maps a tensor coordinate to the identity it stands for; below the root axis 0 is a
     HOLDER, not a source (see reconstruct.identity_sets). None means the coordinate is the identity.
     """
+    demand = np.asarray(fine_demand)
+    if not demand.size:
+        return []
     f2c = mapping.fine_to_coarse
-    n_fine = len(fine_demand)
-    out = []
-    for s in range(n_fine):
-        cs = f2c[s]
-        chunks = len(fine_demand[s][s]) if n_fine else 0
-        for ci in range(chunks):
-            wanters: Dict[int, List[int]] = defaultdict(list)
-            for t in range(n_fine):
-                if fine_demand[s][t][ci] > 0:
-                    wanters[f2c[t]].append(t)
-            out.append(((relabel((s, ci)) if relabel else (s, ci)), s, cs, dict(wanters)))
-    return out
+    n_fine, _n, chunks = demand.shape
+    # (s, ci, t) of every positive entry, in that order.
+    ss, cs, ts = np.nonzero(demand.transpose(0, 2, 1) > 0)
+    wanters_of: List[Dict[int, List[int]]] = [{} for _ in range(n_fine * chunks)]
+    for i, t in zip((ss * chunks + cs).tolist(), ts.tolist()):
+        wanters_of[i].setdefault(f2c[t], []).append(t)
+    return [((relabel((s, ci)) if relabel else (s, ci)), s, f2c[s], wanters_of[s * chunks + ci])
+            for s in range(n_fine) for ci in range(chunks)]
 
 
 def level_chunk_units(coarse_demand) -> int:
