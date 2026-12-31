@@ -1,0 +1,111 @@
+
+Gurobi 13.0.2 (linux64) logging started Thu Dec 31 07:20:17 2026
+
+Set parameter LogFile to value "Logs/ALLTOALL_LP_RailOptimizedDualPlane_40-nodes_1-chunks_7-epochs_1.24-epoch_duration_ObjectiveType.LEXICOGRAPHIC_rail_dp_nospine_alltoall.log"
+Set parameter LogToConsole to value 0
+Set parameter OutputFlag to value 1
+Set parameter TimeLimit to value 18000
+Set parameter FeasibilityTol to value 1e-05
+Set parameter IntFeasTol to value 0.0001
+Set parameter OptimalityTol to value 1e-05
+Set parameter MIPGap to value 0.0001
+Set parameter Crossover to value -1
+Set parameter MIPFocus to value 0
+Set parameter Method to value -1
+Set parameter NodeMethod to value -1
+Set parameter Heuristics to value 0.05
+Set parameter Presolve to value -1
+Set parameter SolutionLimit to value 2000000
+Set parameter PreSOS1BigM to value 1000000
+LP symmetry: variables for 1 of 32 sources; 32 sources; coordinates leafA(4), leafB(4), srv(32); 127 automorphic shifts; largest group order 32, 1 generator(s), no link fixed [srv+1]; 1 rung(s); search 0.1 s
+Gurobi Optimizer version 13.0.2 build v13.0.2rc1 (linux64 - "Ubuntu 22.04.5 LTS")
+
+CPU model: Intel(R) Xeon(R) Platinum 8180 CPU @ 2.50GHz, instruction set [SSE2|AVX|AVX2|AVX512]
+Thread count: 112 physical cores, 224 logical processors, using up to 32 threads
+
+Non-default parameters:
+SolutionLimit  2000000
+TimeLimit  18000
+FeasibilityTol  1e-05
+IntFeasTol  0.0001
+OptimalityTol  1e-05
+LogToConsole  0
+PreSOS1BigM  1000000
+
+Academic license 2766017 - for non-commercial use only - registered to wa___@mit.edu
+Optimize a model with 5968 rows, 4424 columns and 22624 nonzeros (Min)
+Model fingerprint: 0xd038e0be
+Model has 280 linear objective coefficients
+Variable types: 4424 continuous, 0 integer (0 binary)
+Coefficient statistics:
+  Matrix range     [1e+00, 1e+00]
+  Objective range  [3e+01, 3e+01]
+  Bounds range     [1e+00, 1e+03]
+  RHS range        [1e+00, 3e+01]
+
+
+---------------------------------------------------------------------------
+Multi-objectives: starting optimization (min) with 3 objectives... 
+---------------------------------------------------------------------------
+
+Multi-objectives: applying initial presolve...
+---------------------------------------------------------------------------
+
+Presolve removed 5631 rows and 3598 columns
+Presolved: 337 rows, 826 columns, 2192 nonzeros
+---------------------------------------------------------------------------
+
+Multi-objectives: optimize objective 1 (latency) ...
+---------------------------------------------------------------------------
+
+Presolve removed 63 rows and 125 columns
+Presolve time: 0.01s
+Presolved: 274 rows, 701 columns, 1974 nonzeros
+
+Iteration    Objective       Primal Inf.    Dual Inf.      Time
+       0   -6.9440000e+03   1.951875e+00   0.000000e+00      0s
+       3   -6.4480000e+03   0.000000e+00   0.000000e+00      0s
+
+Use crossover to convert LP symmetric solution to basic solution...
+Crossover log...
+
+      62 PPushes remaining with PInf 0.0000000e+00                 0s
+       0 PPushes remaining with PInf 0.0000000e+00                 0s
+
+  Push phase complete: Pinf 0.0000000e+00, Dinf 0.0000000e+00      0s
+
+Crossover time: 0.00 seconds (0.00 work units)
+Iteration    Objective       Primal Inf.    Dual Inf.      Time
+      68   -6.4480000e+03   0.000000e+00   0.000000e+00      0s
+
+Solved in 68 iterations and 0.01 seconds (0.01 work units)
+Optimal objective -6.448000000e+03
+---------------------------------------------------------------------------
+
+Multi-objectives: optimize objective 2 (host_relay) ...
+---------------------------------------------------------------------------
+
+LP warm-start: use basis
+
+Iteration    Objective       Primal Inf.    Dual Inf.      Time
+       0    0.0000000e+00   0.000000e+00   0.000000e+00      0s
+
+Solved in 0 iterations and 0.01 seconds (0.01 work units)
+Optimal objective  0.000000000e+00
+---------------------------------------------------------------------------
+
+Multi-objectives: optimize objective 3 (switch_chain) ...
+---------------------------------------------------------------------------
+
+LP warm-start: use basis
+
+Iteration    Objective       Primal Inf.    Dual Inf.      Time
+       0    9.9200000e+02   0.000000e+00   1.000000e+00      0s
+       1    9.9200000e+02   0.000000e+00   0.000000e+00      0s
+
+Solved in 1 iterations and 0.01 seconds (0.01 work units)
+Optimal objective  9.920000000e+02
+
+---------------------------------------------------------------------------
+Multi-objectives: solved in 0.01 seconds (0.01 work units), solution count 1
+
