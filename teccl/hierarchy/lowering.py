@@ -422,7 +422,8 @@ class _HostModel:
         the others they need coefficients beyond the solver's precision, and a solve stopped at its limit
         keeps relays it did not need. Most hosts need none, so that is tried first; if a placement
         exists without relays it is the answer. Otherwise find the fewest, then hold them there.
-        `even_relays` puts their NVLink load into cost 3 at that point, when their number is known."""
+        `even_relays` puts their NVLink load into cost 3 at that point, when their number is known.
+        Cost 3 only breaks ties, so a long solve of it ends near its optimum (solve_mip's `unit`)."""
         if not self.n:
             self.values = np.zeros(0)
             return
@@ -434,7 +435,7 @@ class _HostModel:
                     *(np.concatenate(b) for b in zip(*self.bounds)), upper, integer, relay > 0,
                     (self.tie_total + 1.0) * miss + tie)         # one miss outweighs every tie-break
 
-        def run(cost, A, lo, hi, upper, what, start=None):
+        def run(cost, A, lo, hi, upper, what, start=None, unit=None):
             # Only the variables that can be nonzero: without relays that is a small part of them.
             keep = np.flatnonzero(upper > 0)
             if len(keep) < len(upper):
@@ -442,7 +443,8 @@ class _HostModel:
                 used = (np.diff(A.indptr) > 0) | (lo > 0) | (hi < 0)
                 A, lo, hi = A[used], lo[used], hi[used]
             x, why = solve_mip(cost[keep], A, lo, hi, integer[keep] > 0, upper[keep], name="lowering",
-                               limit=WORK_LIMIT, exact=True, start=None if start is None else start[keep])
+                               limit=WORK_LIMIT, exact=True, start=None if start is None else start[keep],
+                               unit=unit)
             if x is None:
                 return None, why
             if why == NOT_PROVEN:
@@ -456,7 +458,8 @@ class _HostModel:
         none = np.where(relays, 0.0, upper)
         for z in self.relayed:
             none[z] = 0.0
-        x, why = run(rest, A, lower_row, upper_row, none, "placing without relays")
+        x, why = run(rest, A, lower_row, upper_row, none, "placing without relays",
+                     unit=self.tie_total + 1.0)
         if x is None and relays.any():
             fewest, why = run(relays.astype(float), A, lower_row, upper_row, upper,
                               "finding the fewest relays")
@@ -469,7 +472,8 @@ class _HostModel:
                 A, lower_row, upper_row, upper, integer, relays, rest = assembled()
                 x, _why = run(rest, vstack([A, csr_matrix(relays.astype(float))]).tocsr(),
                               np.append(lower_row, -np.inf), np.append(upper_row, used + 1e-6),
-                              upper if used else none, "placing with the fewest relays", fewest)
+                              upper if used else none, "placing with the fewest relays", fewest,
+                              unit=self.tie_total + 1.0)
                 x = fewest if x is None else x
         if x is None:
             raise RuntimeError(
@@ -493,6 +497,10 @@ def name_host(host: int, visits: Sequence[_Visit], volumes: Sequence[Volume],
     Out-GPUs are chosen along with the contents, against the host's real port limits, and then dropped:
     place decides them again knowing everything. Volumes the host forwards for others compete for the
     same ports and are included as plain counts.
+
+    Relays are charged per send here, one call of leave or forward each, although a relay to a GPU
+    serves every send from it. Place counts them exactly; that count is a maximum over the sends, whose
+    relaxation is weak, and with the contents still open it can take many times longer to prove.
     """
     m = _HostModel(host, ports, horizon)
     own = [v for v in visits if v.arrival is None and v.departures]
@@ -505,9 +513,9 @@ def name_host(host: int, visits: Sequence[_Visit], volumes: Sequence[Volume],
         groups[host, vol.dests].append(v.index)
         x[v.index] = columns = m.var(len(K.size), np.minimum(K.size, vol.size))
         m.put(m.rows(1, vol.size, vol.size), columns)
-        _out, supply = m.leave(v.departures, K.owners, vol.size)
-        for rows in supply.values():
-            m.put(rows[K.owner_of], columns, -1.0)
+        for departure in v.departures:
+            _out, supply = m.leave([departure], K.owners, vol.size)
+            m.put(supply[departure[0]][K.owner_of], columns, -1.0)
         for S in vol.sends:
             for b in S.fanout:
                 if b.receiver in vol.dests:
@@ -520,7 +528,9 @@ def name_host(host: int, visits: Sequence[_Visit], volumes: Sequence[Volume],
     for v in visits:
         if v.arrival is not None and v.departures:
             size = volumes[v.index].size
-            m.forward(v.arrival, m.land(v.arrival, np.array([size])), v.departures, size)
+            landed = m.land(v.arrival, np.array([size]))
+            for departure in v.departures:
+                m.forward(v.arrival, landed, [departure], size)
     m.solve()
     return {i: m[columns] for i, columns in x.items()}
 

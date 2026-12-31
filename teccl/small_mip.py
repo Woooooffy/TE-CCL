@@ -16,13 +16,17 @@ logger = logging.getLogger(__name__)
 
 # What solve_mip reports when it stopped at `limit` with a solution it has not proven optimal.
 NOT_PROVEN = "stopped at the work limit, not proven optimal"
+# With `unit`: the work after which a tie-break may stop short of its optimum, and by what share.
+SETTLE_WORK = 1.0
+SETTLE_GAP = 0.05
 
 
 def solve_mip(cost: np.ndarray, A, lb: np.ndarray, ub: np.ndarray, integer: np.ndarray,
               upper: np.ndarray, name: str = "mip",
               limit: Optional[float] = None,
               exact: bool = False,
-              start: Optional[np.ndarray] = None) -> Tuple[Optional[np.ndarray], str]:
+              start: Optional[np.ndarray] = None,
+              unit: Optional[float] = None) -> Tuple[Optional[np.ndarray], str]:
     """min cost.x  s.t.  lb <= A x <= ub,  0 <= x <= upper,  x[integer] integral.
 
     Returns (x, "") at an optimum, (None, why) when there is none. With `limit`, the search stops
@@ -35,6 +39,12 @@ def solve_mip(cost: np.ndarray, A, lb: np.ndarray, ub: np.ndarray, integer: np.n
 
     `start` is a feasible x to search from, nan where a value is not known. Gurobi uses it, so a
     limited run returns something at least as good; HiGHS ignores it (scipy takes no starting point).
+
+    `unit` says that only the cost's whole multiples of it matter and the rest, always below one unit,
+    breaks ties. After SETTLE_WORK the search then ends once the rest is within SETTLE_GAP of its bound:
+    the whole units are proven by then (the gap left is a share of the rest, so below one unit), and
+    proving the last few percent of a tie-break can take many times longer than finding it. Such an
+    answer counts as an optimum. HiGHS ignores it.
 
     Gurobi first, HiGHS when gurobipy cannot solve it -- not installed, or a size-limited licence.
     The choice is about speed, not answers: both prove the same optimum, but HiGHS can branch for
@@ -70,9 +80,24 @@ def solve_mip(cost: np.ndarray, A, lb: np.ndarray, ub: np.ndarray, integer: np.n
             model.addConstr(A[lo] @ x >= lb[lo])
         if hi.any():
             model.addConstr(A[hi] @ x <= ub[hi])
-        model.optimize()
+        settled = False
+
+        def settle(m, where):
+            nonlocal settled
+            if where != GRB.Callback.MIP or m.cbGet(GRB.Callback.WORK) < SETTLE_WORK:
+                return
+            best, bound = m.cbGet(GRB.Callback.MIP_OBJBST), m.cbGet(GRB.Callback.MIP_OBJBND)
+            if best < GRB.INFINITY and best - bound <= SETTLE_GAP * (best % unit):
+                settled = True
+                m.terminate()
+
+        if unit is None:
+            model.optimize()
+        else:
+            model.optimize(settle)
         limited = model.Status == GRB.WORK_LIMIT
-        if model.Status == GRB.OPTIMAL or (limited and model.SolCount > 0):
+        settled = settled and model.Status == GRB.INTERRUPTED
+        if model.Status == GRB.OPTIMAL or ((limited or settled) and model.SolCount > 0):
             # Gurobi calls a value integral within IntFeasTol (1e-5), HiGHS within 1e-6, and the
             # callers check 1e-6: snap what Gurobi accepted, so only a real fraction trips them.
             xv = np.array(x.X)
