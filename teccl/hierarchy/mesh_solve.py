@@ -88,8 +88,8 @@ def schedule_cell(cell_id: int, cell: Cell, demands: Sequence[IntraCellDemand],
     debug = _ENV_DEBUG if debug is None else debug
     _p(debug, f"\n=== mesh schedule_cell {cell_id}: gpus={list(cell.gpus)}, "
               f"{len(demands)} intra demands ===")
-    # The crossbar's own demand lowering with its trees off: one deduplicated send per (chunk, GPU).
-    jobs = _to_jobs(demands, cell, debug=debug, subdivision=subdivision, lower_trees=False)
+    # The crossbar's own demand lowering: one deduplicated send per (chunk, GPU).
+    jobs = _to_jobs(demands, cell, debug=debug, subdivision=subdivision)
     flows: List[IntraFlow] = []
     for band, direct in sorted(_assign_bands(jobs).items()):
         candidates = [_schedule_band(lowered, None, band, link_cap=port_cap, cell_id=cell_id,

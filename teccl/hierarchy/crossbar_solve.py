@@ -29,8 +29,11 @@ Two demand classes, with a hard/soft split driven by network impact:
                                  egress, in which case it is promoted to hard).
 
 The scheduler is EDF list-scheduling: at each round it runs a priority-weighted greedy b-matching
-(hard first, then earliest deadline, then a ring-distance tiebreak), which meets every hard deadline
-given the large NVLink:network slack and recovers the ring for the symmetric case.
+(hard first, then earliest deadline, then the busiest ports, then a ring-distance tiebreak), which
+meets every hard deadline given the large NVLink:network slack and recovers the ring for the
+symmetric case. Every delivery is sent by the GPU that holds the chunk, unless that GPU has more
+left to send than the rounds the band still needs: then a GPU that already received the chunk sends
+it on (`_schedule_band`).
 
 THIS MODULE OWNS ITS OWN FINE SCHEDULE, COMPLETELY. That is the recursion contract: a solver step
 is responsible for scheduling the flows it produces, and the stitch above it only flattens. Here the
@@ -62,7 +65,7 @@ from dataclasses import dataclass, field
 from math import inf
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
-from teccl.hierarchy.bands import PROLOGUE_BAND, assign_bands, band_of, is_hard, release_of
+from teccl.hierarchy.bands import PROLOGUE_BAND, band_of, is_hard, release_of
 from teccl.hierarchy.cell import Cell
 from teccl.hierarchy.reconstruct import Identity, IntraCellDemand
 from teccl.sends import Branch
@@ -70,9 +73,9 @@ from teccl.sends import Branch
 EPS = 1e-9
 
 # Debug prints are gated on the TECCL_INTRA_DEBUG env var (or the `debug=` param on schedule_cell).
-# They narrate each phase-3 step -- job building + fan-out density decisions + dedup, then the
+# They narrate each phase-3 step -- job building + dedup, then the
 # per-round matching, then a per-cell optimality summary -- so the schedule can be eyeballed for
-# correctness against the max-port-load lower bound.
+# correctness against the busiest-receiver lower bound.
 _ENV_DEBUG = os.environ.get("TECCL_INTRA_DEBUG", "").lower() in ("1", "true", "yes", "on")
 
 def _p(debug: bool, msg: str = "") -> None:
@@ -169,10 +172,11 @@ class _Job:
     """A transfer the scheduler must place into rounds: point-to-point, or -- with `copies_to` --
     one NVSwitch multicast that lands on `dst` and every GPU in `copies_to` at once.
 
-    remaining/ completion tracks mutate during scheduling. `predecessor` references another _Job
-    that must complete in a strictly earlier round before this job becomes ready (used only by
-    broadcast-tree lowering, where a child forwards only after it has received). Referencing the
-    parent job by object (not list index) keeps precedence intact when jobs are regrouped by band."""
+    `src` is the GPU that holds the data when the band starts; `_schedule_band` may let another GPU
+    that received it meanwhile do the sending. remaining / completion_round mutate during
+    scheduling. `predecessor` references another _Job that must complete in a strictly earlier round
+    before this job becomes ready (used only by the ring and mesh rows, which relay along
+    fixed chains). Referencing the parent job by object (not list index) keeps precedence intact when jobs are regrouped by band."""
     identity: Identity           # representative; `identities` is the full set this job carries
     src: int
     dst: int
@@ -218,55 +222,6 @@ def _ring_distance(src: int, dst: int, gpus: Sequence[int]) -> int:
     return (order[dst] - order[src]) % n
 
 
-def _binomial_tree_edges(root: int, wanters: Sequence[int]
-                         ) -> List[Tuple[int, int, int]]:
-    """Recursive-doubling broadcast tree over {root} U wanters. Returns (parent, child, birth_round)
-    edges: at round t every GPU that already holds the data forwards to one that does not, so after
-    ceil(log2(n)) rounds all hold it. birth_round is the round the edge fires (0-indexed), which the
-    scheduler turns into a precedence (a child cannot forward before it received)."""
-    holders = [root]
-    remaining = list(wanters)
-    edges: List[Tuple[int, int, int]] = []
-    rnd = 0
-    while remaining:
-        newly = []
-        for h in list(holders):
-            if not remaining:
-                break
-            child = remaining.pop(0)
-            edges.append((h, child, rnd))
-            newly.append(child)
-        holders.extend(newly)
-        rnd += 1
-    return edges
-
-
-def _intra_send_load(gpu: int, demands: Sequence[IntraCellDemand]) -> float:
-    """Total volume `gpu` must push INTO THE NVSWITCH (its intra-cell send-link load) across all
-    intra demands. This is a CLOSED intra-cell quantity -- it counts only GPU->switch hops on this
-    cell's crossbar, never the network egress (gateway->leaf->other cell), which is a separate link
-    owned by the coarse solve. A GPU that plays a network-gateway role shows up here as a big intra
-    sender only because arrived/departing data generates intra fan-out and staging that funnel
-    through it -- the number measured is still purely NVSwitch send load."""
-    tot = 0.0
-    for d in demands:
-        if d.src_gpu == gpu:
-            tot += d.volume * max(1, len(d.dst_gpus))
-    return tot
-
-
-def _max_intra_recv_load(demands: Sequence[IntraCellDemand]) -> float:
-    """Max volume any single GPU must PULL OUT OF THE NVSWITCH (its intra-cell recv-link load).
-    Also a closed intra-cell quantity (switch->GPU hops only). On a non-blocking crossbar the
-    makespan floor is the busiest port, so this is the intra recv-bound lower bound the fan-out
-    density test measures a source's send load against."""
-    recv: Dict[int, float] = defaultdict(float)
-    for d in demands:
-        for t in d.dst_gpus:
-            recv[t] += d.volume
-    return max(recv.values(), default=0.0)
-
-
 def _coalesce_subchunks(jobs: List[_Job], subdivision: int, debug: bool = False) -> List[_Job]:
     """Merge the sub-chunks of one refined chunk that travel the same edge under the same
     constraints into ONE job.
@@ -282,26 +237,17 @@ def _coalesce_subchunks(jobs: List[_Job], subdivision: int, debug: bool = False)
 
     Merging is only sound when the two are indistinguishable to the scheduler, so the key includes
     release, deadline and hardness: sub-chunks that stage for different network epochs, or arrive
-    in different epochs, stay separate and simply do not benefit. Tree jobs are excluded -- they
-    carry a precedence chain, and their labels are not contiguous in general.
+    in different epochs, stay separate and simply do not benefit.
     """
     if subdivision <= 1:
         return jobs
-    # Precedence is held by OBJECT REFERENCE, so a job another job waits on must survive merging
-    # intact -- replacing it with a merged job would leave its children pointing at an object the
-    # scheduler never runs, and they would never become ready.
-    referenced = {id(j.predecessor) for j in jobs if j.predecessor is not None}
     groups: Dict[Tuple, List[_Job]] = defaultdict(list)
-    passthrough: List[_Job] = []
     for j in jobs:
-        if j.predecessor is not None or id(j) in referenced or len(j.identities) != 1:
-            passthrough.append(j)
-            continue
         s, ci = j.identity
         groups[(s, ci // subdivision, j.src, j.receivers, j.release_gap, j.deadline_gap,
                 j.hard)].append(j)
 
-    out: List[_Job] = list(passthrough)
+    out: List[_Job] = []
     merged = 0
     for key, group in sorted(groups.items(), key=lambda kv: str(kv[0])):
         if len(group) == 1:
@@ -313,7 +259,7 @@ def _coalesce_subchunks(jobs: List[_Job], subdivision: int, debug: bool = False)
             identity=first.identity, src=first.src, dst=first.dst,
             volume=sum(j.volume for j in group),
             release_gap=first.release_gap, deadline_gap=first.deadline_gap, hard=first.hard,
-            kind=first.kind, predecessor=None, copies_to=first.copies_to,
+            kind=first.kind, copies_to=first.copies_to,
             identities=tuple(j.identity for j in group)))
         merged += 1
         _p(debug, f"      coalesce {first.src}->{first.dst} chunk {key[0]},{key[1]}: "
@@ -327,62 +273,30 @@ def _coalesce_subchunks(jobs: List[_Job], subdivision: int, debug: bool = False)
 
 def _to_jobs(demands: Sequence[IntraCellDemand], cell: Cell,
              switch_copy: bool = False, debug: bool = False,
-             subdivision: int = 1, lower_trees: bool = True) -> List[_Job]:
+             subdivision: int = 1) -> List[_Job]:
     """Convert a cell's IntraCellDemand list into scheduler jobs.
 
     egress_stage        -> a HARD point-to-point delivery (native -> gateway), deadline = its epoch.
-    ingress_distribution / self_distribution -> a fan-out, lowered by a density test that compares
-    the source GPU's intra-cell SEND load to the cell's max intra-cell RECV load (both NVSwitch
-    port loads -- a closed intra-cell comparison, nothing to do with the network link):
-        * switch_copy -> ONE multicast job: the NVSwitch replicates, so the source sends once and
-          every wanter receives in the same round (NVLS-class hardware; InstanceParams.switch_copy).
-        * recv-bound (send_load <= max_recv) -> N DIRECT edges (the dense allgather/alltoall case;
-          the scheduler edge-colors them into the ring).
-        * send-bound isolated fan-out (source is an intra send hotspot) -> a binomial broadcast
-          TREE (spreads that source's send load), edges carry precedence so a child forwards only
-          after it received.
+    ingress_distribution / self_distribution -> a fan-out: one delivery per wanter, all from the GPU
+    that holds the data. Under switch_copy it is ONE multicast job instead: the NVSwitch replicates,
+    so the source sends once and every wanter receives in the same round (NVLS-class hardware;
+    InstanceParams.switch_copy). Who else may pass a chunk on is not decided here: that depends on
+    who has received it by then, so `_schedule_band` decides it round by round.
 
-    DIRECT deliveries of the same (identity, src, dst) are DEDUPED: one physical transfer of an
+    Deliveries of the same (identity, src, dst) are DEDUPED: one physical transfer of an
     identity to a GPU satisfies every demand wanting it there (an egress_stage relay 5->4 and the
     internal-allgather self_distribution 5->4 are the same send). The merged delivery takes the max
     volume, the earliest release, and -- if any contributor is hard -- the tightest hard deadline.
-    Tree-edge jobs are not deduped (they carry a precedence chain and only arise for isolated
-    fan-outs where no overlapping direct delivery exists).
-
-    The density test is PER BAND: both loads count only the demands that share the fan-out's band
-    (bands.assign_bands, the same policy _assign_bands applies to the jobs). Each band is scheduled
-    on its own and must fit its own m rounds, so a load in another band cannot make this one
-    send-bound. Whole-run totals did exactly that on rail_optimized_256gpu_dual_plane at
-    milp_chunking=4: band 0's uneven egress staging put six GPUs at 263 against a max recv of 255,
-    their fan-outs in bands 1-7 (28 send = 28 recv on every GPU) all became trees, every tree
-    relayed through the lowest-index GPU, and those bands needed 76 rounds against m = 72. Direct,
-    they take 28, the bound.
-
-    Trees are LOAD-BALANCED across the band. A binomial tree's relay work follows the order of its
-    wanters (the first child relays most, the last ones not at all), and every tree used to take
-    them in GPU-index order, so all of a band's trees relayed through the same lowest-index GPUs:
-    52 sends against a max recv of 24 in the dual-plane b4 epilogue. Trees are now built after every
-    direct delivery is known, one band at a time in a fixed order, each taking its wanters
-    least-sent-so-far first (ties by ring distance from the root) and charging its edges to their
-    senders. A band's recv load and total send count do not depend on the tree shapes, so this only
-    moves sends toward the port bound; edge count, depth and precedence are unchanged.
-
-    lower_trees=False skips the density test and sends every fan-out DIRECT. schedule_cell builds both
-    and keeps, per band, whichever schedules in fewer rounds (see there)."""
-    band_demands = assign_bands(demands)
-    band_of_demand = {id(d): b for b, ds in band_demands.items() for d in ds}
-    max_recv = {b: _max_intra_recv_load(ds) for b, ds in band_demands.items()}
+    """
     if debug:
         by_kind = defaultdict(int)
         for d in demands:
             by_kind[d.kind] += 1
         _p(debug, f"  [_to_jobs] {len(demands)} demands "
-                  f"({dict(by_kind)}), max intra-recv load per band = {max_recv}")
+                  f"({dict(by_kind)})")
     # merged direct deliveries keyed by (identity, src, dst)
     direct: Dict[Tuple[Identity, int, int], Dict] = {}
-    tree_jobs: List[_Job] = []
     multicast: List[_Job] = []      # one job per fan-out under switch_copy
-    trees: List[Tuple[int, IntraCellDemand, List[int], int, bool]] = []  # built after the loop
 
     def _add_direct(identity, src, dst, volume, release, deadline, hard, kind):
         key = (identity, src, dst)
@@ -430,82 +344,46 @@ def _to_jobs(demands: Sequence[IntraCellDemand], cell: Cell,
             _p(debug, f"    fan-out id={d.identity} {d.kind} src={d.src_gpu} -> "
                       f"{len(wanters)} wanters: ONE multicast (switch_copy)")
             continue
-        band = band_of_demand[id(d)]
-        send_load = _intra_send_load(d.src_gpu, band_demands[band])
-        dense = not lower_trees or send_load <= max_recv[band] + EPS
-        if debug:
-            why = (f"band {band}: send={send_load:g} {'<=' if dense else '>'} "
-                   f"max_recv={max_recv[band]:g}")
-            _p(debug, f"    fan-out id={d.identity} {d.kind} src={d.src_gpu} -> "
-                      f"{len(wanters)} wanters: {'DIRECT/ring' if dense else 'binomial TREE'} ({why})")
-        if dense:
-            for w in wanters:
-                _add_direct(d.identity, d.src_gpu, w, d.volume, release, d.deadline_epoch,
-                            hard, d.kind)
-        else:
-            trees.append((band, d, wanters, release, hard))
-
-    # Trees are built only now, once every direct delivery is known, so each can relay through the
-    # GPUs least loaded in its band (see the docstring).
-    send_load_in_band: Dict[int, Dict[int, float]] = defaultdict(lambda: defaultdict(float))
-    for (_identity, src, _dst), e in direct.items():
-        b = band_of(e["release"], e["deadline"], e["hard"], f"direct {src}->{_dst}")
-        send_load_in_band[b][src] += e["volume"]
-    for band, d, wanters, release, hard in sorted(trees, key=lambda t: (t[0], t[1].identity,
-                                                                        t[1].src_gpu)):
-        load = send_load_in_band[band]
-        order = sorted(wanters, key=lambda w: (load[w], _ring_distance(d.src_gpu, w, cell.gpus)))
-        deadline = d.deadline_epoch if hard else inf
-        # tree edges reference the delivering job for precedence (a child forwards only after
-        # it received).
-        deliver_job: Dict[int, _Job] = {}   # child gpu -> the job that delivered to it
-        for (parent, child, birth) in _binomial_tree_edges(d.src_gpu, order):
-            pred = deliver_job.get(parent)   # None if parent is the root (has data at start)
-            job = _Job(identity=d.identity, src=parent, dst=child, volume=d.volume,
-                       release_gap=release, deadline_gap=deadline, hard=hard,
-                       kind=d.kind, predecessor=pred)
-            tree_jobs.append(job)
-            deliver_job[child] = job
-            load[parent] += d.volume
-            _p(debug, f"        tree edge r{birth}: {parent}->{child}"
-                      f"{'' if pred is None else f' (after {parent} receives)'}")
+        for w in wanters:
+            _add_direct(d.identity, d.src_gpu, w, d.volume, release, d.deadline_epoch, hard, d.kind)
 
     jobs = [_Job(identity=k[0], src=k[1], dst=k[2], volume=e["volume"],
                  release_gap=e["release"], deadline_gap=e["deadline"], hard=e["hard"],
                  kind=e["kind"])
             for k, e in direct.items()]
-    jobs += tree_jobs + multicast
+    jobs += multicast
     jobs = _coalesce_subchunks(jobs, subdivision, debug=debug)
     if debug:
         nh = sum(1 for j in jobs if j.hard)
-        _p(debug, f"  [_to_jobs] -> {len(jobs)} jobs ({nh} hard, {len(jobs) - nh} soft; "
-                  f"{len(tree_jobs)} tree)")
+        _p(debug, f"  [_to_jobs] -> {len(jobs)} jobs ({nh} hard, {len(jobs) - nh} soft)")
     return jobs
 
 
 # --------------------------------------------------------------------------------------------
 # Step 2: the EDF-weighted greedy b-matching scheduler (one band's worth of jobs)
 # --------------------------------------------------------------------------------------------
-def _max_port_load(jobs: Sequence[_Job]) -> float:
-    """The Birkhoff-von Neumann / open-shop makespan lower bound: the busiest GPU egress or ingress
-    total. A port-bound schedule needs exactly ceil(this / port_cap) rounds."""
-    send: Dict[int, float] = defaultdict(float)
-    recv: Dict[int, float] = defaultdict(float)
-    for j in jobs:
-        send[j.src] += j.volume
-        for t in j.receivers:
-            recv[t] += j.volume
-    return max([*send.values(), *recv.values()], default=0.0)
-
-
 def _schedule_band(jobs: List[_Job], gpus: Sequence[int], switch: int, band: int,
                    port_cap: float = 1.0, ring_hint: Optional[Callable] = None,
                    max_rounds: int = 10_000, cell_id: Optional[int] = None,
                    debug: bool = False) -> List[IntraFlow]:
     """Schedule one band's jobs into rounds on a non-blocking crossbar. Each round runs a
     priority-weighted greedy b-matching bounded by per-GPU egress/ingress capacity (`port_cap`,
-    uniform on an NVSwitch). Priority key: hard first, then earliest deadline, then a ring-distance
-    tiebreak (so a symmetric all-to-all edge-colors into the canonical ring), then (src, dst).
+    uniform on an NVSwitch).
+
+    WHO SENDS. What a GPU must receive is fixed by the demand, so no schedule is shorter than the
+    busiest receiver: `target` rounds. What a GPU must send is not fixed. A job belongs to the GPU
+    that holds its data when the band starts (`j.src`), and that GPU sends it while it can still
+    send everything it has left within `target`. Once it cannot, it is BEHIND, and any GPU that
+    received the same data in an earlier round may send the job in its place. So with even landings
+    every send is direct, a GPU with a few sends too many hands over about that many, and one GPU
+    broadcasting to all becomes a doubling broadcast, with no case distinction.
+
+    ORDER within a round: hard first, then the earliest deadline, then the holders' own sends before
+    passed-on ones. Own sends go by what the two ports still have to do, busiest first, since an
+    idle round on the busiest port is what makes a band longer than its bound; then ring distance,
+    so a symmetric all-to-all (equal loads everywhere) edge-colors into the canonical ring. A GPU
+    that is behind first sends the chunk the fewest GPUs hold, which is what lets others help it.
+    Passed-on sends go to the GPU with the least of its own left, and prefer the fewest hops.
 
     A job is scheduled ATOMICALLY: it starts at the first round where both its ports have room and
     holds them for `span = ceil(volume / port_cap)` consecutive rounds. That matters for a
@@ -519,14 +397,17 @@ def _schedule_band(jobs: List[_Job], gpus: Sequence[int], switch: int, band: int
     if ring_hint is None:
         ring_hint = lambda s, d: _ring_distance(s, d, gpus)
 
-    def _key(j: _Job):
-        return (not j.hard, j.deadline_gap, ring_hint(j.src, j.dst), j.src, j.dst)
-
-    lb = math.ceil(_max_port_load(jobs) / port_cap - EPS) if jobs else 0
+    owed: Dict[int, float] = defaultdict(float)     # volume a GPU holds and has not sent yet
+    due: Dict[int, float] = defaultdict(float)      # volume a GPU has still to receive
+    for j in jobs:
+        owed[j.src] += j.volume
+        for t in j.receivers:
+            due[t] += j.volume
+    target = math.ceil(max(due.values(), default=0.0) / port_cap - EPS)
     if debug:
         nh = sum(1 for j in jobs if j.hard)
         _p(debug, f"    [band {band}] {len(jobs)} jobs ({nh} hard), "
-                  f"max-port-load lower bound = {lb} round(s)")
+                  f"busiest receiver = {target} round(s)")
 
     def _span(volume: float) -> int:
         return max(1, math.ceil(volume / port_cap - EPS))
@@ -539,61 +420,75 @@ def _schedule_band(jobs: List[_Job], gpus: Sequence[int], switch: int, band: int
     egress_used: Dict[Tuple[int, int], float] = defaultdict(float)
     ingress_used: Dict[Tuple[int, int], float] = defaultdict(float)
 
+    # Who can pass a job's data on: (holder at the start, sub-chunks) -> {GPU: (round it has it,
+    # volume, hops)}. Keyed by the holder too: two GPUs holding parts of one chunk hold different
+    # bytes.
+    received: Dict[Tuple, Dict[int, Tuple[int, float, int]]] = defaultdict(dict)
+
     flows: List[IntraFlow] = []
     pending = list(jobs)
     for r in range(max_rounds):
         if not pending:
             break
-        ready = [j for j in pending
-                 if j.predecessor is None
-                 or (j.predecessor.completion_round is not None
-                     and j.predecessor.completion_round < r)]
-        if not ready:
-            if any(j.predecessor.completion_round is not None for j in pending):
-                # A predecessor is placed but still in flight: a chunk that spans several rounds
-                # (port_cap < 1, a host slower than the round rate) lands after this one. Idle.
+        room = (target - r) * port_cap + EPS
+        ready = []                                  # (priority, job index, job, sender, hops)
+        for n, j in enumerate(pending):
+            # A port an earlier transfer still holds cannot take this job now: do not rank it.
+            free = port_cap + EPS - min(port_cap, j.volume)
+            if ingress_used.get((j.dst, r), 0.0) > free:
                 continue
-            # Every remaining job waits on a predecessor that will never complete -- only possible
-            # if a precedence chain is cyclic (never emitted here). Surface it loudly.
-            raise RuntimeError(
-                f"intra-cell schedule stalled at round {r}, band {band}: "
-                f"{[(j.src, j.dst, j.kind) for j in pending]}")
-        ready.sort(key=_key)
+            urgency = (not j.hard, j.deadline_gap)
+            behind = owed[j.src] > room
+            have = received.get((j.src, j.identities), {}) if behind else {}
+            if egress_used.get((j.src, r), 0.0) <= free:
+                load = (owed[j.src], due[j.dst])
+                ready.append(((*urgency, 0, -max(load), -sum(load), ring_hint(j.src, j.dst),
+                               len(have), j.src, j.dst), n, j, j.src, 0))
+            for h, (at, volume, hops) in have.items():
+                if (at <= r and h not in j.receivers and volume >= j.volume - EPS
+                        and egress_used.get((h, r), 0.0) <= free):
+                    ready.append(((*urgency, 1, owed[h], -due[j.dst], ring_hint(h, j.dst), hops,
+                                   -owed[j.src], len(have), h, j.dst), n, j, h, hops))
+        ready.sort()                                # no two share a (priority, index)
         matched: List[str] = []
-        for j in ready:
-            span, = (_span(j.volume),)
+        for _prio, _n, j, sender, hops in ready:
+            if j.completion_round is not None:
+                continue      # another sender took it this round
+            span = _span(j.volume)
             needs = _needs(j.volume, span)
-            if not all(egress_used[(j.src, r + i)] + needs[i] <= port_cap + EPS
+            if not all(egress_used[(sender, r + i)] + needs[i] <= port_cap + EPS
                        and all(ingress_used[(t, r + i)] + needs[i] <= port_cap + EPS
                                for t in j.receivers)
                        for i in range(span)):
                 continue      # a port is busy in one of the rounds this job would span
             for i in range(span):
-                egress_used[(j.src, r + i)] += needs[i]
+                egress_used[(sender, r + i)] += needs[i]
                 for t in j.receivers:
                     ingress_used[(t, r + i)] += needs[i]
-            flows.append(IntraFlow(cell=cell_id, identity=j.identity, sender=j.src,
+            flows.append(IntraFlow(cell=cell_id, identity=j.identity, sender=sender,
                                    fanout=tuple(Branch(t, (switch,)) for t in j.receivers),
                                    volume=j.volume, band=band, local_round=r,
                                    span=span, kind=j.kind, hard=j.hard, identities=j.identities))
             j.remaining = 0.0
             j.completion_round = r + span - 1
-            pending.remove(j)
+            owed[j.src] -= j.volume
+            for t in j.receivers:
+                due[t] -= j.volume
+                received[(j.src, j.identities)][t] = (r + span, j.volume, hops + 1)
             if debug:
                 tag = "H" if j.hard else " "
                 label = (f"id{j.identity[0]}x{len(j.identities)}" if len(j.identities) > 1
                          else f"id{j.identity[0]}")
-                matched.append(f"{j.src}->{'+'.join(map(str, j.receivers))}{tag}({label},{j.volume:g}"
+                matched.append(f"{sender}->{'+'.join(map(str, j.receivers))}{tag}({label},{j.volume:g}"
                                f"{f',{span}rnds' if span > 1 else ''})")
         if debug and matched:
             _p(debug, f"      round {r}: " + "  ".join(matched))
+        pending = [j for j in pending if j.completion_round is None]
     else:
         raise RuntimeError(f"intra-cell schedule exceeded {max_rounds} rounds in band {band}")
     if debug:
         used = rounds_in(flows)
-        verdict = "OPTIMAL (= port bound)" if used == lb else (
-            f"above bound (tree/precedence depth)" if used > lb else "below bound?!")
-        _p(debug, f"    [band {band}] used {used} round(s) vs bound {lb} -> {verdict}")
+        _p(debug, f"    [band {band}] used {used} round(s) vs busiest receiver {target}")
     return flows
 
 
@@ -633,9 +528,9 @@ def _assign_bands(jobs: Sequence[_Job]) -> Dict[int, List[_Job]]:
 
     Applied at the JOB level rather than the demand level because `_to_jobs` has to run first: its
     dedup merges deliveries that several demands share (taking the earliest release and tightest
-    deadline, so the merged job's band is the right one for all of them) and its density test needs
-    the whole cell's load. The level boundary applies the same rule one step earlier, to demands --
-    see the bands module docstring for why both call sites exist.
+    deadline, so the merged job's band is the right one for all of them). The level boundary applies the
+    same rule one step earlier, to demands -- see the bands module docstring for why both call sites
+    exist.
     """
     by_band: Dict[int, List[_Job]] = defaultdict(list)
     for j in jobs:
@@ -661,7 +556,7 @@ def schedule_cell(cell_id: int, cell: Cell, demands: Sequence[IntraCellDemand],
     physical ring from a logical one.
 
     debug: None -> honor the TECCL_INTRA_DEBUG env var; True/False -> force. Debug narrates every
-    step (job build, fan-out density, dedup, per-round matching, optimality-vs-bound)."""
+    step (job build, dedup, per-round matching, rounds vs the busiest receiver)."""
     debug = _ENV_DEBUG if debug is None else debug
     assert len(cell.internal_switches) == 1, (
         f"cell {cell_id} has {len(cell.internal_switches)} internal switches; the memoized "
@@ -671,43 +566,11 @@ def schedule_cell(cell_id: int, cell: Cell, demands: Sequence[IntraCellDemand],
               f"{len(demands)} intra demands ===")
     jobs = _to_jobs(demands, cell, switch_copy, debug=debug, subdivision=subdivision)
     by_band = _assign_bands(jobs)
-    # Trees trade a hot source's send load for precedence, and the greedy rounds do not always win
-    # that trade: on the rail256 dual-plane b4 epilogue (4 GPUs landing 4 chunks, 4 landing 3) the
-    # density test lowered the 4-chunk fan-outs to trees and the band took up to 36 rounds against
-    # a port bound of 28, where all-direct takes exactly 28. Where the landings are uneven (one GPU
-    # with 4 of 24) the trees do win, 26 against 28. So build both and keep, per band, the one with
-    # fewer rounds, direct on a tie. A tree never crosses a band, so mixing the two per band is
-    # sound -- provided the band delivers the same (identity, GPU) pairs either way. The direct
-    # build's dedup can merge a fan-out edge into a hard staging job of an EARLIER band, which
-    # the tree build does not; such a band keeps its trees, so nothing is dropped or sent twice.
-    direct_by_band: Dict[int, List[_Job]] = {}
-    if not switch_copy and any(j.predecessor is not None for j in jobs):
-        direct_by_band = _assign_bands(_to_jobs(demands, cell, switch_copy, debug=False,
-                                                subdivision=subdivision, lower_trees=False))
-
-    def _delivered(bjobs: Optional[List[_Job]]):
-        return {(i, t) for j in bjobs or () for i in j.identities for t in j.receivers}
-
     flows: List[IntraFlow] = []
-    kept: List[_Job] = []
     for band in sorted(by_band):
-        candidates = []
-        direct = direct_by_band.get(band)
-        if direct is not None and _delivered(direct) != _delivered(by_band[band]):
-            direct = None
-        for bjobs in (direct, by_band[band]):
-            if bjobs is None:
-                continue
-            bflows = _schedule_band(bjobs, cell.gpus, switch, band, port_cap=port_cap,
-                                    ring_hint=ring_hint, cell_id=cell_id, debug=debug)
-            candidates.append((rounds_in(bflows), bflows, bjobs))
-        rounds, bflows, bjobs = min(candidates, key=lambda c: c[0])   # first = direct on a tie
-        if debug and len(candidates) == 2:
-            _p(debug, f"    [band {band}] direct {candidates[0][0]} vs trees {candidates[1][0]} "
-                      f"rounds -> keep {'direct' if bjobs is candidates[0][2] else 'trees'}")
-        flows += bflows
-        kept += bjobs
-    _assert_deadlines(kept)
+        flows += _schedule_band(by_band[band], cell.gpus, switch, band, port_cap=port_cap,
+                                ring_hint=ring_hint, cell_id=cell_id, debug=debug)
+    _assert_deadlines(jobs)
     _assert_ports(flows, port_cap=port_cap)
     if debug:
         bands = sorted({f.band for f in flows})

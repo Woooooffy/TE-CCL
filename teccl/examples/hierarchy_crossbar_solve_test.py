@@ -2,10 +2,10 @@
 Gurobi-free structural tests for the phase-3 intra-cell scheduler (teccl.hierarchy.crossbar_solve).
 
 Steps 1-3 of the algorithm phase:
-  [1] _to_jobs: IntraCellDemand -> scheduler jobs, incl. fan-out density test (direct vs binomial
-      tree) and precedence links.
+  [1] _to_jobs: IntraCellDemand -> scheduler jobs, one direct delivery per wanter, deduplicated.
   [2] _schedule_band: EDF-weighted greedy b-matching -> ring recovery on symmetric input, relay
-      priority, fractional volumes, port safety.
+      priority, fractional volumes, port safety, and GPUs that already received a chunk passing it
+      on when its holder cannot finish in time.
   [3] schedule_cell: end-to-end on the real HeteroTaperedCluster Host-B resolution (relays +
       internal allgather together): deadlines met, ports never oversubscribed, demand satisfied.
 
@@ -20,7 +20,8 @@ from teccl.hierarchy.abstract import abstract
 from teccl.hierarchy.reconstruct import IntraCellDemand, resolve_identities
 from teccl.hierarchy import crossbar_solve
 from teccl.hierarchy.crossbar_solve import (
-    _Job, _to_jobs, _schedule_band, _assert_ports, _assert_deadlines, schedule_cell)
+    _Job, _to_jobs, _schedule_band, _assert_ports, _assert_deadlines, rounds_in,
+    schedule_cell)
 from teccl.input_data import Collective, TopologyParams
 from teccl.solvers.demand import build_demand
 from teccl.topologies.hetero_tapered_cluster import HeteroTaperedCluster
@@ -89,27 +90,36 @@ def test_to_jobs_hostB():
     print("  [1a] Host-B _to_jobs: 3 hard relays (redundant self-twins deduped) + 9 soft OK")
 
 
-def test_to_jobs_tree_when_egress_bound():
-    """An ISOLATED fan-out (one gateway broadcasting to 7, nothing else) is egress-bound -> lower
-    to a binomial tree (ceil(log2(8))=3 rounds, 7 edges, precedence links)."""
+def _fanouts(landings, n=8, port=8):
+    """A cell of n GPUs where GPU g holds landings[g] chunks that all its neighbours want."""
     from teccl.hierarchy.cell import Cell
-    gw, wanters = 0, [1, 2, 3, 4, 5, 6, 7]
-    cell = Cell(members=list(range(8)) + [8], gpus=list(range(8)), internal_switches=[8])
-    dem = [IntraCellDemand(cell=0, kind="ingress_distribution", identity=(0, 0),
-                           src_gpu=gw, dst_gpus=tuple(wanters), volume=1.0, deadline_epoch=0)]
+    cell = Cell(members=list(range(n)) + [port], gpus=list(range(n)), internal_switches=[port])
+    owners = [g for g, c in enumerate(landings) for _ in range(c)]
+    dem = [IntraCellDemand(cell=0, kind="ingress_distribution", identity=(100 + i, 0), src_gpu=g,
+                           dst_gpus=tuple(x for x in range(n) if x != g), volume=1.0,
+                           deadline_epoch=7) for i, g in enumerate(owners)]
+    return cell, dem
+
+
+def _check_causal(flows, demands):
+    """Every sender holds the chunk before it sends; returns the most hops any delivery took."""
+    have = {(d.identity, d.src_gpu): (0, 0) for d in demands}        # -> (round, hops)
+    for f in sorted(flows, key=lambda f: f.local_round):
+        for i in f.identities:
+            at, hops = have.get((i, f.sender), (float("inf"), 0))
+            assert at <= f.local_round, (i, f.sender, f.receiver, at, f.local_round)
+            assert (i, f.receiver) not in have, f"{i} reaches {f.receiver} twice"
+            have[i, f.receiver] = (f.local_round + f.span, hops + 1)
+    return max(h for _r, h in have.values())
+
+
+def test_to_jobs_is_direct():
+    """A fan-out is one delivery per wanter from the GPU that holds the data, however lopsided."""
+    cell, dem = _fanouts([1, 0, 0, 0, 0, 0, 0, 0])
     jobs = _to_jobs(dem, cell)
-    assert len(jobs) == 7, len(jobs)                    # 7 receivers => 7 tree edges
-    # exactly the root's children have no predecessor; every other edge waits on its parent
-    roots = [j for j in jobs if j.predecessor is None]
-    assert all(j.src == gw for j in roots), [(j.src, j.dst) for j in roots]
-    # tree depth: max chain length from root should be ceil(log2(8)) = 3
-    depth = {gw: 0}
-    for j in jobs:
-        depth[j.dst] = depth[j.src] + 1
-    assert max(depth.values()) == 3, depth
-    # every wanter is reached exactly once
-    assert sorted(j.dst for j in jobs) == wanters
-    print("  [1b] isolated fan-out -> binomial tree (7 edges, depth 3, precedence) OK")
+    assert sorted((j.src, j.dst) for j in jobs) == [(0, w) for w in range(1, 8)]
+    assert all(j.predecessor is None for j in jobs)
+    print("  [1b] fan-out -> 7 direct deliveries OK")
 
 
 # ------------------------------------------------------------------------------------------
@@ -170,78 +180,68 @@ def test_fractional_pack():
     print("  [2c] fractional 0.5+0.5 packs into one round, ports safe OK")
 
 
-def test_tree_precedence_schedule():
-    """A binomial-tree fan-out schedules respecting precedence: a child forwards only in a round
-    strictly after it received."""
-    from teccl.hierarchy.cell import Cell
-    gw, wanters = 0, [1, 2, 3, 4, 5, 6, 7]
-    cell = Cell(members=list(range(8)) + [8], gpus=list(range(8)), internal_switches=[8])
-    dem = [IntraCellDemand(cell=0, kind="ingress_distribution", identity=(0, 0),
-                           src_gpu=gw, dst_gpus=tuple(wanters), volume=1.0, deadline_epoch=0)]
-    jobs = _to_jobs(dem, cell)
-    flows = _schedule_band(jobs, cell.gpus, switch=8, band=0)
-    _assert_ports(flows)
-    # a GPU can only send after it holds the data: recv_round[child] < send_round for its children
-    recv_round = {gw: -1}
-    for f in sorted(flows, key=lambda x: x.local_round):
-        recv_round[f.receiver] = f.local_round
-    for j in jobs:
-        # find the round this edge fired
-        fr = next(f.local_round for f in flows if f.sender == j.src and f.receiver == j.dst)
-        assert recv_round[j.src] < fr, (j.src, j.dst, recv_round.get(j.src), fr)
-    rounds = max(f.local_round for f in flows) + 1
-    assert rounds == 3, rounds                              # log2(8) broadcast depth
-    print(f"  [2d] tree fan-out respects precedence, {rounds} rounds (log2 depth) OK")
+def test_broadcast_doubles():
+    """One GPU broadcasting to 7: whoever has the chunk passes it on, so the holders double every
+    round (3 rounds for 8 GPUs), and further chunks follow about one round apart (the best possible
+    is 2 + chunks; the greedy rounds take one more for 4)."""
+    for chunks, rounds in ((1, 3), (2, 4), (4, 7)):
+        cell, dem = _fanouts([chunks, 0, 0, 0, 0, 0, 0, 0])
+        flows = schedule_cell(0, cell, dem)
+        _check_fanout_delivery(flows, dem, cell.gpus)
+        _check_causal(flows, dem)
+        assert rounds_in(flows) == rounds, (chunks, rounds_in(flows))
+    print("  [2d] broadcast from one GPU: 1 / 2 / 4 chunks in 3 / 4 / 7 rounds OK")
 
 
-def test_tree_waits_for_multi_round_parent():
-    """A host at half the round rate (port_cap 0.5) holds a chunk for 2 rounds. A child whose
-    parent is the only other job has nothing ready while the parent is in flight: the band idles a
-    round and goes on, rather than reporting a stall (hetero Case 1a W1, H100 hosts)."""
-    def job(src, dst, pred=None):
-        return _Job(identity=(0, 0), src=src, dst=dst, volume=1.0, release_gap=0,
-                    deadline_gap=float("inf"), hard=False, kind="ingress_distribution",
-                    predecessor=pred)
-    parent = job(0, 1)
-    flows = _schedule_band([parent, job(1, 2, parent)], [0, 1, 2], switch=3, band=0, port_cap=0.5)
-    _assert_ports(flows, port_cap=0.5)
-    assert [(f.sender, f.local_round, f.span) for f in flows] == [(0, 0, 2), (1, 2, 2)], flows
-    cyclic = job(0, 1)
-    cyclic.predecessor = cyclic                              # a real stall is still an error
-    try:
-        _schedule_band([cyclic], [0, 1], switch=3, band=0)
-    except RuntimeError as e:
-        assert "stalled" in str(e)
-    else:
-        raise AssertionError("a cyclic precedence did not raise")
-    print("  [2e] a tree edge waits for its 2-round parent; a cycle still raises OK")
+def test_passed_on_chunk_waits_for_multi_round_arrival():
+    """A host at half the round rate (port_cap 0.5) holds a chunk for 2 rounds, so a GPU may pass it
+    on only from the round after those (hetero Case 1a W1, H100 hosts)."""
+    cell, dem = _fanouts([1, 0, 0, 0], n=4, port=4)
+    flows = schedule_cell(0, cell, dem, port_cap=0.5)
+    _check_fanout_delivery(flows, dem, cell.gpus)
+    _check_causal(flows, dem)
+    assert sorted((f.local_round, f.span) for f in flows) == [(0, 2), (2, 2), (2, 2)], flows
+    print("  [2e] a passed-on chunk waits for its 2-round arrival OK")
 
 
-def test_direct_beats_trees_on_even_landing():
-    """The rail256 dual-plane b4 epilogue shape: 28 network chunks land 4/3/4/3/... on an 8-GPU
-    cell and each must reach the other 7. The 4-chunk GPUs send 28 against a max recv of 25, so the
-    density test lowers their fan-outs to trees -- and the greedy rounds then take 35, against a
-    port bound of 28 that all-direct meets exactly. schedule_cell keeps the faster build per band."""
-    from teccl.hierarchy.cell import Cell
-    from teccl.hierarchy.crossbar_solve import _assign_bands, rounds_in
-    cell = Cell(members=list(range(9)), gpus=list(range(8)), internal_switches=[8])
-    dem, o = [], 0
-    for g, c in enumerate([4, 3, 4, 3, 4, 3, 4, 3]):
-        for _ in range(c):
-            dem.append(IntraCellDemand(cell=0, kind="ingress_distribution", identity=(100 + o, 0),
-                                       src_gpu=g, dst_gpus=tuple(x for x in range(8) if x != g),
-                                       volume=1.0, deadline_epoch=7))
-            o += 1
-    tree_jobs = _to_jobs(dem, cell)
-    assert any(j.predecessor is not None for j in tree_jobs), "density test should pick trees"
-    tree_rounds = sum(rounds_in(_schedule_band(bj, cell.gpus, 8, b))
-                      for b, bj in _assign_bands(tree_jobs).items())
+def test_only_the_excess_is_passed_on():
+    """28 chunks landing 4/3/4/3/... (the rail256 dual-plane b4 epilogue): the busiest GPU receives
+    25, a 4-chunk GPU would send 28. Each hands over about its excess, and the band takes the 25
+    rounds no schedule can beat. Equal landings have no excess, so nothing is passed on."""
+    cell, dem = _fanouts([4, 3] * 4)
     flows = schedule_cell(0, cell, dem)
     _check_fanout_delivery(flows, dem, cell.gpus)
-    assert rounds_in(flows) == 28 < tree_rounds, (rounds_in(flows), tree_rounds)
+    assert _check_causal(flows, dem) == 2
     holder = {d.identity: d.src_gpu for d in dem}
-    assert all(f.sender == holder[f.identity] for f in flows), "direct: only the landing GPU sends"
-    print(f"  [2e] even landing: direct 28 rounds (= port bound) kept over trees {tree_rounds} OK")
+    passed_on = sum(f.sender != holder[f.identity] for f in flows)
+    assert rounds_in(flows) == 25 and 12 <= passed_on <= 20, (rounds_in(flows), passed_on)
+
+    cell, dem = _fanouts([3] * 8)
+    flows = schedule_cell(0, cell, dem)
+    assert rounds_in(flows) == 21 and _check_causal(flows, dem) == 1
+    print(f"  [2e] uneven landing: 25 rounds (the bound), {passed_on} of 196 passed on; "
+          f"even landing: all direct OK")
+
+
+def test_no_schedule_longer_than_the_holders_need():
+    """Random landings: never longer than the busiest port with every send direct, and within one
+    round of the busiest receiver (or the doubling time) almost always."""
+    import random
+    rng, over = random.Random(1), []
+    for _ in range(150):
+        land = [rng.randint(0, 4) for _ in range(8)]
+        if sum(land) < 2:
+            continue
+        cell, dem = _fanouts(land)
+        flows = schedule_cell(0, cell, dem)
+        _check_fanout_delivery(flows, dem, cell.gpus)
+        _check_causal(flows, dem)
+        need = max(sum(land) - c for c in land)
+        direct = max(need, 7 * max(land))
+        assert need <= rounds_in(flows) <= direct, (land, need, rounds_in(flows), direct)
+        over.append(rounds_in(flows) - need)
+    assert max(over) <= 2 and sum(over) <= 0.2 * len(over), over
+    print(f"  [2e] {len(over)} random landings: {sum(over)} rounds over the bound in total OK")
 
 
 # ------------------------------------------------------------------------------------------
@@ -322,7 +322,7 @@ def _check_fanout_delivery(flows, demands, cell_gpus):
 
 def test_schedule_cell_hostB_combined():
     """End-to-end on the real HeteroTaperedCluster Host-B resolution: relays + internal allgather
-    scheduled together (cell B), and the egress-bound ingress fan-out into A and C (trees)."""
+    scheduled together (cell B), and the ingress fan-out from one gateway into A and C."""
     topo, m, res = _hostB_resolution()
     by_cell = _by_cell(res)
     A, B, C = 0, 1, 2
@@ -337,15 +337,15 @@ def test_schedule_cell_hostB_combined():
     assert {f.identity for f in relay_flows} == {(5, 0), (6, 0), (7, 0)}, relay_flows
     bands_B = sorted({f.band for f in flows_B})
 
-    # ---- cells A and C: isolated ingress fan-out from one gateway -> binomial trees ----
+    # ---- cells A and C: isolated ingress fan-out from one gateway ----
     flows_A = schedule_cell(A, m.coarse_cells[A], by_cell[A])
     _check_fanout_delivery(flows_A, by_cell[A], m.coarse_cells[A].gpus)
     flows_C = schedule_cell(C, m.coarse_cells[C], by_cell[C])
     _check_fanout_delivery(flows_C, by_cell[C], m.coarse_cells[C].gpus)
-    # A's ingress is egress-bound (one gateway g0 broadcasting 4 identities) -> tree relaying, so
-    # some non-gateway A gpu forwards (is a sender) despite owning none of the source data.
+    # one gateway g0 broadcasts 4 identities, more than it can send in the rounds A needs, so some
+    # other A gpu passes chunks on (is a sender) despite owning none of the source data.
     a_senders = {f.sender for f in flows_A}
-    assert a_senders - {0}, ("expected tree relaying in A", a_senders)
+    assert a_senders - {0}, ("expected other GPUs to pass chunks on in A", a_senders)
 
     print(f"  [3] schedule_cell Host-B combined: B gaps {bands_B}, "
           f"{len(flows_B)} B-flows / {len(flows_A)} A-flows / {len(flows_C)} C-flows, "
@@ -354,13 +354,14 @@ def test_schedule_cell_hostB_combined():
 
 def main():
     test_to_jobs_hostB()
-    test_to_jobs_tree_when_egress_bound()
+    test_to_jobs_is_direct()
     test_ring_recovery()
     test_relay_priority()
     test_fractional_pack()
-    test_tree_precedence_schedule()
-    test_tree_waits_for_multi_round_parent()
-    test_direct_beats_trees_on_even_landing()
+    test_broadcast_doubles()
+    test_passed_on_chunk_waits_for_multi_round_arrival()
+    test_only_the_excess_is_passed_on()
+    test_no_schedule_longer_than_the_holders_need()
     test_overfull_band_is_spread()
     test_network_epoch_bound()
     test_schedule_cell_hostB_combined()

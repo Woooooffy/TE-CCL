@@ -538,7 +538,7 @@ def _solve_base(problem: Subproblem, ctx: LevelContext) -> LevelSolution:
 
     The crossbar row of the table is served by `schedule_cell`, which already owns a complete
     schedule for a whole cell -- including its own band split, which it must keep doing itself
-    because its dedup and fan-out density test need to see the cell's demands all at once (see
+    because its dedup needs to see the cell's demands all at once (see
     teccl/hierarchy/bands.py). So this hands it everything it was given and lets it place the work;
     the band the parent asked for is honoured because the demands carry the deadlines that produced
     it.
@@ -703,7 +703,7 @@ def _solve_recursive(problem: Subproblem, ctx: LevelContext) -> LevelSolution:
             continue
         if not cell.subcells:
             # No further structure declared: the cell IS the bottom, so hand it the whole band set
-            # at once. Splitting here would change the crossbar solver's dedup and density test,
+            # at once. Splitting here would change the crossbar solver's dedup,
             # which need the cell's demands all at once (see teccl/hierarchy/bands.py).
             child = Subproblem(topology=_CellView(topo, cell), demands=demands,
                                scale=res.scale, depth=problem.depth + 1, band=problem.band,

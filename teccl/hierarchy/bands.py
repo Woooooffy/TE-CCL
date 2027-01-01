@@ -12,11 +12,9 @@ The policy lives HERE, in a module that neither imports the other two, because i
 call sites that must never disagree:
 
   * `crossbar_solve._assign_bands` applies it to `_Job`s, AFTER `_to_jobs` has done its fan-out
-    lowering, its dedup and its density test. Those three steps need to see a cell's demands ALL AT
-    ONCE -- dedup merges an egress relay with a self_distribution that happen to be the same send,
-    and the DIRECT-vs-TREE density test compares a source's send load against the whole cell's max
-    recv load -- so the crossbar solver cannot be handed one band at a time without changing its
-    output.
+    lowering and its dedup. The dedup needs to see a cell's demands ALL AT ONCE -- it merges an
+    egress relay with a self_distribution that happen to be the same send -- so the crossbar solver
+    cannot be handed one band at a time without changing its output.
   * `assign_bands` applies it to `IntraCellDemand`s, at the LEVEL BOUNDARY, before a child
     sub-problem is constructed. The general recursion does need the split up front, because a child
     level's `budget_rounds` is meaningless without knowing which band it is solving.
@@ -140,7 +138,7 @@ def spread_over_bands(demands: Sequence[IntraCellDemand], budget: float, num_epo
             on. What does not fit under a network epoch goes to the epilogue, after the last one.
 
     Only `release_band` (and that one deadline) changes, never what is delivered, so every later
-    step -- dedup, trees, rounds -- sees ordinary demands through `release_of`. The sub-chunks of
+    step -- dedup, rounds -- sees ordinary demands through `release_of`. The sub-chunks of
     one refined chunk that make the same move stay together, because they are one transfer
     (crossbar_solve._coalesce_subchunks).
 

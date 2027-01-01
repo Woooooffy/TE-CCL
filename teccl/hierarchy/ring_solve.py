@@ -10,8 +10,8 @@ in the communication STRUCTURE they impose, and therefore in what contention the
 
     crossbar_solve   every GPU can reach every other in one hop through the switch. Contention is
                      each GPU's single egress and single ingress PORT, so scheduling is a
-                     Birkhoff-von Neumann edge-colouring and a fan-out is lowered per demand by a
-                     density test (direct star vs binomial tree).
+                     Birkhoff-von Neumann edge-colouring. A fan-out is sent by the GPU holding the
+                     data, and GPUs that already received it help one that cannot finish in time.
     ring_solve       a GPU talks only to its ring NEIGHBOURS. Contention is each directed ring
                      EDGE, a delivery is a store-and-forward hop chain, and a fan-out is lowered
                      uniformly as a ring multicast -- no per-demand choice at all.
@@ -409,7 +409,7 @@ def _coalesce_chains(needs: Dict[Tuple[Identity, int], Dict[int, _HopNeed]],
     emitted at cnt=1, against ~18,000 co-travelling groups.
 
     WHY THIS ROW NEEDS A GUARD AND THE CROSSBAR ROW DOES NOT. There, coalescing only ever applies
-    to single-hop jobs (chained tree jobs are excluded), and one atomic transfer of Q sub-chunks
+    to single-hop jobs, and one atomic transfer of Q sub-chunks
     occupies exactly the Q rounds the Q separate transfers did -- it is free. Here EVERY job is a
     hop of a store-and-forward chain, and atomicity costs the pipeline: Q sub-chunks down an L-hop
     chain finish in Q + L - 1 rounds when they flow independently, but in L*Q when each hop must

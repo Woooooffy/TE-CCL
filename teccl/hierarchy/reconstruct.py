@@ -1922,13 +1922,9 @@ def _dedup_deliveries(result: IdentityResolution) -> int:
     one demand, and it belongs to the egress_stage: that one is HARD (a network send waits on it)
     and it must exist regardless, while the self_distribution's copy is redundant.
 
-    Doing this HERE rather than in the scheduler is what makes it reliable. crossbar_solve does dedup
-    overlapping deliveries, but only on its DIRECT path (_add_direct); a fan-out lowered to a
-    binomial tree bypasses that table entirely, so the redundancy survived exactly when the density
-    test chose a tree -- 3 of 26 overlaps in the hetero allgather, delivering the same bytes twice
-    over one NVLink edge. Removing the overlap from the demand set makes the outcome independent of
-    which lowering branch is picked, and leaves the scheduler's own dedup as a safety net rather
-    than a load-bearing mechanism.
+    Doing this HERE makes the outcome independent of which cell solver runs: crossbar_solve merges
+    overlapping deliveries itself (_add_direct), but not under switch_copy, where a fan-out is one
+    multicast. So the scheduler's own dedup is a safety net, not a load-bearing mechanism.
 
     Returns the number of redundant targets removed. Note the delivery requirement itself is NOT
     lost: the gateway still appears in the egress_stage's dst_gpus, so delivery-coverage checks
