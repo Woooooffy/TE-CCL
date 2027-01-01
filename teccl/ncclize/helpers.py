@@ -147,8 +147,8 @@ def check_epoch_ordering_feasibility(view: GpuEpochView) -> List[OrderingViolati
       P2 -- a SEND on the same GPU in epoch N-1, which occupies the link through N-1 and frees it
         at N. Realized as a netdepid/netdeps edge (the proxy withholds the isend).
       P3 -- a RECV ARRIVING at N. This view already places recvs at their arrival epoch, so an
-        arrival at N is a recv step recorded at N. Realized as a depid/deps edge, which the
-        kernel discharges when the proxy marks the recv slot filled.
+        arrival at N is a recv step recorded at N. Realized as a netdepid/netdeps edge naming that
+        recv, which opens when its bytes have landed.
 
     A send in epoch N whose GPU has neither is unpinned: it fires as early as the runtime allows
     and is reported here.
