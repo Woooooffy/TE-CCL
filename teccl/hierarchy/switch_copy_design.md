@@ -1,5 +1,10 @@
 # Switch copy as a first-class schedule fact
 
+> **Superseded in part (2027-01-01).** A level's solution is lowered by `teccl/hierarchy/lowering.py`,
+> the same way for the LP, the MILP and the closed forms. `milp_routing.lower_integral`, `_place_column` and
+> `build_child_problems` are gone; `Send` and `level_sends` stay.
+> Read the sections below on them as history.
+
 Status: IMPLEMENTED 2026-10-13 on branch `switch-copy-send` (worktree `../TE-CCL-switch-copy-send`,
 off the pace-class commit `ccfd120` of `milp-bottleneck-pipeline`), uncommitted. Phases 0-5 of §8
 are in; §12 records where the implementation differs from the plan below, and how it was checked.

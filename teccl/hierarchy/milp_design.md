@@ -5,6 +5,11 @@ Plan for letting a hierarchy level be solved by the chunk-level MILP
 alltoall) instead of the LP. Branch `hierarchical-milp`, cut from
 `cell-relay-transit` @ af74489.
 
+> **Superseded in part (2027-01-01).** A level's solution is lowered by `teccl/hierarchy/lowering.py`,
+> the same way for the LP, the MILP and the closed forms. `milp_routing.lower_integral`, `assign_identities_*`,
+> `build_child_problems` and the placement helpers named here are gone.
+> Read the sections below on them as history.
+
 > **Status (2026-10-05): M0–M6 BUILT** on this branch. M7's local half is done; its remote
 > half (anything over the restricted Gurobi licence) and M8 are not. The LP path is byte-identical:
 > a snapshot of the hetero AG/A2A replays, the bridged transit resolution and both NestedCluster

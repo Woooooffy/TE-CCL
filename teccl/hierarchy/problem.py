@@ -19,8 +19,8 @@ child hands its parent finished flows, and the only thing the parent has to fix 
 contract, so a cell's scattered global member ids get renumbered by `subtopology.induce`, which is
 the sole owner of the correspondence. `LevelDemand.local_to_global` carries it onward.
 
-**The boundary currency is `List[IntraCellDemand]`, not a tensor.** It is what step B
-(`reconstruct.build_child_problems`) already emits, and it is strictly richer: it carries the global
+**The boundary currency is `List[IntraCellDemand]`, not a tensor.** It is what the lowering
+(teccl/hierarchy/lowering.py) emits, and it is strictly richer: it carries the global
 identity, the hard/soft kind, and the deadline that decides the band. The dense `demand[s][t][c]`
 tensor is a LAZY ADAPTER (`LevelDemand.from_demands`), built only on the two branches that actually
 need one -- a child that is quantized for a real formulation (quantize reads the identities through
@@ -150,6 +150,9 @@ class Subproblem:
     band: int = 0
     budget_rounds: Optional[int] = None
     cell_id: int = -1
+    # For a bottom cell: band -> the rounds it may take without the collective finishing later
+    # (hierarchy.solve._solve_bottom_cells). A band not listed is made as short as it can be.
+    free_rounds: Dict[int, int] = field(default_factory=dict)
     # The ROOT's demand, which arrives as a tensor rather than as IntraCellDemands because nothing
     # has resolved anything yet -- there is no parent level to have emitted them. Every level below
     # builds its tensor from `demands` instead (LevelDemand.from_demands), so this is set exactly
@@ -237,21 +240,19 @@ class LevelSolution:
 
 
 class CoarseSolution:
-    """The protocol `reconstruct._extract_pieces` duck-types, made explicit.
+    """What a level's solve hands the lowering (lowering.read_volumes).
 
-    Any level solver -- the LP, the MILP, a closed-form crossbar -- is consumable by step A as long
-    as it can say what flowed where and when. Naming it here is what lets `solve_flat` dispatch
-    between solvers without the lowering half caring which one ran. The test suite already relied on
-    this seam via a `SimpleNamespace` shim; this is the same thing with a name and a docstring.
+    Any level solver -- the LP, the MILP, a closed-form crossbar -- can be lowered as long as it can say
+    what flowed where and when.
     """
 
     def __init__(self, per_chunk_flow_paths, topology, epoch_duration: float,
-                 step_a: str = "free",
+                 kind: str = "lp",
                  feasibility_tol: Optional[float] = None,
                  max_denom: Optional[int] = None,
                  sends=None, milp_demand=None, routed=None) -> None:
-        if step_a not in self.STEP_A:
-            raise ValueError(f"step_a must be one of {self.STEP_A}, got {step_a!r}")
+        if kind not in self.KINDS:
+            raise ValueError(f"kind must be one of {self.KINDS}, got {kind!r}")
         self.per_chunk_flow_paths = per_chunk_flow_paths
         self.topology = topology
         self.epoch_duration = epoch_duration
@@ -264,29 +265,23 @@ class CoarseSolution:
         # (flattened out of `ui`, not a nested `.user_input` lookup) so reconstruct.resolve_max_denom
         # finds it without needing the raw solver object. None = the module default.
         self.max_denom = max_denom
-        # Which step-A variant this solver's output needs (see STEP_A). It used to be one flag,
-        # `preserves_identity`, which conflated two questions a MILP level answers differently:
-        # is identity READ OFF the routing (only a closed-form row), and does the level stay
-        # INTEGRAL (Q == 1: the closed-form rows and the MILP).
-        self.step_a = step_a
+        self.kind = kind
         # The MILP level's read-back (milp_routing.level_sends) and the count demand its columns
-        # stand for (milp_routing.PreservingDemand). None for every other step A.
+        # stand for (milp_routing.PreservingDemand). None for the other kinds.
         self.sends = sends
         self.milp_demand = milp_demand
         # A closed-form row's routing: ((coarse piece, identity) pairs, targets), the targets as
-        # reconstruct.identity_sets returns them. None for every other step A.
+        # reconstruct.identity_sets returns them. None for the other kinds.
         self.routed = routed
 
-    # free         identity-free routing (the LP): assign_identities_free recovers identity, and
-    #              the lowering may refine (Q > 1).
-    # closed_form  a memoized row routed each identity itself: assign_identities_preserving reads
-    #              the assignment off directly.
-    # integral     the MILP: whole identities ride whole columns of sends, but WHICH identity rides
-    #              which column is still decided (milp_routing.lower_integral). Q == 1.
-    STEP_A = ("free", "closed_form", "integral")
+    # How lowering.read_volumes reads the solution:
+    # lp           float volumes per path, no chunk identity. The lowering may cut chunks (Q > 1).
+    # closed_form  a memoized row's routing, which names the chunks itself.
+    # milp         columns of sends, each standing for a bundle of whole chunks.
+    KINDS = ("lp", "closed_form", "milp")
 
     @property
     def integral(self) -> bool:
         """Whether the lowering must find Q == 1 -- the level spends nothing from the refinement
-        budget. True for every step A that moves whole identities."""
-        return self.step_a != "free"
+        budget. True for every solver that moves whole chunks."""
+        return self.kind != "lp"

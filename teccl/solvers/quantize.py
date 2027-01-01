@@ -39,9 +39,9 @@ Policies (`ChunkPolicy.unit`):
 Rounding: "exact" -- a unit that does not divide a class is an error naming it -- or "ceil": a
 class of n gets ceil(n / unit) chunks, the last partly filled, and the padding is recorded. At the
 root (RootUnits) n is bytes. At a level n is identities: an LP level's (cell, destination cell)
-volume becomes ceil(V / g) units, which step A fills with the V identities and leaves the rest of
-as slack; a MILP level's group becomes columns of b identities except its last, whose FILL is the
-remainder, and the placement MIP sizes that column by its fill (milp_routing; design §5.5).
+volume becomes ceil(V / g) units, and a MILP level's group becomes columns of b identities except
+its last, whose FILL is the remainder. The lowering takes the slack out of the volumes that finish last
+(lowering._remove_slack; design §5.5).
 """
 import math
 from dataclasses import dataclass
@@ -226,8 +226,8 @@ def _quantize_bytes(req: ByteRequest, policy: ChunkPolicy) -> Quantized:
 
 def _quantize_collapsed_lp(demand: CollapsedDemand, policy: ChunkPolicy) -> Quantized:
     """An LP level: one weighted slot per (cell, destination cell), in units of g identities. Under
-    ceil a volume V becomes ceil(V / g) units; step A places its V identities into slots of that
-    capacity and leaves the rest unused (reconstruct.assign_identities_free, `padded`)."""
+    ceil a volume V becomes ceil(V / g) units; the lowering takes the
+    unused part back out (lowering._remove_slack)."""
     from teccl.hierarchy.abstract import coarsify_demand, level_chunk_units, rescale_demand
 
     volumes = coarsify_demand(demand.fine_tensor, demand.mapping)

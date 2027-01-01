@@ -16,43 +16,14 @@ in the communication STRUCTURE they impose, and therefore in what contention the
                      EDGE, a delivery is a store-and-forward hop chain, and a fan-out is lowered
                      uniformly as a ring multicast -- no per-demand choice at all.
 
-WHY A RING AT ALL, WHEN THE CROSSBAR CASE IS ALREADY OPTIMAL ON MAKESPAN. Because makespan is not
-the only thing the schedule is judged on. The crossbar's star fan-out gives every GPU 7 distinct
-inbound peers on an 8-GPU host, and although the scheduler's per-round matching means only one of
-them is meant to be sending at a time, that matching is a COSTING model: `local_round` sets the
-absolute fine epoch and the within-connection order, and then it is gone -- the emitted XML carries
-no cross-threadblock ordering between a receiver's inbound connections, so nothing stops all 7
-firing at once. A ring makes the property structural instead of scheduled: one inbound and one
-outbound connection per GPU, so N:1 fan-in cannot be expressed, whatever the runtime does with the
-ordering. That is precisely the reason NCCL's bandwidth-optimal intra-node path is a ring (per
-channel, each GPU has exactly one predecessor and one successor, and parallelism comes from laying
-down several independent channels rather than from fanning in).
+SELECTION. `is_ring(topology)`: the graph is physically a ring (no switch, every data node with exactly
+two undirected neighbours forming one cycle). Then there is no choice to make, and the row claims it at
+EVERY dispatch point, whether it is a level's graph (`ring_routing` supplies that level's pieces and
+epochs) or a bottom cell's interior (`schedule_cell` supplies its fine schedule). A single-switch cell
+belongs to the crossbar row.
 
-WHAT IT COSTS, MEASURED IN THE MODEL RATHER THAN ASSERTED. For a full fan-out (the allgather shape)
-the ring is FREE: a star from one source is N-1 sends off one egress port, a ring broadcast is N-1
-sends spread one per port, and with several identities in flight the two have the same busiest-link
-load and therefore the same round count. For a point-to-point shape (the alltoall shape) the ring is
-strictly WORSE on a crossbar, because a direct hop exists and the ring pays `distance(src, dst)`
-hops instead of one -- on 8 GPUs that is ~4x the traffic. Both effects fall out of the link bound
-below and are visible in the debug summary; this module does not try to hide the second one, because
-the point of having both rows in the table is to be able to measure the trade.
-
-SELECTION. Two ways in, mirroring the crossbar's `is_crossbar`:
-  * `is_ring(topology)` -- the graph IS physically a ring (no switch, every data node with exactly
-    two undirected neighbours forming one cycle). Then there is no choice to make, and the claim is
-    made at EVERY dispatch point: a ring is a ring whether it is a level's graph (`ring_routing`
-    supplies that level's pieces and epochs) or a bottom cell's interior (`schedule_cell` supplies
-    its fine schedule). Neither row is restricted to a depth.
-  * the ALGORITHM FLAG -- `TECCL_INTRA_ALGO=ring` (or setting the module-level `INTRA_ALGO`) forces
-    a single-switch crossbar NODE onto a LOGICAL ring over `cell.gpus`, so the NVSwitch case can be
-    A/B'd against the crossbar path without changing any topology. It is scoped to a node's fabric
-    because that is what it selects; `should_use_ring` documents why a crossbar LEVEL is left alone.
-
-The logical ring is deliberately UNIDIRECTIONAL. On a crossbar a GPU has one egress port into the
-switch, so giving it two ring out-edges would let two logical edges oversubscribe one physical port;
-with one out-edge the ring edge and the port are the same resource and tracking either is exact. A
-PHYSICAL bidirectional ring is different -- the two out-edges are distinct links -- so there both
-directions are used and a delivery takes the shorter way round.
+On a bidirectional ring a GPU's two out-edges are distinct links, so both directions are used and a
+delivery takes the shorter way round.
 """
 import math
 import os
@@ -70,26 +41,10 @@ from teccl.hierarchy.cell import Cell
 # teccl/hierarchy/bands.py exists to prevent. IntraFlow is likewise the one output type the stitch
 # reads, so re-declaring it here would fork the schedule format.
 from teccl.hierarchy.crossbar_solve import (IntraFlow, _Job, _assign_bands, band_rounds, unicast,
-                                            is_crossbar, rounds_in)
+                                            rounds_in)
 from teccl.hierarchy.reconstruct import Identity, IntraCellDemand
 
 EPS = 1e-9
-
-# --------------------------------------------------------------------------------------------
-# The algorithm flag
-# --------------------------------------------------------------------------------------------
-ALGO_CROSSBAR = "crossbar"
-ALGO_RING = "ring"
-_ALGOS = (ALGO_CROSSBAR, ALGO_RING)
-
-# Which base-case solver a SINGLE-SWITCH (crossbar) cell is routed to. A physical ring always uses
-# the ring row regardless of this; the flag exists only to force the NVSwitch case over so the two
-# lowerings can be compared on identical input.
-#
-# Read from the environment at import, and left as a module global so a test (or a driver) can flip
-# it in-process: `ring_solve.INTRA_ALGO = ring_solve.ALGO_RING`. Every read goes through
-# `intra_algo()` rather than capturing the value, so a later assignment takes effect.
-INTRA_ALGO = (os.environ.get("TECCL_INTRA_ALGO", "").strip().lower() or ALGO_CROSSBAR)
 
 _ENV_DEBUG = os.environ.get("TECCL_INTRA_DEBUG", "").lower() in ("1", "true", "yes", "on")
 
@@ -97,44 +52,6 @@ _ENV_DEBUG = os.environ.get("TECCL_INTRA_DEBUG", "").lower() in ("1", "true", "y
 def _p(debug: bool, msg: str = "") -> None:
     if debug:
         print(msg)
-
-
-def intra_algo() -> str:
-    """The configured base-case algorithm for a crossbar cell, validated on every read."""
-    algo = (INTRA_ALGO or ALGO_CROSSBAR).strip().lower()
-    if algo not in _ALGOS:
-        raise ValueError(
-            f"INTRA_ALGO / TECCL_INTRA_ALGO is {INTRA_ALGO!r}; expected one of {_ALGOS}")
-    return algo
-
-
-def ring_forced() -> bool:
-    """Is the flag asking for a crossbar cell to be scheduled as a ring?"""
-    return intra_algo() == ALGO_RING
-
-
-def should_use_ring(topology, cell_fabric: bool = False) -> bool:
-    """The dispatch predicate: does this graph belong to the ring row of the table?
-
-    A physically-ring fabric has no alternative -- the crossbar closed form is simply wrong there,
-    because it would emit one-hop transfers over links that do not exist -- so `is_ring` claims it
-    at EVERY dispatch point, exactly as `is_crossbar` claims a switched one. Neither row is
-    depth-restricted.
-
-    `cell_fabric` says which dispatch point is asking: True for a bottom CELL's interior
-    (`solve._solve_base`), False for a LEVEL's graph (`solve.solve_flat`). It exists only to scope
-    the algorithm FLAG, which by its own definition selects the fabric of a single-NVSwitch NODE --
-    the thing the flag is for is comparing the two lowerings of one host's interior. Shape-based
-    selection ignores it entirely.
-
-    A crossbar LEVEL is therefore left on the crossbar row even with the flag set. That is not a
-    ranking of the rows: routing a level as a ring means multi-hop, which means an intermediate CELL
-    receiving data and forwarding it onward, and that transit case is unimplemented across the whole
-    lowering half (see `bands.band_of` and `reconstruct._build_slots`) rather than in this row. When
-    a level's graph genuinely IS a ring, `ring_routing` routes it and that shared limitation is what
-    raises -- identically to how it would raise for any other row that produced a multi-hop route.
-    """
-    return is_ring(topology) or (cell_fabric and ring_forced() and is_crossbar(topology))
 
 
 # --------------------------------------------------------------------------------------------
@@ -145,21 +62,13 @@ CW, CCW = 1, -1
 
 @dataclass(frozen=True)
 class RingOrder:
-    """The cyclic order transfers are scheduled around, plus how a hop is realized.
+    """The cyclic order transfers are scheduled around.
 
     `gpus` is the cycle: `gpus[i]`'s clockwise successor is `gpus[(i + 1) % n]`. `bidirectional`
-    says whether the counter-clockwise edges are usable as INDEPENDENT links -- true only for a
-    physical bidirectional ring, where they are distinct physical links, and false for a logical
-    ring over a crossbar, where both directions would share one egress port (see the module
-    docstring).
-
-    `via_switch` is the cell's internal switch when the ring is LOGICAL (each hop is really
-    gpu -> switch -> gpu, and the stitch has to record that switch so the emitted segment names the
-    route the hardware takes), and None on a physical ring, where a hop is a direct link.
+    says whether the counter-clockwise links exist too.
     """
     gpus: Tuple[int, ...]
     bidirectional: bool
-    via_switch: Optional[int]
     # gpu -> its index in `gpus`. Derived, not input: cached because `position` is on the hot path
     # of every distance/routing query and a linear `.index()` there makes lowering quadratic in the
     # cell size. Excluded from equality and repr so the order still compares by its real content.
@@ -267,14 +176,14 @@ def ring_topology_order(topology) -> Optional[RingOrder]:
     both = all(cap[u][v] > 0 and cap[v][u] > 0 for u, v in fwd)
     one_way = all(cap[u][v] > 0 and cap[v][u] <= 0 for u, v in fwd)
     if both:
-        return RingOrder(gpus=ring, bidirectional=True, via_switch=None)
+        return RingOrder(gpus=ring, bidirectional=True)
     if one_way:
-        return RingOrder(gpus=ring, bidirectional=False, via_switch=None)
+        return RingOrder(gpus=ring, bidirectional=False)
     # Consistently oriented the other way round: re-orient rather than reject.
     rev = tuple([ring[0]] + list(reversed(ring[1:])))
     rfwd = [(rev[i], rev[(i + 1) % len(rev)]) for i in range(len(rev))]
     if all(cap[u][v] > 0 and cap[v][u] <= 0 for u, v in rfwd):
-        return RingOrder(gpus=rev, bidirectional=False, via_switch=None)
+        return RingOrder(gpus=rev, bidirectional=False)
     if any(len(v) != 2 for v in out.values()):
         return None
     return None
@@ -286,38 +195,20 @@ def is_ring(topology) -> bool:
 
 
 def ring_order_for_cell(topology, cell: Cell) -> RingOrder:
-    """The order this cell's ring schedule runs around, physical if there is one and logical if the
-    flag forced a crossbar over.
-
-    The logical order is `cell.gpus` AS DECLARED, not sorted: that list is already the cell's
-    canonical GPU order (it is what `lift_demand` uses to map sub-chunk c to gpus[c]), so using it
-    keeps the ring's neighbour relation aligned with every other per-cell convention. On the
-    rail-optimized topology it is also the rail order, which means ring neighbour == adjacent rail.
-    """
+    """The order this cell's ring schedule runs around."""
     physical = ring_topology_order(topology)
-    if physical is not None:
-        # Restrict the detected cycle to this cell's GPUs, preserving cyclic order.
-        in_cell = [g for g in physical.gpus if g in set(cell.gpus)]
-        if len(in_cell) != len(cell.gpus):
-            raise RuntimeError(
-                f"cell declares gpus {list(cell.gpus)} but the detected physical ring covers "
-                f"{list(physical.gpus)}; the ring solver needs the cell's GPUs to be exactly the "
-                f"ring's nodes")
-        return RingOrder(gpus=tuple(in_cell), bidirectional=physical.bidirectional,
-                         via_switch=None)
-    if not is_crossbar(topology):
+    if physical is None:
+        raise RuntimeError(f"ring_order_for_cell: the cell's fabric is not a physical ring "
+                           f"({len(topology.capacity)} nodes, "
+                           f"{list(getattr(topology, 'switch_indices', []))} switches)")
+    # Restrict the detected cycle to this cell's GPUs, preserving cyclic order.
+    in_cell = [g for g in physical.gpus if g in set(cell.gpus)]
+    if len(in_cell) != len(cell.gpus):
         raise RuntimeError(
-            f"ring_order_for_cell: the cell's fabric is neither a physical ring nor a single-switch "
-            f"crossbar ({len(topology.capacity)} nodes, "
-            f"{list(getattr(topology, 'switch_indices', []))} switches), so there is no ring order "
-            f"to impose on it")
-    if len(cell.gpus) < 2:
-        raise RuntimeError(f"a ring needs at least 2 GPUs; cell has {list(cell.gpus)}")
-    switches = list(cell.internal_switches)
-    assert len(switches) == 1, (
-        f"a logical ring over a crossbar cell needs the cell's single internal switch to annotate "
-        f"its hops, got {switches}")
-    return RingOrder(gpus=tuple(cell.gpus), bidirectional=False, via_switch=switches[0])
+            f"cell declares gpus {list(cell.gpus)} but the detected physical ring covers "
+            f"{list(physical.gpus)}; the ring solver needs the cell's GPUs to be exactly the "
+            f"ring's nodes")
+    return RingOrder(gpus=tuple(in_cell), bidirectional=physical.bidirectional)
 
 
 # --------------------------------------------------------------------------------------------
@@ -623,19 +514,16 @@ def _hop_index(j: _Job) -> int:
     return k
 
 
-def _schedule_band(jobs: List[_Job], via_switch: Optional[int], band: int, link_cap: float = 1.0,
+def _schedule_band(jobs: List[_Job], band: int, link_cap: float = 1.0,
                    max_rounds: int = 100_000, cell_id: Optional[int] = None,
                    debug: bool = False) -> List[IntraFlow]:
     """Schedule one band's hop jobs into rounds, bounded by per-directed-link capacity. Nothing here
-    is specific to a ring: mesh_solve uses it too. `via_switch` is the switch each hop crosses, None
-    over direct links.
+    is specific to a ring: mesh_solve uses it too.
 
     The round loop mirrors `crossbar_solve._schedule_band` -- greedy, priority-ordered, atomic
     multi-round spans -- with one substantive change: capacity is charged to the RING EDGE, not to
-    the endpoints' ports. On this module's rings those coincide (a unidirectional logical ring gives
-    each GPU exactly one out-edge, and a physical ring's two out-edges are distinct links), which is
-    what makes edge-only accounting exact rather than merely optimistic; `_assert_links` re-checks
-    it on the output.
+    the endpoints' ports. On a ring each out-edge is its own link, so edge-only accounting is
+    exact; `_assert_links` re-checks it on the output.
 
     Priority: hard first, then earliest deadline, then HOP INDEX, then (src, dst). The hop-index
     term is the one that matters for a ring: without it a chain's later hops can win a link against
@@ -693,7 +581,7 @@ def _schedule_band(jobs: List[_Job], via_switch: Optional[int], band: int, link_
             for i in range(span):
                 link_used[(j.src, j.dst, r + i)] += needs[i]
             flows.append(IntraFlow(cell=cell_id, identity=j.identity, sender=j.src,
-                                   fanout=unicast(j.dst, via_switch), volume=j.volume, band=band,
+                                   fanout=unicast(j.dst, None), volume=j.volume, band=band,
                                    local_round=r, span=span, kind=j.kind, hard=j.hard,
                                    identities=j.identities))
             j.remaining = 0.0
@@ -781,8 +669,7 @@ def _assert_ports(flows: Sequence[IntraFlow], order: RingOrder, link_cap: float 
     The per-PORT statement, which is the one the stitch and the fine-link capacity checks care
     about. On a unidirectional ring it follows from `_assert_links` (one out-edge per node), and the
     bound is one link. On a bidirectional ring it is a genuinely separate statement -- a node has two
-    out-edges, and on a LOGICAL ring they would share one physical port -- so it is checked rather
-    than trusted, with the bound the physical ring actually provides.
+    out-edges -- so it is checked rather than trusted.
     """
     cap = 2 * link_cap if order.bidirectional else link_cap
     eg: Dict[Tuple[int, int, int], float] = defaultdict(float)
@@ -835,17 +722,19 @@ def _assert_deliveries(flows: Sequence[IntraFlow], demands: Sequence[IntraCellDe
 def schedule_cell(cell_id: int, cell: Cell, demands: Sequence[IntraCellDemand],
                   switch_copy: bool = False, ring_hint: Optional[Callable] = None,
                   port_cap: float = 1.0, debug: Optional[bool] = None,
-                  subdivision: int = 1, topology=None) -> List[IntraFlow]:
+                  subdivision: int = 1, topology=None,
+                  free_rounds: Optional[Dict[int, int]] = None) -> List[IntraFlow]:
     """Schedule every intra-cell demand of one cell as a ring and return the fine IntraFlows.
 
     Signature-compatible with `crossbar_solve.schedule_cell` so the base-case dispatch can pick
-    either without knowing which it got. Two parameters are accepted and deliberately unused:
+    either without knowing which it got. Three parameters are accepted and deliberately unused:
 
       switch_copy   a ring has no switch to multicast in -- the ring broadcast IS the fan-out, and
                     it already costs one send per link rather than N off one port.
       ring_hint     that hook exists on the crossbar row to nudge its edge-colouring toward a ring;
-                    here the ring order IS the schedule, and it comes from the topology or from
-                    `cell.gpus`.
+                    here the ring order IS the schedule, and it comes from the topology.
+      free_rounds   rounds a band may take at no cost, which the other rows spend on sending directly
+                    instead of through a GPU that helps. A ring has one way to each GPU.
 
     `subdivision` is the Q of sub-chunk refinement in force at this level, and it does the same job
     it does on the crossbar row: co-travelling sub-chunks are merged into one wider transfer so the
@@ -853,18 +742,13 @@ def schedule_cell(cell_id: int, cell: Cell, demands: Sequence[IntraCellDemand],
     ring merges whole CHAINS rather than single hops, and unlike the crossbar it has to bound the
     merge by the band's link floor -- `_coalesce_chains` has the argument.
 
-    `topology` supplies the capacity view used to detect a physical ring; pass the cell's view (the
-    dispatcher's `_CellView`). When omitted the ring is logical over `cell.gpus`, which is the
-    forced-crossbar case.
+    `topology` supplies the capacity view the ring is read from (the dispatcher's `_CellView`).
     """
     debug = _ENV_DEBUG if debug is None else debug
-    order = (ring_order_for_cell(topology, cell) if topology is not None
-             else RingOrder(gpus=tuple(cell.gpus), bidirectional=False,
-                            via_switch=(cell.internal_switches[0]
-                                        if cell.internal_switches else None)))
+    order = ring_order_for_cell(topology, cell)
     _p(debug, f"\n=== ring schedule_cell {cell_id}: order={list(order.gpus)} "
               f"{'bidirectional' if order.bidirectional else 'unidirectional'}, "
-              f"via_switch={order.via_switch}, {len(demands)} intra demands ===")
+              f"{len(demands)} intra demands ===")
 
     jobs = _ring_jobs(demands, order, subdivision=subdivision, link_cap=port_cap, debug=debug)
     by_band = _assign_bands(jobs)
@@ -872,7 +756,7 @@ def schedule_cell(cell_id: int, cell: Cell, demands: Sequence[IntraCellDemand],
 
     flows: List[IntraFlow] = []
     for band, bjobs in sorted(by_band.items()):
-        flows += _schedule_band(bjobs, order.via_switch, band, link_cap=port_cap, cell_id=cell_id,
+        flows += _schedule_band(bjobs, band, link_cap=port_cap, cell_id=cell_id,
                                 debug=debug)
 
     for j in jobs:
@@ -897,7 +781,7 @@ def ring_routing(coarse, mapping,
                  id_sets: Dict[Tuple[int, int], List[Identity]],
                  timing=None,
                  ) -> List[Tuple[object, Identity]]:
-    """This level's ROUTING decision, as (coarse piece, identity) pairs for step A.
+    """This level's ROUTING decision, as (coarse piece, identity) pairs for the lowering.
 
     `timing` (crossbar_solve.LevelTiming) is accepted for the shared row signature and NOT used
     yet: this row still moves one identity per ring edge per epoch, which is exact only when the
@@ -906,8 +790,8 @@ def ring_routing(coarse, mapping,
 
     The exact peer of `crossbar_solve.crossbar_routing`, and it has the same job: a memoized row
     knows its own routing, so instead of walking paths back out of a solved formulation it restates
-    the level's demand in the piece vocabulary `reconstruct.assign_identities_preserving` consumes,
-    keeping each identity attached so the level spends nothing from the refinement budget.
+    the level's demand as pieces, keeping each identity attached so the level spends nothing
+    from the refinement budget.
 
     On a ring the routing is "go the shorter way round", which unlike the crossbar's single hop is a
     PATH: a pair `dist` apart becomes `dist` pieces, one per ring edge, each cell on the way
@@ -943,11 +827,7 @@ def ring_routing(coarse, mapping,
     for (ident, hops), hop_epochs in zip(chains, epochs):
         for (a, b), k in zip(hops, hop_epochs):
             out.append((make_piece(src_cell=a, dst_cell=b,
-                                   # A ring hop is a DIRECT link, so each side's coarse neighbor is
-                                   # the other cell itself -- there is no passthrough node between
-                                   # them the way a crossbar hop has its switch.
-                                   egress_neighbor=b, ingress_neighbor=a,
-                                   via_switches=(), volume=1.0,
+                                   via_switches=(), volume=1.0,   # a DIRECT link
                                    send_epoch=k, arrival_epoch=k), ident))
     return out
 

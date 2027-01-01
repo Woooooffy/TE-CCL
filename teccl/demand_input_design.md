@@ -389,6 +389,9 @@ records the exact byte size.
 
 ### 5.5 Padding through the lowering
 
+> Superseded 2027-01-01: every level is lowered by `teccl/hierarchy/lowering.py`, which takes the padding
+> out of the volumes that finish last (`_remove_slack`) before it places anything.
+
 **LP levels.** Step A, `reconstruct._solve_assignment`, already places each identity **exactly
 once** (`A_eq`) into slots bounded **above** by capacity (`A_ub`). A padded unit is slack, and no
 change is needed there. Step B and the stitch drop pieces with no identity. Test T9 checks that this
@@ -1103,6 +1106,9 @@ else. Unset keeps every level as it was (`milp_chunking`, exact, on a MILP level
 on an LP level). The level units: `"fine"`, `"holder"` (MILP), `"cell"`, an int bundle, and
 `{"gcd_multiple": k[, "key": "holder" | "cell"]}` (k x the level's gcd; MILP only takes the key, an LP
 level has no holder). A byte unit is the root's only; a level refuses it.
+
+> Since 2027-01-01 the slack of both kinds of level is taken out by `lowering._remove_slack`;
+> `assign_identities_free`, `column_fills` and `_solve_cell_placement` below are gone.
 
 **LP level.** `rescale_demand(volumes, g, rounding)`: under `ceil` a (cell, destination cell)
 volume V becomes ceil(V / g) units. Step A (`assign_identities_free`, new `padded` flag) used to

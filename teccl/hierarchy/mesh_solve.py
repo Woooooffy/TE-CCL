@@ -81,10 +81,11 @@ def _assert_links(flows: Sequence[IntraFlow], link_cap: float) -> None:
 
 def schedule_cell(cell_id: int, cell: Cell, demands: Sequence[IntraCellDemand],
                   switch_copy: bool = False, port_cap: float = 1.0, debug: Optional[bool] = None,
-                  subdivision: int = 1, topology=None) -> List[IntraFlow]:
+                  subdivision: int = 1, topology=None,
+                  free_rounds: Optional[Dict[int, int]] = None) -> List[IntraFlow]:
     """Schedule every intra-cell demand of one full-mesh cell. Signature-compatible with the other
     rows; here `port_cap` is what one LINK carries per round, and `switch_copy` means nothing (there
-    is no switch)."""
+    is no switch). A band is direct if that fits its `free_rounds` or is as short as spreading."""
     debug = _ENV_DEBUG if debug is None else debug
     _p(debug, f"\n=== mesh schedule_cell {cell_id}: gpus={list(cell.gpus)}, "
               f"{len(demands)} intra demands ===")
@@ -92,11 +93,12 @@ def schedule_cell(cell_id: int, cell: Cell, demands: Sequence[IntraCellDemand],
     jobs = _to_jobs(demands, cell, debug=debug, subdivision=subdivision)
     flows: List[IntraFlow] = []
     for band, direct in sorted(_assign_bands(jobs).items()):
-        candidates = [_schedule_band(lowered, None, band, link_cap=port_cap, cell_id=cell_id,
+        candidates = [_schedule_band(lowered, band, link_cap=port_cap, cell_id=cell_id,
                                      debug=debug)
                       for lowered in (_spread(direct, cell.gpus), direct)]
         spread, direct_flows = candidates
-        flows += spread if rounds_in(spread) < rounds_in(direct_flows) else direct_flows
+        free = (free_rounds or {}).get(band, 0)
+        flows += min(direct_flows, spread, key=lambda f: max(free, rounds_in(f)))
         _p(debug, f"    [band {band}] direct {rounds_in(direct_flows)} vs spread "
                   f"{rounds_in(spread)} rounds")
     _assert_links(flows, port_cap)

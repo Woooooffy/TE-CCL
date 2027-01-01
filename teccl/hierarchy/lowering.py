@@ -5,6 +5,7 @@ A level's coarse solve says how many chunks move between hosts, on which links a
 does not say which chunks, nor which GPU sends or receives them. This module decides both, the same way
 for every coarse solver:
 
+    lower_level     the entry: the three steps below for one solved level
     read_volumes    the solver's output as whole-chunk Volumes (the only solver-specific step)
     name_host       per source host: which chunks ride in each volume that starts there
     place_host      per host: the GPU every chunk leaves from, lands on, and is forwarded from
@@ -81,11 +82,11 @@ class Volume:
 def read_volumes(solution, mapping: HierarchyMapping, unit: int) -> Tuple[List[Volume], int]:
     """A CoarseSolution as (volumes, cut): `cut` is how many pieces every fine chunk is cut into, and
     the sizes count pieces. `unit` is the fine chunks per coarse chunk the level was solved with."""
-    if solution.step_a == "integral":
+    if solution.kind == "milp":
         demand = solution.milp_demand
         return [Volume(g.cell, g.dest_cells, demand.b, tuple(solution.sends[(g.cell, c)]))
                 for g in demand.groups for c in g.columns], 1
-    if solution.step_a == "closed_form":
+    if solution.kind == "closed_form":
         return _routed_volumes(solution.routed[0], mapping), 1
     return _lp_volumes(solution, mapping, unit)
 
@@ -525,6 +526,18 @@ def name_host(host: int, visits: Sequence[_Visit], volumes: Sequence[Volume],
         for i in indices:
             m.put(rows, x[i])
     _expect_landings(m, arriving)
+    # Any owners can fill a volume at the same cost, and a solver left to choose takes few. Mix them: the
+    # k-th chunk of one owner in a volume costs k.
+    loads, most = [], []
+    for v in own:
+        vol = volumes[v.index]
+        K = kinds[host, vol.dests]
+        for o in range(len(K.owners)):
+            mine = np.flatnonzero(K.owner_of == o)
+            loads.append(x[v.index][mine])
+            most.append(min(vol.size, K.size[mine].sum()))
+    if loads:
+        m.even_out(loads, most, NAME_STEPS)
     for v in visits:
         if v.arrival is not None and v.departures:
             size = volumes[v.index].size
@@ -669,10 +682,27 @@ def _take(pool: List[int], held: List[int], before: List[int]) -> List[int]:
     return [g if g is not None else rest.pop() for g in chosen]
 
 
+def _pair(senders: List[int], wanted: List[Tuple[int, ...]], pool: Dict[Tuple[int, ...], List[int]],
+          epoch: int, used: Dict[tuple, int], size: int) -> List[int]:
+    """Give each chunk one landing GPU out of `pool[its wanters]` (one entry per chunk, as many per GPU as
+    place decided): the one its sender has used least, in this epoch and then overall, so that a GPU's
+    arrivals come from many senders. `used` counts both and is kept across volumes; ties go around the
+    host's `size` GPUs from the sender's own position."""
+    chosen = []
+    for s, w in zip(senders, wanted):
+        g = min(set(pool[w]), key=lambda g: (used[s, g, epoch], used[s, g], (g - s) % size, g))
+        pool[w].remove(g)
+        used[s, g, epoch] += 1
+        used[s, g] += 1
+        chosen.append(g)
+    return chosen
+
+
 def _emit(volumes: Sequence[Volume], contents: Dict[int, np.ndarray], kinds: Dict[tuple, _Kinds],
           placed: Dict[int, Placement], mapping: HierarchyMapping, result: IdentityResolution) -> None:
     """Give the counts real chunks and append the level's Sends and intra-host demands to `result`."""
     pools = {key: [list(reversed(chunks)) for chunks in K.members] for key, K in kinds.items()}
+    used: Dict[tuple, int] = defaultdict(int)
     for i, v in enumerate(volumes):
         key = (v.source, v.dests)
         K = kinds[key]
@@ -709,7 +739,8 @@ def _emit(volumes: Sequence[Volume], contents: Dict[int, np.ndarray], kinds: Dic
                     wanted = [K.sets[V][s] for s in K.set_of[V][of].tolist()]
                 else:
                     wanted = [()] * len(chunks)
-                at[V], ready[V] = [pool[w].pop() for w in wanted], b.ready
+                at[V] = _pair(senders, wanted, pool, b.ready, used, len(mapping.coarse_cells[V].gpus))
+                ready[V] = b.ready
                 via = tuple(mapping.coarse_passthrough[s] for s in b.via)
                 landings.append([Branch(g, via, b.ready) for g in at[V]])
                 result.intra_demands += [
@@ -731,6 +762,16 @@ def _emit(volumes: Sequence[Volume], contents: Dict[int, np.ndarray], kinds: Dic
 # ------------------------------------------------------------------------------------------------
 # The level
 # ------------------------------------------------------------------------------------------------
+def lower_level(solution, mapping: HierarchyMapping, fine_demand, fine_topology: Topology,
+                unit: int = 1, scale: Optional[ChunkScale] = None, relabel=None) -> IdentityResolution:
+    """Lower one solved level (a CoarseSolution): its network sends on real GPUs, and the work its cells
+    are left with. `unit` is the fine chunks per coarse chunk it was solved with. `relabel`
+    (LevelDemand.relabel) is needed below the root, where a demand tensor's labels are local slots."""
+    volumes, cut = read_volumes(solution, mapping, unit)
+    return lower_volumes(volumes, cut, mapping, fine_demand, fine_topology, solution.epoch_duration,
+                         scale=scale, relabel=relabel, slack=(unit - 1) * cut)
+
+
 def lower_volumes(volumes: Sequence[Volume], cut: int, mapping: HierarchyMapping, fine_demand,
                   fine_topology: Topology, epoch_duration: float,
                   scale: Optional[ChunkScale] = None, relabel=None,

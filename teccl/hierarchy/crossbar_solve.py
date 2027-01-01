@@ -8,7 +8,7 @@ happens to be a crossbar the answer is known in closed form, so the level is MEM
 handed to a real formulation. Every current topology's innermost level (an 8-GPU + NVSwitch host) is
 that case, which is why this module carried the whole intra-cell phase before the recursion existed.
 
-Step B of the level above (teccl.hierarchy.reconstruct.build_child_problems) hands each cell a list
+The lowering of the level above (teccl/hierarchy/lowering.py) hands each cell a list
 of IntraCellDemand descriptors that must be satisfied INSIDE it before/after the inter-cell sends.
 This module schedules those onto the cell's internal switch and emits fine flows.
 
@@ -31,9 +31,8 @@ Two demand classes, with a hard/soft split driven by network impact:
 The scheduler is EDF list-scheduling: at each round it runs a priority-weighted greedy b-matching
 (hard first, then earliest deadline, then the busiest ports, then a ring-distance tiebreak), which
 meets every hard deadline given the large NVLink:network slack and recovers the ring for the
-symmetric case. Every delivery is sent by the GPU that holds the chunk, unless that GPU has more
-left to send than the rounds the band still needs: then a GPU that already received the chunk sends
-it on (`_schedule_band`).
+symmetric case. Every delivery is sent by the GPU that holds the chunk, unless that would make the
+collective finish later: then a GPU that already received the chunk sends it on (`_schedule_band`).
 
 THIS MODULE OWNS ITS OWN FINE SCHEDULE, COMPLETELY. That is the recursion contract: a solver step
 is responsible for scheduling the flows it produces, and the stitch above it only flattens. Here the
@@ -176,7 +175,8 @@ class _Job:
     that received it meanwhile do the sending. remaining / completion_round mutate during
     scheduling. `predecessor` references another _Job that must complete in a strictly earlier round
     before this job becomes ready (used only by the ring and mesh rows, which relay along
-    fixed chains). Referencing the parent job by object (not list index) keeps precedence intact when jobs are regrouped by band."""
+    fixed chains). Referencing the parent job by object (not list index) keeps precedence intact
+    when jobs are regrouped by band."""
     identity: Identity           # representative; `identities` is the full set this job carries
     src: int
     dst: int
@@ -226,7 +226,7 @@ def _coalesce_subchunks(jobs: List[_Job], subdivision: int, debug: bool = False)
     """Merge the sub-chunks of one refined chunk that travel the same edge under the same
     constraints into ONE job.
 
-    Sub-chunk refinement (reconstruct._emit_refined) splits chunk (s, ci) into Q commodities
+    Sub-chunk refinement (lowering._lp_volumes) splits chunk (s, ci) into Q commodities
     (s, ci*Q+j) so that two shares taking DIFFERENT routes stay distinguishable. Where they take
     the SAME route they are not two transfers -- they are contiguous bytes of one chunk moving
     between one pair of GPUs -- and keeping them apart costs real work downstream: port_cap is one
@@ -365,18 +365,20 @@ def _to_jobs(demands: Sequence[IntraCellDemand], cell: Cell,
 def _schedule_band(jobs: List[_Job], gpus: Sequence[int], switch: int, band: int,
                    port_cap: float = 1.0, ring_hint: Optional[Callable] = None,
                    max_rounds: int = 10_000, cell_id: Optional[int] = None,
-                   debug: bool = False) -> List[IntraFlow]:
+                   debug: bool = False, free: int = 0) -> List[IntraFlow]:
     """Schedule one band's jobs into rounds on a non-blocking crossbar. Each round runs a
     priority-weighted greedy b-matching bounded by per-GPU egress/ingress capacity (`port_cap`,
     uniform on an NVSwitch).
 
     WHO SENDS. What a GPU must receive is fixed by the demand, so no schedule is shorter than the
-    busiest receiver: `target` rounds. What a GPU must send is not fixed. A job belongs to the GPU
-    that holds its data when the band starts (`j.src`), and that GPU sends it while it can still
-    send everything it has left within `target`. Once it cannot, it is BEHIND, and any GPU that
-    received the same data in an earlier round may send the job in its place. So with even landings
-    every send is direct, a GPU with a few sends too many hands over about that many, and one GPU
-    broadcasting to all becomes a doubling broadcast, with no case distinction.
+    busiest receiver. What a GPU must send is not fixed. A job belongs to the GPU that holds its data
+    when the band starts (`j.src`), and that GPU sends it while it can still send everything it has
+    left within `target` rounds. Once it cannot, it is BEHIND, and any GPU that received the same data
+    in an earlier round may send the job in its place. `target` is the busiest receiver, or `free` if
+    that is more: the rounds the band may take without the collective finishing later. So a hop more
+    is only ever taken for an earlier finish. Under a network epoch every send is direct; where rounds
+    do count, a GPU with a few sends too many hands over about that many, and one GPU broadcasting to
+    all becomes a doubling broadcast, with no case distinction.
 
     ORDER within a round: hard first, then the earliest deadline, then the holders' own sends before
     passed-on ones. Own sends go by what the two ports still have to do, busiest first, since an
@@ -403,11 +405,12 @@ def _schedule_band(jobs: List[_Job], gpus: Sequence[int], switch: int, band: int
         owed[j.src] += j.volume
         for t in j.receivers:
             due[t] += j.volume
-    target = math.ceil(max(due.values(), default=0.0) / port_cap - EPS)
+        j.completion_round = None
+    target = max(free, math.ceil(max(due.values(), default=0.0) / port_cap - EPS))
     if debug:
         nh = sum(1 for j in jobs if j.hard)
         _p(debug, f"    [band {band}] {len(jobs)} jobs ({nh} hard), "
-                  f"busiest receiver = {target} round(s)")
+                  f"{target} round(s) to use (the busiest receiver, or the free ones)")
 
     def _span(volume: float) -> int:
         return max(1, math.ceil(volume / port_cap - EPS))
@@ -488,7 +491,7 @@ def _schedule_band(jobs: List[_Job], gpus: Sequence[int], switch: int, band: int
         raise RuntimeError(f"intra-cell schedule exceeded {max_rounds} rounds in band {band}")
     if debug:
         used = rounds_in(flows)
-        _p(debug, f"    [band {band}] used {used} round(s) vs busiest receiver {target}")
+        _p(debug, f"    [band {band}] used {used} of {target} round(s)")
     return flows
 
 
@@ -542,7 +545,8 @@ def _assign_bands(jobs: Sequence[_Job]) -> Dict[int, List[_Job]]:
 def schedule_cell(cell_id: int, cell: Cell, demands: Sequence[IntraCellDemand],
                   switch_copy: bool = False, ring_hint: Optional[Callable] = None,
                   port_cap: float = 1.0, debug: Optional[bool] = None,
-                  subdivision: int = 1, topology=None) -> List[IntraFlow]:
+                  subdivision: int = 1, topology=None,
+                  free_rounds: Optional[Dict[int, int]] = None) -> List[IntraFlow]:
     """Schedule every intra-cell demand of one cell onto its internal NVSwitch and return the fine
     IntraFlows. The switch is the cell's single internal switch (the memoized full-mesh case).
 
@@ -554,6 +558,9 @@ def schedule_cell(cell_id: int, cell: Cell, demands: Sequence[IntraCellDemand],
     order and its one internal switch). It is in the signature so the closed-form rows are
     interchangeable at the dispatch point -- the ring row does need the capacity view, to tell a
     physical ring from a logical one.
+
+    free_rounds: band -> the rounds it may take without the collective finishing later. A band not
+    listed is scheduled as short as it can be.
 
     debug: None -> honor the TECCL_INTRA_DEBUG env var; True/False -> force. Debug narrates every
     step (job build, dedup, per-round matching, rounds vs the busiest receiver)."""
@@ -568,8 +575,16 @@ def schedule_cell(cell_id: int, cell: Cell, demands: Sequence[IntraCellDemand],
     by_band = _assign_bands(jobs)
     flows: List[IntraFlow] = []
     for band in sorted(by_band):
-        flows += _schedule_band(by_band[band], cell.gpus, switch, band, port_cap=port_cap,
-                                ring_hint=ring_hint, cell_id=cell_id, debug=debug)
+        free = (free_rounds or {}).get(band, 0)
+        # The rounds are greedy, so one that aims at the last free round may miss it: then as short as
+        # it can be.
+        tries = []
+        for aim in (free, 0) if free else (0,):
+            tries.append(_schedule_band(by_band[band], cell.gpus, switch, band, port_cap=port_cap,
+                                        ring_hint=ring_hint, cell_id=cell_id, debug=debug, free=aim))
+            if rounds_in(tries[-1]) <= free:
+                break
+        flows += min(tries, key=rounds_in)
     _assert_deadlines(jobs)
     _assert_ports(flows, port_cap=port_cap)
     if debug:
@@ -653,19 +668,18 @@ def crossbar_routing(coarse, mapping,
                      id_sets: Dict[Tuple[int, int], List[Identity]],
                      timing: Optional[LevelTiming] = None,
                      ) -> List[Tuple[object, Identity]]:
-    """This level's ROUTING decision, as (coarse piece, identity) pairs for step A.
+    """This level's ROUTING decision, as (coarse piece, identity) pairs for the lowering.
 
     On a crossbar there is nothing to route: every delivery is `U -> switch -> V`. So unlike a
     formulation level there is no model to solve and no solved model to walk paths back out of --
-    this just restates the level's own demand in the piece vocabulary
-    `reconstruct.assign_identities_preserving` consumes, keeping each identity attached so the level
-    spends nothing from the refinement budget (see that function's docstring).
+    this just restates the level's own demand as pieces, keeping each identity attached so the level
+    spends nothing from the refinement budget (lowering._routed_volumes).
 
     Driven off `id_sets` rather than off IntraCellDemands so that it reads the same at every depth:
     the ROOT has no IntraCellDemands at all (nothing above it has resolved anything yet, so its
     demand is still a tensor), and `identity_sets` is the one description both the root and a child
     level always have. Same-cell deliveries never appear in `id_sets` by construction, which is
-    correct -- they do not cross this level's fabric, and `build_child_problems` re-emits them one
+    correct -- they do not cross this level's fabric, and the lowering re-emits them one
     level down as self_distribution.
 
     Epochs ARE decided here, by the same edge-colouring the round scheduler uses one granularity
@@ -686,13 +700,12 @@ def crossbar_routing(coarse, mapping,
 
     Two per-GPU LANES are budgeted as well, because a coarse port is several fine links and the
     landing step downstream works one fine link at a time. An identity sent by a GPU that owns an
-    uplink to the switch is held to that GPU's link (the egress `assign_identities_preserving`
-    picks for it), and an identity with exactly ONE target GPU in the destination cell, reachable
-    from the switch, is held to that GPU's downlink, so it can land where it is wanted. Without the
-    ingress lane a fast host sending to a slow one fills the slow cell's port budget but overloads
-    some of its GPUs, and the overflow lands on other GPUs and costs an NVLink hop after the last
-    network epoch (1c, an A100 + H100 single-switch root: 105 of 768 AllToAll landings). An
-    identity with several targets in one cell (a replicating collective) has no single lane to
+    uplink to the switch is held to that GPU's link (the egress the lowering picks for it), and an
+    identity with exactly ONE target GPU in the destination cell, reachable from the switch, is held
+    to that GPU's downlink, so it can land where it is wanted. Without the ingress lane a fast
+    host sending to a slow one fills the slow cell's port budget but overloads some of its GPUs, and
+    the overflow lands on other GPUs and costs an NVLink hop after the last network epoch (1c, an
+    A100 + H100 single-switch root: 105 of 768 AllToAll landings). An identity with several targets in one cell (a replicating collective) has no single lane to
     hold and lands on whichever target has room.
 
     Without `timing` the budget is one per port, the old behaviour.
@@ -769,7 +782,6 @@ def crossbar_routing(coarse, mapping,
 
     epochs = _colour_epochs(pairs, send_budget, recv_budget, lanes, lane_budget)
     return [(make_piece(src_cell=u, dst_cell=v,
-                        egress_neighbor=coarse_sw, ingress_neighbor=coarse_sw,
                         via_switches=(fine_sw,), volume=1.0,
                         send_epoch=k, arrival_epoch=k), ident)
             for (u, v), ident, k in zip(pairs, carried, epochs)]

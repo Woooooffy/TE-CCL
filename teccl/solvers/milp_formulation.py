@@ -807,7 +807,7 @@ class MILPFormulation(BaseFormulation):
             every copy sent then leaves from that GPU, and without a rule for it the coarse model
             reads the cell's uplinks as one pool: on pod_tapered_256gpu nocopy (switch_copy [false,
             false]) a relay host sent a bundle 2-4 times in the epoch it landed (100 of 189 such
-            forwards on 4 pods x 2 racks x 2 hosts), and milp_routing.lower_integral refused the
+            forwards on 4 pods x 2 racks x 2 hosts), and the lowering refused the
             schedule. The copies are a bin packing over the out-link's GPUs (teccl/solvers/
             forward_copies.py), modelled exactly where hierarchy.abstract found a forwarding POOL
             for the pair (topology.forward_pools: the bridged in-links land on every GPU that owns

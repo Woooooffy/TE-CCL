@@ -18,7 +18,7 @@ below the coarse solve is Gurobi-free and is replayed locally by hierarchy_stitc
 Everything below the coarse solve is topology-independent and lives in hierarchy_pipeline.
 
 Run from the repo root:
-    python -m teccl.examples.hierarchy_coarse_solve_hetero [allgather|alltoall] [lp|milp|both] [nocoarsen]
+    python -m teccl.examples.hierarchy_coarse_solve_hetero [allgather|alltoall] [lp|milp|both]
 """
 import sys
 import traceback
@@ -63,7 +63,6 @@ def _make_input(formulation: Formulation, collective: Collective, out_file: str)
 def main() -> None:
     coll_arg = sys.argv[1].lower() if len(sys.argv) > 1 else "allgather"
     which = sys.argv[2].lower() if len(sys.argv) > 2 else "lp"
-    no_coarsen = "nocoarsen" in [a.lower() for a in sys.argv[3:]]
     collective = Collective.ALLGATHER if coll_arg == "allgather" else Collective.ALLTOALL
 
     fine = HeteroTaperedCluster(TopologyParams(name="HeteroTaperedCluster", chunk_size=1))
@@ -106,8 +105,7 @@ def main() -> None:
         try:
             solve_hierarchical(fine, _make_input(Formulation.MILP, collective, milp_out),
                                collective, fine_chunks, prefix=f"{prefix}_milp",
-                               fine_demand=fine_demand,
-                               level_chunk=1 if no_coarsen else None)
+                               fine_demand=fine_demand)
         except Exception as e:
             print(f"MILP solve failed: {type(e).__name__}: {e}")
     if which in ("both", "lp"):
@@ -116,8 +114,7 @@ def main() -> None:
             solve_hierarchical(fine, _make_input(Formulation.LP, collective, lp_out),
                                collective, fine_chunks, prefix=prefix,
                                fine_demand=fine_demand, write_outputs=True,
-                               report=make_reporter(prefix, tag),
-                               level_chunk=1 if no_coarsen else None)
+                               report=make_reporter(prefix, tag))
         except Exception as e:
             print(f"LP solve / hierarchical reconstruction failed: {type(e).__name__}: {e}")
             traceback.print_exc()

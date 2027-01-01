@@ -37,13 +37,12 @@ clamp in get_flows_and_consumes, deliberately not applied here.
 
 Run from the repo root (needs Gurobi for the coarse solve):
     python -m teccl.examples.hierarchy_coarse_solve_rail [allgather|alltoall] [lp|milp|both] \
-        [debug] [nocoarsen]
+        [debug]
 """
 import sys
 import traceback
 
 from teccl.examples.hierarchy_pipeline import make_reporter, print_solve_summary
-from teccl.hierarchy import ring_solve
 from teccl.hierarchy.abstract import abstract, lift_demand
 from teccl.hierarchy.solve import solve_hierarchical
 from teccl.input_data import (
@@ -95,7 +94,6 @@ def main() -> None:
     coll_arg = sys.argv[1].lower() if len(sys.argv) > 1 else "allgather"
     which = sys.argv[2].lower() if len(sys.argv) > 2 else "lp"
     debug_intra = "debug" in [a.lower() for a in sys.argv[3:]]
-    no_coarsen = "nocoarsen" in [a.lower() for a in sys.argv[3:]]
     collective = Collective.ALLGATHER if coll_arg == "allgather" else Collective.ALLTOALL
     epoch_multiplier = 1
 
@@ -119,15 +117,7 @@ def main() -> None:
           f"{num_participating // len(mapping.coarse_cells)} gpus), collective={coll_arg}, "
           f"which={which}")
 
-    # The intra-cell algorithm goes in the OUTPUT NAME whenever it is not the default, so an A/B
-    # cannot silently overwrite its own baseline. Keyed off the live flag rather than off a CLI
-    # argument, so it is right however the flag was set (env var, or a caller assigning
-    # ring_solve.INTRA_ALGO) -- the failure this prevents is a ring run and a crossbar run leaving
-    # one indistinguishable set of Schedules/ and xml/ files behind.
-    algo = ring_solve.intra_algo()
-    tag = coll_arg if algo == ring_solve.ALGO_CROSSBAR else f"{coll_arg}_{algo}"
-    print(f"intra-cell algorithm: {algo}"
-          f"{'' if algo == ring_solve.ALGO_CROSSBAR else '  (outputs tagged _' + algo + ')'}")
+    tag = coll_arg
     prefix = f"coarse_rail_{tag}"
     milp_out = f"Schedules/{prefix}_milp.json"
     lp_out = f"Schedules/{prefix}_lp.json"
@@ -138,8 +128,7 @@ def main() -> None:
             solve_hierarchical(fine, _make_input(Formulation.MILP, collective, milp_out,
                                                  epoch_multiplier),
                                collective, fine_chunks, prefix=f"{prefix}_milp",
-                               fine_demand=fine_demand,
-                               level_chunk=1 if no_coarsen else None)
+                               fine_demand=fine_demand)
         except Exception as e:
             print(f"MILP solve failed: {type(e).__name__}: {e}")
             traceback.print_exc()
@@ -150,8 +139,7 @@ def main() -> None:
                                                  epoch_multiplier),
                                collective, fine_chunks, prefix=prefix,
                                fine_demand=fine_demand, write_outputs=True,
-                               report=make_reporter(prefix, tag), debug=debug_intra,
-                               level_chunk=1 if no_coarsen else None)
+                               report=make_reporter(prefix, tag), debug=debug_intra)
         except Exception as e:
             print(f"LP solve / hierarchical reconstruction failed: {type(e).__name__}: {e}")
             traceback.print_exc()

@@ -28,9 +28,8 @@ from teccl.hierarchy.abstract import HierarchyMapping, abstract
 from teccl.hierarchy.cell import Cell
 from teccl.hierarchy.lowering import Volume, _lp_volumes, lower_volumes, read_volumes
 from teccl.hierarchy.milp_routing import MilpGroup, PreservingDemand
-from teccl.input_data import Collective, TopologyParams
+from teccl.input_data import TopologyParams
 from teccl.sends import Branch, Send
-from teccl.solvers.demand import build_demand
 from teccl.topologies.dsl_topology import DslTopology
 from teccl.topologies.hetero_tapered_cluster import HeteroTaperedCluster
 
@@ -284,7 +283,7 @@ def test_partly_filled():
     group = MilpGroup(cell=0, dest_cells=(1,), identities=ids, holders={d: d[0] for d in ids},
                       columns=[0, 1], fills=[4, 2])
     solution = SimpleNamespace(
-        step_a="integral", milp_demand=PreservingDemand(tensor=[], b=4, policy="holder", groups=[group]),
+        kind="milp", milp_demand=PreservingDemand(tensor=[], b=4, policy="holder", groups=[group]),
         sends={(0, 0): [send(0, 1, (1, (2,)))], (0, 1): [send(0, 0, (1, (2,)))]})
     volumes, cut = read_volumes(solution, m, 1)
     assert cut == 1

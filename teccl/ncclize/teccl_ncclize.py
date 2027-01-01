@@ -36,30 +36,17 @@ MAX_M = 128
 # capacity this send is waiting for -- realized as remotedep/remotedeps on the send and
 # remotenotify on the remote recv.
 #
-# ON by default. The local pools are both sender-side, so neither can observe a RECEIVER-side
-# bottleneck, and that is not a corner case: on the 96-GPU dual-plane clustered allgather it left
-# 16 sends (GPUs 0-15 at coarse epoch 4) pinned an epoch early, which put 16 receivers (GPUs
-# 80-95) at 150% of their 100 GB/s ingress for a full epoch -- the schedule's own timeline says
-# 125.83 us, the run measured 155.8 us, and the fabric paid for the difference in PFC. Every one
-# of those 16 is exactly the case P4 covers: a local candidate exists but lands early, and an
-# arrival at the destination lands exactly on time.
+# The local pools are both sender-side, so neither can observe a RECEIVER-side bottleneck, and that is
+# not a corner case: on the 96-GPU dual-plane clustered allgather it left 16 sends (GPUs 0-15 at coarse
+# epoch 4) pinned an epoch early, which put 16 receivers (GPUs 80-95) at 150% of their 100 GB/s ingress
+# for a full epoch -- the schedule's own timeline says 125.83 us, the run measured 155.8 us, and the
+# fabric paid for the difference in PFC. Every one of those 16 is exactly the case P4 covers: a local
+# candidate exists but lands early, and an arrival at the destination lands exactly on time.
 #
 # The cost is that remotedep/remotedeps/remotenotify are attributes a stock MSCCL runtime does not
-# read. A runtime that ignores them behaves exactly as it did before (they add no steps and no
-# ordering the other carriers already express), so this is safe to emit by default; set
-# TECCL_REMOTE_PACING_GATES=0 to go back to local-only gates.
-REMOTE_PACING_GATES = os.environ.get('TECCL_REMOTE_PACING_GATES', '1').lower() not in (
-    '0', '', 'false', 'no', 'off')
-
-# Which local pool wins a tie between producers that land at the same instant (EXPERIMENTAL).
-# Default: the SEND pool. A send-sourced gate is discharged only
-# when its message completes, i.e. when the ACK of its last byte is back, so a GPU whose sends
-# chain one behind the other waits out an ack per link and keeps one message in flight.
-# TECCL_PACING_PREFER_RECV=1 prefers a recv landing at the same instant: it is discharged when its
-# data lands, with no ack to wait for.
-# Only ties change: the latest-landing producer still wins, since only that one pins the send.
-PACING_PREFER_RECV = os.environ.get('TECCL_PACING_PREFER_RECV', '0').lower() not in (
-    '0', '', 'false', 'no', 'off')
+# read. A runtime that ignores them behaves exactly as without them (they add no steps and no ordering
+# the other carriers already express). A MILP schedule does without them (its callers pass
+# remote_gates=False).
 
 try:                                  # sibling modules; this file runs both as a script
     from port_split import unqualify_path_key                            # noqa: E402
@@ -587,8 +574,6 @@ def _finish_before_start_gates(paced_sends, remote_gates=False):
 
     Ties prefer the SEND pool, so the recv pool is only reached for a send the uplink cannot
     pin. Either way the edge rides netdepid/netdeps and costs no XML step.
-    TECCL_PACING_PREFER_RECV=1 (PACING_PREFER_RECV) reverses the tie: a recv landing at the
-    same instant wins, so the gate opens when data lands rather than when an ACK returns.
 
     A third pool is derived only when `remote_gates` is set (EXPERIMENTAL, P4):
 
@@ -667,13 +652,12 @@ def _finish_before_start_gates(paced_sends, remote_gates=False):
         for pfin, puplink, pkey in by_src.get(csrc, ()):
             if pkey == key or pfin > cstart:
                 continue
-            cand = (pfin, 0 if PACING_PREFER_RECV else 1, 1 if puplink == cuplink else 0, pkey)
+            cand = (pfin, 1, 1 if puplink == cuplink else 0, pkey)
             if best is None or cand[:3] > best[:3]:
                 best = cand
         for arrival, rkey in arrivals.get(csrc, ()):
-            rrank = 1 if PACING_PREFER_RECV else 0
-            if arrival <= cstart and (best is None or (arrival, rrank, 0) > best[:3]):
-                best = (arrival, rrank, 0, rkey)
+            if arrival <= cstart and (best is None or (arrival, 0, 0) > best[:3]):
+                best = (arrival, 0, 0, rkey)
         if remote_gates and (best is None or best[0] < cstart):
             # No local clock pins S. Fall back to a remote arrival landing exactly at cstart
             # (anything else is not worth a notification): first a delivery into S's own
@@ -698,7 +682,7 @@ def _finish_before_start_gates(paced_sends, remote_gates=False):
                 # No continue: the stale local edge is emitted too (below). It does not pin S,
                 # but it is what still holds S back on a runtime that ignores remotedep.
         if best is not None:
-            edges.append((key, best[3], 'recv' if (best[1] == 1) == PACING_PREFER_RECV else 'send'))
+            edges.append((key, best[3], 'send' if best[1] else 'recv'))
 
     # One notification per (notifier, waiter, instant). The notifier is the producer
     # recv's GPU (rkey[1]) -- S's destination for the first-choice pool, any GPU for the
@@ -1040,8 +1024,7 @@ def parse_flows_lp(schedule, collective_name, port_qualify=None, gpu_ranks=None)
         elif flat_schedule:
             paced_sends[(step_idx, src, dst, path_key)] = (hop_epoch, hop_epoch + 1)
 
-    pacing_gates = _finish_before_start_gates(paced_sends,
-                                              remote_gates=REMOTE_PACING_GATES)
+    pacing_gates = _finish_before_start_gates(paced_sends, remote_gates=True)
 
     # Report straight off the manifest (see unpinned_sends): these sends carry at most a
     # best-effort edge from a producer that lands early, so nothing holds them to their epoch and
@@ -1051,10 +1034,7 @@ def parse_flows_lp(schedule, collective_name, port_qualify=None, gpu_ranks=None)
     early = unpinned_sends(paced_sends, pacing_gates)
     if early:
         print(f'[ncclize] pacing: {len(early)} of {len(paced_sends)} paced sends are not pinned to '
-              f'their epoch by any gate -- they will fire early [(gpu, epoch)]: {early[:8]}'
-              + ('' if REMOTE_PACING_GATES else
-                 ' (P4 remote gates are OFF; TECCL_REMOTE_PACING_GATES=1 covers the '
-                 'receiver-side-bottleneck cases)'))
+              f'their epoch by any gate -- they will fire early [(gpu, epoch)]: {early[:8]}')
     elif not paced_sends:
         print('[ncclize] pacing: no paced sends, so no gates -- every send fires as soon as its '
               'data dependency allows')
@@ -1206,7 +1186,7 @@ def parse_sends(schedule, collective_name, port_qualify=None, gpu_ranks=None, mu
 
     # Remote (P4) gates follow the legacy parser of the same format: parse_flows_lp() derives them,
     # the flat MILP path (parse_flows) never did. Kept so each format's XML is unchanged.
-    remote = REMOTE_PACING_GATES and schedule.get('0-Formulation') != 'MILP'
+    remote = schedule.get('0-Formulation') != 'MILP'
     pacing_gates = _finish_before_start_gates(paced_sends, remote_gates=remote)
     early, held = split_data_held(paced_sends, pacing_gates, send_data)
     if early:
@@ -1376,7 +1356,7 @@ def parse_reduces(schedule, collective_name, port_qualify=None, gpu_ranks=None, 
     # Each leg of a merge is a send of its own (one entry in the SEND pool, finishing at
     # epoch + span) and one arrival at the receiver, whose single merged recv is indexed under
     # every leg's mirror key (taccl_ncclize._realize_pacing_gates).
-    remote = REMOTE_PACING_GATES and schedule.get('0-Formulation') != 'MILP'
+    remote = schedule.get('0-Formulation') != 'MILP'
     pacing_gates = _finish_before_start_gates(paced_sends, remote_gates=remote)
     early, held = split_data_held(paced_sends, pacing_gates, send_data)
     if early:

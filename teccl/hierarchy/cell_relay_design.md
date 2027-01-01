@@ -5,6 +5,11 @@ Design note for the gap documented in `reconstruct._origin_diagnosis` and
 CELL, `A -> sw -> B -> sw -> C`, where `B` is a transit host that neither
 produces nor wants the data.
 
+> **Superseded in part (2027-01-01).** A level's solution is lowered by `teccl/hierarchy/lowering.py`,
+> the same way for the LP, the MILP and the closed forms. `assign_identities_*`, `_build_slots`, `_pick_ingress`,
+> `_place_downstream_legs`, `_emit_refined` and `_origin_diagnosis` are gone; `_extract_routes` stays.
+> Read the sections below on them as history.
+
 > **Status (2026-08-25).** Steps 1-4 of the sequencing below are BUILT on branch
 > `cell-relay-transit`, and the co-located transit case runs end to end:
 > `_extract_routes` keys routes by logical origin, `_place_downstream_legs`

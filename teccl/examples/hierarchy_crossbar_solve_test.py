@@ -17,13 +17,12 @@ from collections import defaultdict
 import numpy as np
 
 from teccl.hierarchy.abstract import abstract
-from teccl.hierarchy.reconstruct import IntraCellDemand, resolve_identities
-from teccl.hierarchy import crossbar_solve
+from teccl.hierarchy.lowering import lower_level
+from teccl.hierarchy.reconstruct import IntraCellDemand
 from teccl.hierarchy.crossbar_solve import (
     _Job, _to_jobs, _schedule_band, _assert_ports, _assert_deadlines, rounds_in,
     schedule_cell)
-from teccl.input_data import Collective, TopologyParams
-from teccl.solvers.demand import build_demand
+from teccl.input_data import TopologyParams
 from teccl.topologies.hetero_tapered_cluster import HeteroTaperedCluster
 
 # reuse the hand-built coarse-path helpers / fake solver from the identity-resolution test
@@ -50,7 +49,7 @@ def _hostB_resolution():
     pcp = {(B, A, 0): [_single_switch_path(B, A, T0, 1.0, k) for k in range(4)],
            (B, C, 0): [_two_switch_path(B, C, T0, T1, 1.0, k) for k in range(4, 8)]}
     solver = _fake_solver(pcp, switch_indices=[T0, T1])
-    res = resolve_identities(solver, m, fine_demand, topo)
+    res = lower_level(solver, m, fine_demand, topo)
     return topo, m, res
 
 
@@ -244,6 +243,54 @@ def test_no_schedule_longer_than_the_holders_need():
     print(f"  [2e] {len(over)} random landings: {sum(over)} rounds over the bound in total OK")
 
 
+def test_direct_where_the_finish_allows():
+    """The same uneven landing in a band that may take 28 rounds without the collective finishing later:
+    every send is direct. 26 rounds are too few for that, so it is handed over as before."""
+    from types import SimpleNamespace
+    from teccl.hierarchy.crossbar_solve import band_rounds
+    from teccl.hierarchy.problem import Subproblem
+    from teccl.hierarchy.solve import LevelContext, _CellView, _solve_bottom_cells
+
+    def passed_on(flows, dem):
+        holder = {d.identity: d.src_gpu for d in dem}
+        return sum(f.sender != holder[f.identity] for f in flows)
+
+    cell, dem = _fanouts([4, 3] * 4)
+    [band] = {f.band for f in schedule_cell(0, cell, dem)}
+    for free, rounds, direct in ((28, 28, True), (26, 26, False), (0, 25, False)):
+        flows = schedule_cell(0, cell, dem, free_rounds={band: free})
+        _check_fanout_delivery(flows, dem, cell.gpus)
+        assert rounds_in(flows) <= rounds and (passed_on(flows, dem) == 0) == direct, (
+            free, rounds_in(flows), passed_on(flows, dem))
+
+    # After the last epoch the slowest cell sets the finish. Alone, the second cell takes 18 rounds by
+    # handing over; the first needs 25, so the second sends everything itself, in 21.
+    n = 18
+    cap = [[0.0] * n for _ in range(n)]
+    cells, demands = [], []
+    for c, landings in enumerate(([4, 3] * 4, [3, 2] * 4)):
+        base, sw = 9 * c, 9 * c + 8
+        one, dem = _fanouts(landings)
+        for g in range(8):
+            cap[base + g][sw] = cap[sw][base + g] = 1.0
+        cells.append(type(one)(members=[base + g for g in range(9)], gpus=[base + g for g in range(8)],
+                               internal_switches=[sw]))
+        demands.append([IntraCellDemand(cell=c, kind=d.kind, identity=d.identity, src_gpu=base + d.src_gpu,
+                                        dst_gpus=tuple(base + g for g in d.dst_gpus), volume=1.0,
+                                        deadline_epoch=d.deadline_epoch) for d in dem])
+    parent = SimpleNamespace(capacity=cap, switch_indices=[8, 17], chunk_size=1, cells=cells)
+    ctx = LevelContext()
+    ctx.round_rate = 1.0
+    sols = _solve_bottom_cells([Subproblem(topology=_CellView(parent, c), demands=d, scale=None, depth=1,
+                                           budget_rounds=100, cell_id=i)
+                                for i, (c, d) in enumerate(zip(cells, demands))], ctx, num_epochs=1)
+    rounds = [max(band_rounds(s.flows).values()) for s in sols]
+    moved = [passed_on(s.flows, d) for s, d in zip(sols, demands)]
+    assert rounds == [25, 21] and moved[0] > 0 and moved[1] == 0, (rounds, moved)
+    print("  [2h] sends are direct wherever that does not finish later: inside an epoch, and after the "
+          "last one in every cell but the slowest OK")
+
+
 # ------------------------------------------------------------------------------------------
 def test_overfull_band_is_spread():
     """The MoE combine shape: GPU 0 holds most of the host's data and hands it to its neighbours
@@ -362,6 +409,7 @@ def main():
     test_passed_on_chunk_waits_for_multi_round_arrival()
     test_only_the_excess_is_passed_on()
     test_no_schedule_longer_than_the_holders_need()
+    test_direct_where_the_finish_allows()
     test_overfull_band_is_spread()
     test_network_epoch_bound()
     test_schedule_cell_hostB_combined()

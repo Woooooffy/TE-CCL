@@ -3,9 +3,9 @@ The hierarchical solver's entry point, and the recursion underneath it.
 
 `solve_hierarchical(topology, ...)` is the whole pipeline: build the demand, solve the levels, stitch
 the result into one flat schedule on the fine topology. Before this existed, every driver open-coded
-`abstract -> coarsify_demand -> set_level_chunk -> solve -> resolve_identities -> schedule_cell ->
-stitch`, and the "second level" was a direct call to the crossbar scheduler rather than a call to
-anything recursive -- so a third level was not a configuration, it was a rewrite.
+`abstract -> coarsify_demand -> set_level_chunk -> solve -> lower -> schedule_cell -> stitch`,
+and the "second level" was a direct call to the crossbar scheduler rather than a call to anything
+recursive -- so a third level was not a configuration, it was a rewrite.
 
 THE BASE CASE IS "A LEVEL THAT DECLARES NO SUB-CELLS", not "a single node". A level whose nodes are
 real endpoints has nothing left to collapse, so it is solved rather than decomposed. Everything else
@@ -30,8 +30,8 @@ ONE PASS THROUGH A LEVEL, in order, and each step's output is the next one's inp
     solve_flat        this level's routing, by whichever solver the table picked; a real
                       formulation is reached through the same entry as the user's solve
                       (scheduler.solve_on_topology), so a level is a recursive call to the solver
-    step A            which identity rode which piece (reconstruct.assign_identities_*)
-    step B            integerize + emit -> THE NEXT LEVEL'S PROBLEM (build_child_problems)
+    lower_level       which chunks ride which send, and on which GPUs (teccl/hierarchy/lowering.py)
+                      -> THE NEXT LEVEL'S PROBLEM
     derive_grid       this level's m: how many of the child's rounds fit in one of my epochs
     assign_bands      split the child's demands by band (teccl.hierarchy.bands)
     recurse           one solve_level per (cell, band)
@@ -50,7 +50,6 @@ than the outer one, and where that premise holds the deadline is met with 6-25x 
 """
 import copy
 import logging
-import os
 from collections import defaultdict
 from dataclasses import replace
 from typing import Callable, Dict, List, NamedTuple, Optional, Sequence, Tuple
@@ -60,15 +59,12 @@ from teccl.hierarchy.abstract import abstract, classify_identities, lift_demand
 from teccl.hierarchy.bands import PROLOGUE_BAND, assign_bands, release_of, spread_over_bands
 from teccl.hierarchy.crossbar_solve import IntraFlow, band_rounds
 from teccl.hierarchy.problem import CoarseSolution, LevelDemand, LevelSolution, Subproblem
-from teccl.hierarchy.lowering import lower_volumes, read_volumes
-from teccl.hierarchy.reconstruct import (IdentityResolution, IntraCellDemand,
-                                         assign_identities_free, assign_identities_preserving,
-                                         build_child_problems, identity_sets, resolve_max_denom,
-                                         snap_tolerance)
+from teccl.hierarchy.lowering import lower_level
+from teccl.hierarchy.reconstruct import IdentityResolution, IntraCellDemand, identity_sets
 from teccl.hierarchy.scale import ChunkScale
 from teccl.hierarchy.flat_schedule import build_flat_schedule
-from teccl.hierarchy.flatten import (assert_bands_fit, bands_over, cell_port_cap, derive_grid, rebase,
-                                     round_rate)
+from teccl.hierarchy.flatten import (aligned_band, assert_bands_fit, bands_over, cell_port_cap,
+                                     derive_grid, rebase, round_rate)
 from teccl.hierarchy.subtopology import induce
 from teccl.input_data import Formulation
 from teccl.solvers.demand import build_demand
@@ -91,17 +87,13 @@ class LevelContext:
     """
 
     def __init__(self, user_input=None, solve_flat_hook=None, debug: bool = False,
-                 max_depth: int = 8, root_level_chunk: Optional[int] = None,
-                 name: Optional[str] = None) -> None:
+                 max_depth: int = 8, name: Optional[str] = None) -> None:
         self.user_input = user_input
         # What the user asked for (Demand.name): every level's schedule and log carry it.
         self.name = name
         self.solve_flat_hook = solve_flat_hook
         self.debug = debug
         self.max_depth = max_depth
-        # Force the root level's chunk unit `g` instead of taking the GCD of its coarse demands.
-        # Only a driver reproducing pre-coarsening behaviour should set it (the `nocoarsen` flag).
-        self.root_level_chunk = root_level_chunk
         self.root_g = 1
         # Every level's chunk unit, in solve order: depth, cell, formulation, policy, the unit
         # (identities per chunk), its rounding, and the padding (empty identity slots) it costs.
@@ -146,12 +138,8 @@ def _memo_key(problem: Subproblem) -> Tuple:
                           round(d.volume, 9), d.deadline_epoch - problem.band,
                           release_of(d) - problem.band)
                          for d in problem.demands))
-    # The base-case ALGORITHM is part of the fingerprint. The same cell with the same demands has a
-    # different schedule under the crossbar row than under the ring row, so a key without it would
-    # serve one row's flows to the other -- which is exactly what an in-process A/B does (solve
-    # once, flip `ring_solve.INTRA_ALGO`, solve again).
     return (cap, tuple(sorted(topo.switch_indices)), shape, problem.band, problem.cell_id,
-            ring_solve.intra_algo())
+            tuple(sorted(problem.free_rounds.items())))
 
 
 # ------------------------------------------------------------------------------------------------
@@ -163,15 +151,15 @@ class _MemoRow(NamedTuple):
     A row owns BOTH halves of what a memoized level owes, because they are the same solver seen from
     the two dispatch points and must never disagree about which shape they claim:
 
-        routing        this level's own piece + epoch decision, for step A (`solve_flat` / `_lower`)
+        routing        this level's own piece + epoch decision             (`_closed_form_level`)
         schedule_cell  the fine schedule for a BOTTOM cell's interior      (`_solve_base`)
 
     Rows are peers. Neither is "the general one" and neither is restricted to a particular depth: a
     row is picked purely by the shape of the graph in front of it, at whichever dispatch point asks.
     Where the lowering half cannot yet express what a row routed -- a hop over a direct cell-to-cell
     coarse link, or a delivery that has to be relayed onward by an intermediate cell -- that is a
-    general limitation of the piece/slot machinery (deliberately deferred, see
-    `reconstruct._build_slots` and `bands.band_of`), and it raises the same way whichever row
+    general limitation of the lowering (see `lowering._check_switched` and `bands.band_of`), and it
+    raises the same way whichever row
     produced the routing.
     """
     name: str
@@ -185,12 +173,10 @@ class _MemoRow(NamedTuple):
     per_link: bool = False
 
 
-# ORDER IS SIGNIFICANT, and only for one case: with the algorithm flag set, `should_use_ring` claims
-# a single-switch CELL that `is_crossbar` would claim too, so ring is tested first and the flag can
-# take effect. Otherwise only the ring and mesh predicates overlap, on three GPUs linked pairwise both
-# ways: those stay with the ring row.
+# Only the ring and mesh predicates overlap, on three GPUs linked pairwise both ways: those stay with the
+# ring row, which is tested first.
 _MEMOIZED_ROWS: Tuple[_MemoRow, ...] = (
-    _MemoRow("ring", ring_solve.should_use_ring, ring_solve.ring_routing,
+    _MemoRow("ring", lambda topo, cell_fabric=False: ring_solve.is_ring(topo), ring_solve.ring_routing,
              ring_solve.schedule_cell),
     _MemoRow("crossbar", lambda topo, cell_fabric=False: crossbar_solve.is_crossbar(topo),
              crossbar_solve.crossbar_routing, crossbar_solve.schedule_cell, direct_only=True),
@@ -304,7 +290,7 @@ def _closed_form_level(problem: Subproblem, ctx: LevelContext, coarse, mapping, 
             print(f"{where}: solving it, direct sends need {used} epochs and the bound is {bound}")
             return None
     return CoarseSolution(per_chunk_flow_paths=None, topology=coarse, epoch_duration=epoch,
-                          step_a="closed_form", routed=(carried, targets))
+                          kind="closed_form", routed=(carried, targets))
 
 
 def level_epoch_duration(topo, ctx: LevelContext, depth: int) -> float:
@@ -361,8 +347,7 @@ def solve_flat(problem: Subproblem, ctx: LevelContext,
 
     `quantized` is the level's demand already in the level's own chunk unit (quantize).
 
-    Returns a `CoarseSolution` whatever ran, so the lowering half never learns which solver it was
-    -- only whether the solver kept chunk identity, which decides the step-A variant.
+    Returns a `CoarseSolution` whatever ran.
     """
     topo = problem.topology
     if ctx.solve_flat_hook is not None:
@@ -434,8 +419,7 @@ def level_chunk_policy(ctx: LevelContext, depth: int, milp: bool) -> ChunkPolicy
 
     The user's InstanceParams.level_chunking at this depth when set. Otherwise, as always: MILP:
     the user's milp_chunking at this depth. LP (and a closed-form row): the gcd of the level's
-    (cell, destination cell) volumes -- the coarsest unit keeping every demand whole -- unless a
-    driver reproducing pre-coarsening behaviour forced the root's unit (`level_chunk`).
+    (cell, destination cell) volumes -- the coarsest unit keeping every demand whole.
     """
     from teccl.input_data import resolve_level_chunking
 
@@ -445,8 +429,6 @@ def level_chunk_policy(ctx: LevelContext, depth: int, milp: bool) -> ChunkPolicy
         return ChunkPolicy.from_json(raw)
     if milp:
         return ChunkPolicy(level_milp_chunking(ctx, depth))
-    if depth == 0 and ctx.root_level_chunk is not None:
-        return ChunkPolicy(int(ctx.root_level_chunk))
     return ChunkPolicy("cell")
 
 
@@ -494,7 +476,7 @@ def gurobi_level_solver(problem: Subproblem, ctx: LevelContext, mapping,
         from teccl.hierarchy.milp_routing import level_sends
         best.get_schedule()
         return CoarseSolution(per_chunk_flow_paths=None, topology=best.topology,
-                              epoch_duration=best.epoch_duration, step_a="integral",
+                              epoch_duration=best.epoch_duration, kind="milp",
                               sends=level_sends(best, quantized.milp_demand),
                               milp_demand=quantized.milp_demand)
     # Carry the solver's own numeric tolerance forward: it is what the lowering half sizes its
@@ -502,7 +484,7 @@ def gurobi_level_solver(problem: Subproblem, ctx: LevelContext, mapping,
     # a level solved under a tightened feasibility_tol gets a correspondingly tighter grid check.
     # max_denom rides the same path, for the same reason -- see InstanceParams.max_denom.
     return CoarseSolution(per_chunk_flow_paths=best.per_chunk_flow_paths, topology=best.topology,
-                          epoch_duration=best.epoch_duration, step_a="free",
+                          epoch_duration=best.epoch_duration, kind="lp",
                           feasibility_tol=ui.gurobi.feasibility_tol,
                           max_denom=ui.instance.max_denom)
 
@@ -579,7 +561,8 @@ def _solve_base(problem: Subproblem, ctx: LevelContext) -> LevelSolution:
     flows = row.schedule_cell(problem.cell_id, cell, problem.demands,
                               switch_copy=cell_switch_copy(ctx, problem), debug=ctx.debug,
                               subdivision=_subdivision_of(problem.scale),
-                              topology=problem.topology, port_cap=port_cap)
+                              topology=problem.topology, port_cap=port_cap,
+                              free_rounds=problem.free_rounds)
     ctx.memo[key] = flows
     return LevelSolution(flows=flows, scale=problem.scale)
 
@@ -589,18 +572,39 @@ def _solve_base(problem: Subproblem, ctx: LevelContext) -> LevelSolution:
 _BAND_FILLS = (1.0, 0.95, 0.9, 0.8, 0.7)
 
 
-def _solve_cell_in_budget(child: Subproblem, ctx: LevelContext, num_epochs: int) -> LevelSolution:
+def _solve_bottom_cells(cells: Sequence[Subproblem], ctx: LevelContext, num_epochs: int
+                        ) -> List[LevelSolution]:
+    """Solve a level's bottom cells, each delivery with as few hops as the finish allows.
+
+    A band under a network epoch may take the whole epoch (`budget_rounds`): ending earlier brings
+    nothing forward. The work before the first epoch and after the last one is part of the finish, and
+    there the slowest cell sets the length. So every cell is first solved with those two as short as
+    it can make them, then again with the slowest cell's rounds free to all."""
+    done = [_solve_cell_in_budget(
+                replace(c, free_rounds={b: c.budget_rounds for b in range(num_epochs)}), ctx, num_epochs)
+            for c in cells]
+    ends: Dict[int, int] = defaultdict(int)
+    for _child, sol in done:
+        for (_cell, band), rounds in band_rounds(sol.flows).items():
+            if not aligned_band(band, num_epochs):
+                ends[band] = max(ends[band], rounds)
+    return [solve_level(replace(child, free_rounds={**child.free_rounds, **ends}), ctx)
+            for child, _sol in done]
+
+
+def _solve_cell_in_budget(child: Subproblem, ctx: LevelContext, num_epochs: int
+                          ) -> Tuple[Subproblem, LevelSolution]:
     """Solve a bottom cell, and if some band under a network epoch needs more rounds than the epoch
     holds (`budget_rounds`), again with the overflow moved to bands that have room
     (bands.spread_over_bands). Work runs as early as it is ready (bands.band_of) whenever that fits,
     so nothing changes for a cell that never overruns. If no attempt fits, the first is returned and
-    the caller's assert_bands_fit reports it."""
+    the caller's assert_bands_fit reports it. Returns the problem solved, too: its demands moved."""
     def fits(sol: LevelSolution) -> bool:
         return not bands_over(sol.flows, child.budget_rounds, num_epochs)
 
     first = solve_level(child, ctx)
     if fits(first):
-        return first
+        return child, first
     cell = child.topology.cell
     port_cap = (cell_port_cap(child.topology, cell, ctx.round_rate)
                 if ctx.round_rate is not None else 1.0)
@@ -609,15 +613,16 @@ def _solve_cell_in_budget(child: Subproblem, ctx: LevelContext, num_epochs: int)
         moved = spread_over_bands(child.demands, fill * child.budget_rounds * port_cap, num_epochs,
                                   subdivision=_subdivision_of(child.scale),
                                   switch_copy=cell_switch_copy(ctx, child), per_link=per_link)
-        sol = solve_level(replace(child, demands=moved), ctx)
+        spread = replace(child, demands=moved)
+        sol = solve_level(spread, ctx)
         if fits(sol):
             before = max(r for _c, _b, r in bands_over(first.flows, child.budget_rounds, num_epochs))
             early = band_rounds(sol.flows).get((child.cell_id, PROLOGUE_BAND), 0)
             print(f"[hierarchy] cell {child.cell_id}: work ready in one band needed {before} rounds "
                   f"and an epoch holds {child.budget_rounds}; spread over the bands with room (fill "
                   f"{fill:g}, {early} rounds before the first network send)")
-            return sol
-    return first
+            return spread, sol
+    return child, first
 
 
 def _solve_recursive(problem: Subproblem, ctx: LevelContext) -> LevelSolution:
@@ -675,13 +680,12 @@ def _solve_recursive(problem: Subproblem, ctx: LevelContext) -> LevelSolution:
                    depth=problem.depth, band=problem.band, cell_id=problem.cell_id),
         ctx, mapping=mapping, quantized=quantized)
 
-    res = _lower(solution, problem, coarse, mapping, fine_tensor, g, level_demand,
-                 padded=quantized.padding > 0)
+    res = lower_level(solution, mapping, fine_tensor, topo, unit=g, scale=problem.scale,
+                      relabel=level_demand.relabel if level_demand is not None else None)
     if solution.integral and res.subdivision != 1:
         raise AssertionError(
-            f"an integral level ({solution.step_a}) refined by Q={res.subdivision}; it should "
-            f"spend nothing from the refinement budget. Its assignments carried fractional "
-            f"volumes, which means the routing step split a chunk.")
+            f"an integral level ({solution.kind}) refined by Q={res.subdivision}; it should "
+            f"spend nothing from the refinement budget.")
 
     # THIS LEVEL's grid. `m` does two jobs, for two different audiences: here it is the BOUND every
     # band folded into this level must respect, and on the returned LevelSolution it is the STRIDE
@@ -696,6 +700,7 @@ def _solve_recursive(problem: Subproblem, ctx: LevelContext) -> LevelSolution:
         by_cell[d.cell].append(d)
 
     num_epochs = max((p.epoch for p in res.pieces), default=-1) + 1
+    bottom: List[Subproblem] = []
     for cid in sorted(mapping.coarse_cells):
         cell = mapping.coarse_cells[cid]
         demands = by_cell.get(cid, [])
@@ -705,12 +710,9 @@ def _solve_recursive(problem: Subproblem, ctx: LevelContext) -> LevelSolution:
             # No further structure declared: the cell IS the bottom, so hand it the whole band set
             # at once. Splitting here would change the crossbar solver's dedup,
             # which need the cell's demands all at once (see teccl/hierarchy/bands.py).
-            child = Subproblem(topology=_CellView(topo, cell), demands=demands,
-                               scale=res.scale, depth=problem.depth + 1, band=problem.band,
-                               budget_rounds=m, cell_id=cid)
-            sol = _solve_cell_in_budget(child, ctx, num_epochs)
-            flows += sol.flows
-            net_scale = _max_refined(net_scale, sol.scale)
+            bottom.append(Subproblem(topology=_CellView(topo, cell), demands=demands,
+                                     scale=res.scale, depth=problem.depth + 1, band=problem.band,
+                                     budget_rounds=m, cell_id=cid))
             continue
 
         # A genuinely nested cell: one independent sub-problem per band, because a child level's
@@ -722,6 +724,9 @@ def _solve_recursive(problem: Subproblem, ctx: LevelContext) -> LevelSolution:
             sol = solve_level(child, ctx)
             flows += rebase(sol, cid, band, sub_topology=sub_topo)
             net_scale = _max_refined(net_scale, sol.scale)
+    for sol in _solve_bottom_cells(bottom, ctx, num_epochs):
+        flows += sol.flows
+        net_scale = _max_refined(net_scale, sol.scale)
 
     # The feasibility certificate, applied AT EVERY LEVEL rather than only at the root. It is what
     # makes this level's `m` a legitimate stride for its caller: a band that overruns its epoch
@@ -732,55 +737,6 @@ def _solve_recursive(problem: Subproblem, ctx: LevelContext) -> LevelSolution:
     return LevelSolution(flows=flows, pieces=res.pieces, scale=net_scale,
                          resolution=res, epoch_duration=solution.epoch_duration,
                          delta=delta, rounds_per_epoch=m)
-
-
-def unified_lowering() -> bool:
-    """Whether levels are lowered by teccl/hierarchy/lowering.py (TECCL_LOWERING=new) or by the three
-    paths it is to replace (the default until the comparison is done)."""
-    return os.environ.get("TECCL_LOWERING", "old") == "new"
-
-
-def _lower(solution: CoarseSolution, problem: Subproblem, coarse, mapping, fine_tensor,
-           g: int, level_demand, padded: bool = False) -> IdentityResolution:
-    """Steps A and B for this level: recover identity, then build the child problems.
-
-    Which step-A variant runs is the ONLY thing that depends on which solver produced the routing,
-    and it is decided by `solution.step_a` rather than by the solver's type -- so a new level
-    solver plugs in by answering that one question and nothing else here changes.
-
-    `level_demand` is None at the ROOT and carries the two translations every level below needs:
-    `relabel` (tensor coordinate -> global identity) and `holders` (identity -> the node holding it
-    here). At the root both are the identity map -- axis 0 IS the source GPU and the chunk axis IS
-    its chunk index -- so passing None keeps the original `identity[0]` behaviour exactly, which is
-    what makes the two-level path byte-identical.
-    """
-    relabel = level_demand.relabel if level_demand is not None else None
-    holder = level_demand.holders if level_demand is not None else None
-    if unified_lowering():
-        volumes, cut = read_volumes(solution, mapping, g)
-        return lower_volumes(volumes, cut, mapping, fine_tensor, problem.topology,
-                             solution.epoch_duration, scale=problem.scale, relabel=relabel,
-                             slack=(g - 1) * cut)
-    if solution.step_a == "integral":
-        from teccl.hierarchy.milp_routing import lower_integral
-        return lower_integral(solution.sends, solution.milp_demand, mapping, fine_tensor,
-                              problem.topology, solution.epoch_duration, scale=problem.scale,
-                              relabel=relabel, holder_of=holder)
-    if solution.step_a == "free":
-        assignments, targets, epoch = assign_identities_free(
-            solution, mapping, fine_tensor, problem.topology, level_chunk=g,
-            relabel=relabel, holder_of=holder, padded=padded)
-    else:
-        # A closed-form row routed each identity itself (_closed_form_level): nothing to recover.
-        carried, targets = solution.routed
-        assignments = assign_identities_preserving(
-            carried, holder or {}, targets, mapping, problem.topology, solution.epoch_duration)
-        epoch = solution.epoch_duration
-
-    return build_child_problems(assignments, targets, mapping, fine_tensor, problem.topology,
-                                epoch, scale=problem.scale, relabel=relabel,
-                                snap_tol=snap_tolerance(solution),
-                                max_denom=resolve_max_denom(solution))
 
 
 # ------------------------------------------------------------------------------------------------
@@ -896,8 +852,7 @@ def write_side_outputs(res: IdentityResolution, flows: Sequence[IntraFlow], pref
 def solve_hierarchical(topology: Topology, user_input, collective, num_chunks: int,
                        prefix: str = "hierarchical", fine_demand=None,
                        solve_flat_hook=None, debug: bool = False,
-                       report=None, level_chunk: Optional[int] = None,
-                       write_outputs: bool = False,
+                       report=None, write_outputs: bool = False,
                        left_shift: bool = False, layout=None) -> Tuple[Dict, LevelSolution]:
     """Solve `topology` hierarchically and return `(flat schedule dict, LevelSolution)`.
 
@@ -932,7 +887,7 @@ def solve_hierarchical(topology: Topology, user_input, collective, num_chunks: i
     name = getattr(collective, "name", str(collective)).lower()
     ctx = LevelContext(user_input=user_input, name=name,
                        solve_flat_hook=solve_flat_hook or gurobi_level_solver,
-                       debug=debug, root_level_chunk=level_chunk)
+                       debug=debug)
 
     root = Subproblem(
         topology=topology, demands=[],

@@ -473,7 +473,6 @@ class TECCLSolver(object):
             awareness. The side artifacts (coarse schedule, identities, intra) land next to it
             under Schedules/ so a bad run can be diagnosed without re-solving.
         """
-        from teccl.hierarchy import ring_solve
         from teccl.hierarchy.solve import solve_hierarchical, write_side_outputs
 
         user_input = self.user_input
@@ -481,19 +480,8 @@ class TECCLSolver(object):
         topology = self.topology_obj
         self._require_hierarchy()
 
-        if instance.intra_algo:
-            # Read through ring_solve.intra_algo() everywhere, so assigning the module global is
-            # how a caller selects the base-case algorithm. Validate it here rather than letting
-            # it raise from inside the recursion, several levels deep.
-            ring_solve.INTRA_ALGO = instance.intra_algo
-        algo = ring_solve.intra_algo()
-
         prefix = instance.hierarchy_prefix or \
             f"{user_input.topology.name}_{self.demand.name}"
-        if algo != ring_solve.ALGO_CROSSBAR:
-            # Tag the non-default algorithm into the artifact names so an A/B cannot silently
-            # overwrite its own baseline.
-            prefix = f"{prefix}_{algo}"
 
         level_input = copy.deepcopy(user_input)
         # Levels are flat solves; without this the root level would recurse into this method again.
@@ -510,7 +498,7 @@ class TECCLSolver(object):
         info, solution = solve_hierarchical(
             topology, level_input, self.demand.name, instance.num_chunks,
             fine_demand=self.demand.tensor,
-            prefix=prefix, debug=instance.debug, level_chunk=instance.level_chunk,
+            prefix=prefix, debug=instance.debug,
             left_shift=instance.left_shift, layout=self.demand.layout)
         subdivision = solution.resolution.subdivision if solution.resolution is not None else 1
         if self.demand.units is not None:
@@ -585,7 +573,7 @@ class TECCLSolver(object):
             best_epochs = min(epoch_result_schedule_solver.keys())
             solver = epoch_result_schedule_solver[best_epochs]["solver"]
             # Expose the solved formulation (per_chunk_flow_paths populated) for hierarchical
-            # post-processing, e.g. teccl.hierarchy.reconstruct.resolve_identities.
+            # post-processing (teccl.hierarchy.solve.gurobi_level_solver).
             self.best_solver = solver
             if user_input.instance.schedule_output_file == "":
                 output_file = f'{user_input.topology.name}_{solver.num_nodes}-nodes_{solver.num_chunks}-chunks_{user_input.topology.chunk_size}-chunksize_{solver.solver_name}_{timestamp}.json'

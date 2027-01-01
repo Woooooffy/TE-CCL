@@ -6,22 +6,13 @@ teccl/ncclize/pacing_gates_test.py) so that what it reports is exactly what that
 cannot pin: P2 (one of the GPU's own paced sends completing at k) and P3 (a paced delivery
 arriving at the sending GPU at k). Both pools are per GPU, not per uplink.
 
-The function is extracted by AST rather than imported, so these run in a bare env: the
-hierarchy package pulls in numpy and gurobipy at import time for everything else.
-
 Run from the repo root:
-    python teccl/hierarchy/pacing_check_test.py
+    python -m teccl.hierarchy.pacing_check_test
 """
-import ast, types
-from collections import defaultdict
-from typing import Dict, Tuple, Optional, List
+import types
 
-src = open('teccl/hierarchy/flat_schedule.py').read()
-fn = next(n for n in ast.parse(src).body
-          if isinstance(n, ast.FunctionDef) and n.name == 'check_network_pacing')
-ns = dict(defaultdict=defaultdict, Dict=Dict, Tuple=Tuple, Optional=Optional, List=List)
-exec(compile(ast.Module(body=[fn], type_ignores=[]), '<fn>', 'exec'), ns)
-check = ns['check_network_pacing']
+from teccl.hierarchy.flat_schedule import check_network_pacing as check
+
 
 def P(sender, receiver, via, epoch, volume, rate):
     """A one-branch network send of `volume` at `rate`, i.e. held for volume / rate epochs."""

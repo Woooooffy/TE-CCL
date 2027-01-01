@@ -1,7 +1,8 @@
 """
-Gurobi-free structural test for LP hierarchical IDENTITY RESOLUTION (teccl.hierarchy.reconstruct).
+Gurobi-free structural test for lowering an LP level (teccl.hierarchy.lowering): which chunks ride the
+LP's volumes, and on which GPUs.
 
-Identity resolution is driven entirely by the demand shape, so it needs no solver: we feed it a
+The lowering is driven entirely by the demand shape, so it needs no solver: we feed it a
 HAND-BUILT coarse flow decomposition (the same per_chunk_flow_paths structure the solved
 LPFormulation exposes) plus a fine demand array, and check the assignment + emitted intra-cell
 demands against hand-derived oracles. Covers:
@@ -14,9 +15,8 @@ demands against hand-derived oracles. Covers:
   3. Zero-relay symmetric case: every GPU is a gateway (uplinks == GPUs) -> no egress_stage.
   4. AllToAll ingress target is a SINGLE GPU (vs all-of-cell for AllGather).
   5. REPLAY: reconstruct the exact per_chunk_flow_paths from the real solved
-     Schedules/coarse_hetero_allgather_lp.json and run the resolver end-to-end (this is the input
-     that crashed with the single-sort bug; it exercises the C->T1 multi-GPU boundary and
-     two-switch relay paths that the synthetic fixtures only partially cover).
+     Schedules/coarse_hetero_allgather_lp.json and run the lowering end-to-end (it exercises the
+     C->T1 multi-GPU boundary and two-switch relay paths that the synthetic fixtures only partially cover).
   6. LEXICOGRAPHIC objective: when landing an identity on its target would cost a NATIVE egress,
      the native egress wins. The two relays are not interchangeable (egress is hard and upstream of
      the network hop, ingress is soft and downstream), so this ordering must be strict rather than
@@ -30,9 +30,9 @@ demands against hand-derived oracles. Covers:
      partition it, and the ChunkScale conserves the per-GPU payload.
  10. CELL RELAY (host transit) on BridgedIslandsCluster, where A -> C has no route but
      A -> T0 -> B -> T1 -> C: both legs of one delivery carry the SAME sub-chunk identity, the
-     co-located variant emits ZERO transit relays, the split variant fails loud with the §6
-     forwarding-dwell message, a non-co-located forward gets the right release/deadline pair, a
-     saturated bridge is refused rather than oversubscribed, and a cyclic route is rejected.
+     co-located variant emits ZERO transit relays, the split variant fails loud, and a cyclic
+     route is rejected. (Release and deadline of a relayed forward, and a landing chosen for room to
+     forward: teccl.hierarchy.lowering_test [7].)
 
 Run from the repo root (in the teccl env):
     python -m teccl.examples.hierarchy_identity_resolution_test
@@ -42,20 +42,15 @@ import json
 import os
 import re
 from collections import defaultdict
-from dataclasses import replace
-from fractions import Fraction
 from types import SimpleNamespace
 
 import numpy as np
 
 from teccl.hierarchy.abstract import abstract, coarsify_demand, level_chunk_units
 from teccl.hierarchy.cell import Cell
-from teccl.hierarchy.reconstruct import (HierarchyMapping, _Assignment, _bridging_gpus,
-                                          _CoarsePiece, _CoarseRoute, _emit_refined,
-                                          _pick_ingress, _place_downstream_legs, _validate_route,
-                                          identity_sets, resolve_identities)
-from teccl.hierarchy.bands import PROLOGUE_BAND, assign_bands, release_of
-from teccl.hierarchy.scale import ChunkScale
+from teccl.hierarchy.lowering import lower_level
+from teccl.hierarchy.reconstruct import (HierarchyMapping, _CoarsePiece, _CoarseRoute,
+                                          _validate_route, identity_sets)
 from teccl.topologies.bridged_islands_cluster import (BridgedIslandsCluster,
                                                       BridgedIslandsSplitCluster)
 from teccl.input_data import Collective, TopologyParams
@@ -63,20 +58,21 @@ from teccl.solvers.demand import build_demand
 from teccl.topologies.hetero_tapered_cluster import HeteroTaperedCluster
 
 
-
 def _cells(p, m):
     """(source cell, destination cell) of an LP piece -- a one-branch send in fine GPU ids."""
     (b,) = p.fanout
     return m.fine_to_coarse[p.sender], m.fine_to_coarse[b.receiver]
 
+
 def _fake_solver(per_chunk_flow_paths, switch_indices, epoch_duration=0.02):
-    """Minimal stand-in for a solved LPFormulation: resolve_identities reads
+    """Minimal stand-in for an LP level's CoarseSolution: lower_level reads .kind,
     .per_chunk_flow_paths, .topology.switch_indices and .epoch_duration.
 
     epoch_duration is load-bearing, not decoration: it converts a fine link's bandwidth into the
     volume that link can absorb in one coarse epoch, which is what bounds the ingress gateway
     choice. 0.02 s matches the hetero coarse solve (1 GB chunk over its 50 GB/s slowest uplink)."""
     return SimpleNamespace(
+        kind="lp",
         per_chunk_flow_paths=per_chunk_flow_paths,
         topology=SimpleNamespace(switch_indices=switch_indices),
         epoch_duration=epoch_duration,
@@ -141,7 +137,7 @@ def test_hostB_forced_relay():
     pcp = {(B, A, 0): [_single_switch_path(B, A, T0, 1.0, k) for k in range(4)],
            (B, C, 0): [_two_switch_path(B, C, T0, T1, 1.0, k) for k in range(4, 8)]}
     solver = _fake_solver(pcp, switch_indices=[T0, T1])
-    res = resolve_identities(solver, m, fine_demand, topo)
+    res = lower_level(solver, m, fine_demand, topo)
 
     # egress_stage: exactly the 3 non-gateway identities, native gpu -> g4, coalesced (one each
     # even though each feeds both A and C).
@@ -224,7 +220,7 @@ def test_zero_relay_symmetric():
     # both units cross on the shared coarse link (0 -> switch2 -> 1); each gpu owns half.
     pcp = {(0, 1, 0): [_single_switch_path(0, 1, 2, 1.0, 0), _single_switch_path(0, 1, 2, 1.0, 1)]}
     solver = _fake_solver(pcp, switch_indices=[2])
-    res = resolve_identities(solver, mapping, fine_demand, fine_topo)
+    res = lower_level(solver, mapping, fine_demand, fine_topo)
     egress = [d for d in res.intra_demands if d.kind == "egress_stage"]
     assert egress == [], egress   # identity native to its own gateway -> zero relay
     # each identity delivered exactly once, on its native gateway
@@ -251,7 +247,7 @@ def test_alltoall_single_target():
 
     pcp = {(0, 1, 0): [_single_switch_path(0, 1, 2, 1.0, k) for k in range(4)]}
     solver = _fake_solver(pcp, switch_indices=[2])
-    res = resolve_identities(solver, mapping, fine_demand, fine_topo)
+    res = lower_level(solver, mapping, fine_demand, fine_topo)
     for dem in res.intra_demands:
         if dem.kind == "ingress_distribution":
             assert len(dem.dst_gpus) == 1, dem       # single-GPU scatter target
@@ -264,7 +260,7 @@ _SEG_RE = re.compile(
 
 def _replay_per_chunk_flow_paths(schedule_json: dict):
     """Invert a solved schedule's '8-Chunk paths' back into the per_chunk_flow_paths structure
-    resolve_identities consumes. Each grouped segment 'U->V volume X epoch K via switches S1->S2'
+    lower_level consumes. Each grouped segment 'U->V volume X epoch K via switches S1->S2'
     expands to the raw hops U->S1, S1->S2, S2->V (emitted DEST-first, as dig_to_source does)."""
     key_re = re.compile(r"Demand at (\d+) for chunk (\d+) from (\d+) met by epoch \d+")
     pcp = defaultdict(list)
@@ -310,8 +306,8 @@ def test_replay_real_allgather_json():
     # the same way the driver does instead of assuming 1 -- assuming it made this replay fail the
     # moment coarsening was turned on, since the coarse volumes then no longer count identities.
     level_chunk = level_chunk_units(coarsify_demand(fine_demand, m))
-    res = resolve_identities(solver, m, fine_demand, topo,
-                             level_chunk=level_chunk)      # must not raise (was the crash)
+    res = lower_level(solver, m, fine_demand, topo,
+                             unit=level_chunk)
 
     q = res.subdivision
     assert q >= 1 and res.scale is not None, (q, res.scale)
@@ -441,7 +437,7 @@ def test_lexicographic_egress_dominates():
     fine_demand[1][2][0] = 1          # native gpu1 (swB) -> wanted by gpu2 (swA)
     pcp = {(0, 1, 0): [_single_switch_path(0, 1, 2, 1.0, 0),      # via swA: gpu0 -> gpu2
                        _single_switch_path(0, 1, 3, 1.0, 0)]}     # via swB: gpu1 -> gpu3
-    res = resolve_identities(_fake_solver(pcp, switch_indices=[2, 3]),
+    res = lower_level(_fake_solver(pcp, switch_indices=[2, 3]),
                              mapping, fine_demand, fine_topo)
     egress = [d for d in res.intra_demands if d.kind == "egress_stage"]
     assert egress == [], f"native egress was sacrificed to save an ingress relay: {egress}"
@@ -466,7 +462,7 @@ def test_ingress_prefers_target():
     fine_demand[0][2][0] = 1          # (0,0) wanted by gpu2
     fine_demand[0][3][1] = 1          # (0,1) wanted by gpu3
     pcp = {(0, 1, 0): [_single_switch_path(0, 1, 2, 1.0, k) for k in range(2)]}
-    res = resolve_identities(_fake_solver(pcp, switch_indices=[2]),
+    res = lower_level(_fake_solver(pcp, switch_indices=[2]),
                              mapping, fine_demand, fine_topo)
     landing = {p.identity: p.fanout[0].receiver for p in res.pieces}
     for identity, h in landing.items():
@@ -520,12 +516,12 @@ def test_level_chunk_unit_invariance():
                        for d in res.intra_demands),
                 res.subdivision, res.scale)
 
-    base = fingerprint(resolve_identities(_fake_solver(pcp, switches, epoch_duration=ep), m, fine_demand, topo))
+    base = fingerprint(lower_level(_fake_solver(pcp, switches, epoch_duration=ep), m, fine_demand, topo))
     for g in (2, 4, 8):
         rescaled = {k: [[(s, i, j, c, v / g, e) for (s, i, j, c, v, e) in path] for path in paths]
                     for k, paths in pcp.items()}
-        res = resolve_identities(_fake_solver(rescaled, switches, epoch_duration=ep), m, fine_demand, topo,
-                                 level_chunk=g)
+        res = lower_level(_fake_solver(rescaled, switches, epoch_duration=ep), m, fine_demand, topo,
+                          unit=g)
         assert fingerprint(res) == base, f"resolution changed at level_chunk={g}"
 
     # And the volume/identity-count check must still fire on a genuine mismatch rather than be
@@ -534,7 +530,7 @@ def test_level_chunk_unit_invariance():
     halved = {k: [[(s, i, j, c, v / 2, e) for (s, i, j, c, v, e) in path] for path in paths]
               for k, paths in pcp.items()}
     try:
-        resolve_identities(_fake_solver(halved, switches, epoch_duration=ep), m, fine_demand, topo, level_chunk=1)
+        lower_level(_fake_solver(halved, switches, epoch_duration=ep), m, fine_demand, topo, unit=1)
     except AssertionError:
         pass
     else:
@@ -582,7 +578,7 @@ def _resolve_bridged(cls, paths=None):
     fine_demand = build_demand(Collective.ALLGATHER, topo, num_chunks=1)
     solver = _fake_solver(paths or _bridged_paths(), list(coarse.switch_indices),
                           epoch_duration=0.02)
-    return resolve_identities(solver, m, fine_demand, topo)
+    return lower_level(solver, m, fine_demand, topo)
 
 
 def test_transit_route_both_legs_one_identity():
@@ -640,188 +636,15 @@ def test_colocated_transit_costs_no_intra_work():
 
 def test_split_bridge_fails_loud():
     """With the bridge host's two uplinks on DIFFERENT GPUs there is no co-located transit at all,
-    and no amount of work in identity resolution fixes it: forwarding needs arrival + 2 and the
-    coarse solve budgets arrival + 1. The failure is a true statement about the topology, so it
-    must be a clear one -- and it must point at the coarse forwarding dwell (§6), which is the
-    actual fix and is deliberately not attempted here."""
+    and no amount of work in identity resolution fixes it: forwarding needs arrival + 2 and this
+    coarse solution budgets arrival + 1. (The MILP budgets the longer dwell where it is needed.)"""
     try:
         _resolve_bridged(BridgedIslandsSplitCluster)
     except RuntimeError as e:
-        msg = str(e)
-        assert "no GPU owns both links" in msg, msg
-        assert "forwarding dwell" in msg, msg
-        print("  [10c] split bridge (no co-located GPU) fails loud, pointing at the coarse "
-              "forwarding dwell OK")
+        assert "no placement" in str(e), e
+        print("  [10c] split bridge (no co-located GPU, no time for a relay) fails loud OK")
         return
     raise AssertionError("a bridge host with no co-located GPU must be refused, not resolved")
-
-
-def _transit_assignment(leg_gpus, send_epochs=(1, 2), arrival_epochs=(1, 2)):
-    """A hand-built two-leg A -> B -> C assignment, so the emission can be checked without a
-    solver and with the leg placement chosen rather than derived."""
-    legs = (
-        _CoarsePiece(src_cell=_A, dst_cell=_B, egress_neighbor=_T0, ingress_neighbor=_T0,
-                     via_switches=(9,), volume=1.0, send_epoch=send_epochs[0],
-                     arrival_epoch=arrival_epochs[0], origin=(_A, _C)),
-        _CoarsePiece(src_cell=_B, dst_cell=_C, egress_neighbor=_T1, ingress_neighbor=_T1,
-                     via_switches=(10,), volume=1.0, send_epoch=send_epochs[1],
-                     arrival_epoch=arrival_epochs[1], origin=(_A, _C)),
-    )
-    route = _CoarseRoute(origin=(_A, _C), legs=legs, volume=1.0)
-    return _Assignment(src_cell=_A, dst_cell=_C, identity=(0, 0), route=route,
-                       egress_gpu=leg_gpus[0][0], ingress_gpu=leg_gpus[-1][1], volume=1.0,
-                       leg_gpus=leg_gpus, exact=Fraction(1))
-
-
-def test_transit_forward_release_and_deadline():
-    """A forward that is NOT co-located gets both of its bounds, and they are different numbers.
-
-    Unreachable through the resolver while co-location is required, so it is exercised here on a
-    hand-placed assignment -- the record has to be right BEFORE the coarse dwell makes it
-    reachable, or the dwell work would land on a representation that silently drops one bound.
-    The release is the inbound leg's arrival + 1 (a piece lands at the END of its epoch); the
-    deadline is the outbound leg's send.
-    """
-    a = _transit_assignment(leg_gpus=((0, 2), (3, 4)))   # lands on g2, leaves from g3
-    res = _emit_refined([a], {((0, 0), _C): (4, 5)}, q=1)
-    fwd = [d for d in res.intra_demands if d.kind == "egress_stage" and d.cell == _B]
-    assert len(fwd) == 1, f"expected one transit forward, got {fwd}"
-    d = fwd[0]
-    assert (d.src_gpu, d.dst_gpus) == (2, (3,)), d
-    assert d.release_band == 2, f"release must be inbound arrival + 1 = 2, got {d.release_band}"
-    assert d.deadline_epoch == 2, f"deadline must be the outbound send = 2, got {d.deadline_epoch}"
-    assert d.hard is True, "a network send waits on a forward, so it is hard"
-    # And the band policy actually reads both: released in band 2, deadline 2, so band_of must
-    # pull it back to band 1 rather than dropping it in the prologue.
-    assert release_of(d) == 2, release_of(d)
-    # A native staging in the same cell still gets the prologue -- the override is per demand.
-    native = [x for x in res.intra_demands if x.kind == "egress_stage" and x.cell == _A]
-    assert all(release_of(x) == PROLOGUE_BAND for x in native), native
-    print("  [10d] a non-co-located forward carries release=arrival+1 AND deadline=send, and "
-          "bands.release_of honours it OK")
-
-
-def test_transit_legs_share_subchunk_index():
-    """Both legs of one route must carry the SAME sub-chunk index out of _emit_refined, and the
-    cursor == q partition check -- this module's integrity anchor -- must still hold.
-
-    This is what a leg-keyed design could not do: sub-chunk indices are allocated per (identity,
-    dst_cell), so independently assigned legs would have to chain indices across separately
-    refined groups.
-    """
-    a = _transit_assignment(leg_gpus=((0, 2), (2, 4)))
-    res = _emit_refined([a], {((0, 0), _C): (4, 5)}, q=1)
-    assert len(res.pieces) == 2, f"a two-leg route must emit two flows, got {len(res.pieces)}"
-    assert res.pieces[0].identity == res.pieces[1].identity, res.pieces
-    # gpus 0 (cell A) -> 2 (cell B), then 2 -> 4 (cell C): the two legs of the route
-    assert (res.pieces[0].sender, res.pieces[0].fanout[0].receiver) == (0, 2)
-    assert (res.pieces[1].sender, res.pieces[1].fanout[0].receiver) == (2, 4)
-    # Fractional split: two half-volume assignments over the same route must still partition the
-    # identity exactly, and every leg of both must share its own half's index.
-    halves = [_transit_assignment(leg_gpus=((0, 2), (2, 4))),
-              _transit_assignment(leg_gpus=((1, 2), (2, 5)))]
-    halves = [replace(h, volume=0.5, exact=Fraction(1, 2)) for h in halves]
-    res2 = _emit_refined(halves, {((0, 0), _C): (4, 5)}, q=2)
-    assert len(res2.pieces) == 4, len(res2.pieces)
-    by_sub = defaultdict(list)
-    for p in res2.pieces:
-        by_sub[p.identity].append((p.epoch, p.sender, p.fanout[0].receiver))
-    assert len(by_sub) == 2, f"q=2 must produce 2 sub-chunks, got {sorted(by_sub)}"
-    for ident, legs in by_sub.items():
-        (_e1, _a, b1), (_e2, b2, _c) = sorted(legs)
-        assert b1 == b2 == 2, f"{ident}: legs {legs} do not chain through the bridge gpu"
-    print("  [10e] both legs of a route share one sub-chunk index; the cursor == q partition "
-          "check holds for whole and split volumes OK")
-
-
-def test_saturated_bridge_is_refused():
-    """The egress ledger must refuse a forward the bridge GPU has no room for, rather than
-    silently oversubscribing it.
-
-    Co-location makes this a real risk rather than a theoretical one: ALL of a cell's transit
-    volume is forced onto the GPUs that bridge the two islands, so a bridge that is wide enough in
-    aggregate can still be too narrow per epoch. And nothing upstream covers it -- `_build_slots`'
-    proportional split bounds a FIRST leg's gateway by construction, but no such split exists for
-    a forwarded leg, because the coarse level cannot see it. The ledger is the only accounting
-    there is.
-
-    Driven straight at `_place_downstream_legs` with a shared ledger rather than through a whole
-    schedule: it is the second route landing on an already-full bridge that must be refused, and a
-    hand-built pair says that without depending on how a coarse solve happened to pack epochs.
-    (Routed through `resolve_identities`, an oversubscription like this would also trip the
-    downstream `_assert_rate_within_capacity` -- but that is a last-line check on emitted flows,
-    not the accounting that is supposed to catch it first.)
-    """
-    topo = BridgedIslandsCluster(TopologyParams(name="BridgedIslandsCluster", chunk_size=1))
-    _, m = abstract(topo)
-    epoch_duration = 0.02                      # 100 GB/s x 0.02 s = 2 chunk-units per epoch
-    ingress_ledger, egress_ledger = {}, {}
-    route = _transit_assignment(leg_gpus=((0, 2), (2, 4))).route
-
-    def place(volume):
-        return _place_downstream_legs(
-            route, (0, 0), first_egress_gpu=0, volume=volume, target_gpus={4, 5},
-            mapping=m, fine_topology=topo, epoch_duration=epoch_duration,
-            ingress_ledger=ingress_ledger, egress_ledger=egress_ledger,
-            tol=1e-6, max_denom=64)
-
-    placed = place(2.0)                        # fills the bridge's outbound link for that epoch
-    assert placed == [(((0, 2), (2, 4)), 2.0)], placed
-    try:
-        place(2.0)                             # a second route wanting the same epoch
-    except RuntimeError as e:
-        msg = str(e)
-        # Reported by the JOINT budget, which is what actually binds: the placement never picks a
-        # bridge without outgoing room, so the shortage surfaces at the choice rather than at the
-        # commit afterwards. The message must name both budgets, because "no room" on a bridge is
-        # ambiguous otherwise -- the landing side may be wide open.
-        assert "transit capacity exhausted" in msg, msg
-        assert "jointly bounded by the outgoing leg" in msg, msg
-        print("  [10f] a second route whose co-located bridge GPU is already saturated is "
-              "refused by the joint budget, naming both sides OK")
-        return
-    raise AssertionError("an oversubscribed bridge GPU must be refused")
-
-
-def test_transit_needs_both_budgets_on_one_gpu():
-    """A bridging GPU with landing room but NO forwarding room must not be chosen, and the piece
-    must spread onto bridges that have both.
-
-    This is the failure the dual-plane AllGather hit for real. A transit piece needs a MATCHED
-    pair of budgets on ONE GPU -- it lands and forwards on the same one -- while an ordinary
-    delivery needs only ingress room anywhere. Treating the outgoing side as a `preferred` hint is
-    not enough: a hint is abandoned whenever no preferred candidate has ingress room, and the
-    piece then lands on a GPU that cannot forward it. The two budgets have to intersect.
-
-    Built with two bridges, one of them pre-saturated on its OUTGOING link only, so the ingress
-    side alone would happily choose it (it is the roomiest landing).
-    """
-    topo = BridgedIslandsCluster(TopologyParams(name="BridgedIslandsCluster", chunk_size=1))
-    _, m = abstract(topo)
-    route = _transit_assignment(leg_gpus=((0, 2), (2, 4))).route
-    inbound, outbound = route.legs
-    bridges = _bridging_gpus(1, inbound, outbound, m)
-    assert bridges == [2], f"this fixture has one bridge; got {bridges}"
-
-    # One bridge in this topology, so drive _pick_ingress directly with a hand-made pair: gpu 2 is
-    # untouched on ingress but full on egress, gpu 3 has room on both.
-    ingress_ledger = {}
-    picks = _pick_ingress(
-        inbound, [2, 3], (0, 0), volume=1.0, preferred=set(),
-        epoch_capacity={2: 2.0, 3: 1.0}, ledger=ingress_ledger,
-        tol=1e-6, room_limit={2: 0.0, 3: 1.0}, what="transit")
-    assert picks == [(3, 1.0)], (
-        f"a bridge with no outgoing room must not be chosen even though it has the most landing "
-        f"room; got {picks}")
-    # And when neither alone suffices, the piece spreads across both rather than being dropped on
-    # one and rejected afterwards.
-    picks = _pick_ingress(
-        inbound, [2, 3], (1, 0), volume=1.0, preferred=set(),
-        epoch_capacity={2: 2.0, 3: 2.0}, ledger={},
-        tol=1e-6, room_limit={2: 0.5, 3: 0.5}, what="transit")
-    assert sorted(picks) == [(2, 0.5), (3, 0.5)], picks
-    print("  [10h] a bridge with landing room but no forwarding room is never chosen; the piece "
-          "spreads across bridges that have both OK")
 
 
 def test_cyclic_route_rejected():
@@ -830,18 +653,16 @@ def test_cyclic_route_rejected():
     is a live possibility -- and one would ask a child level to forward bytes whose arrival
     depends on a later leg of itself."""
     legs = (
-        _CoarsePiece(src_cell=_A, dst_cell=_B, egress_neighbor=_T0, ingress_neighbor=_T0,
-                     via_switches=(9,), volume=1.0, send_epoch=0, arrival_epoch=0,
-                     origin=(_A, _A)),
-        _CoarsePiece(src_cell=_B, dst_cell=_A, egress_neighbor=_T0, ingress_neighbor=_T0,
-                     via_switches=(9,), volume=1.0, send_epoch=1, arrival_epoch=1,
-                     origin=(_A, _A)),
+        _CoarsePiece(src_cell=_A, dst_cell=_B, via_switches=(9,), volume=1.0, send_epoch=0,
+                     arrival_epoch=0),
+        _CoarsePiece(src_cell=_B, dst_cell=_A, via_switches=(9,), volume=1.0, send_epoch=1,
+                     arrival_epoch=1),
     )
     try:
         _validate_route(_CoarseRoute(origin=(_A, _A), legs=legs, volume=1.0))
     except AssertionError as e:
         assert "revisits a cell" in str(e), e
-        print("  [10g] a route revisiting a cell is rejected OK")
+        print("  [10d] a route revisiting a cell is rejected OK")
         return
     raise AssertionError("a cyclic route must be rejected")
 
@@ -858,10 +679,6 @@ def main() -> None:
     test_transit_route_both_legs_one_identity()
     test_colocated_transit_costs_no_intra_work()
     test_split_bridge_fails_loud()
-    test_transit_forward_release_and_deadline()
-    test_transit_legs_share_subchunk_index()
-    test_saturated_bridge_is_refused()
-    test_transit_needs_both_budgets_on_one_gpu()
     test_cyclic_route_rejected()
     print("identity resolution structural tests OK")
 

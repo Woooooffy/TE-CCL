@@ -407,15 +407,8 @@ class InstanceParams:
     # formulation/objective_type/symmetry/switch_copy configure the per-level solve, and num_chunks
     # is still per source per destination on the FINE topology.
     hierarchical: bool = False
-    # Base-case algorithm for a crossbar cell: "crossbar" (default) or "ring". None leaves
-    # teccl.hierarchy.ring_solve.INTRA_ALGO alone, i.e. honors $TECCL_INTRA_ALGO.
-    intra_algo: str = None
-    # Force the root level's chunk unit g instead of taking the GCD of its coarse demands. Set it
-    # to 1 to reproduce the pre-coarsening behaviour (the drivers' `nocoarsen` A/B); None = derive.
-    level_chunk: int = None
     # Base name for the hierarchy's side artifacts under Schedules/ (_coarse, _identities, _intra).
-    # Empty => "{topology name}_{collective}", plus an "_{algo}" tag when the intra-cell algorithm
-    # is not the default, so a ring run never overwrites its crossbar baseline.
+    # Empty => "{topology name}_{collective}".
     hierarchy_prefix: str = ""
     # If True, also write Schedules/{prefix}_{identities,intra}.json: the resolved inter-cell
     # traffic and the assembled sub-level schedule. Nothing consumes them; they are how a bad run
@@ -427,16 +420,15 @@ class InstanceParams:
     # it at 0, where a list of length 1 and a scalar behave identically.
     level_depth: int = 0
     # Override for teccl.hierarchy.reconstruct.MAX_DENOM (default 64), the largest denominator the
-    # identity-resolution grid represents. None => the module default. COUPLED to GurobiParams.
+    # lowering reads the LP's volumes with. None => the module default. COUPLED to GurobiParams.
     # feasibility_tol, not independent: grid_resolution = 1/(2*max_denom^2), so raising this makes
     # the grid finer and SHRINKS how coarse feasibility_tol may be before snap_tolerance refuses
     # (see reconstruct.snap_tolerance) -- the default feasibility_tol=1e-4 is only legal up to
     # max_denom~70. Raise this ONLY on an instance whose feasibility_tol is tight enough to still
-    # clear that check (reconstruct.snap_tolerance raises at construction time if not), e.g. a
-    # topology with an uneven fine-to-coarse grouping (a scattered host's 6/5/5 GPUs-per-leaf
-    # split) whose proportional egress split (reconstruct._build_slots) drives a denominator, like
-    # 5^3=125, past the default 64. Per-instance rather than global because most inputs run at the
-    # default feasibility_tol=1e-4, which a global raise would break outright (not just make thin).
+    # clear that check (reconstruct.snap_tolerance raises at construction time if not), when the
+    # LP splits a volume into fractions whose denominators pass the default 64. Per-instance rather
+    # than global because most inputs run at the default feasibility_tol=1e-4, which a global raise
+    # would break outright (not just make thin).
     max_denom: int = None
     # --- Reducing collectives (teccl/reduction.py) ----------------------------------------------
     # Set by TECCLSolver, NOT by users: this instance solves the multicast DUAL of a reducing

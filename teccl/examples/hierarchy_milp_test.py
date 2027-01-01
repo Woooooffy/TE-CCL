@@ -2,17 +2,13 @@
 
 Gurobi-free:
   [1] the count demand: every milp_chunking policy's bundle size, column count and anchor
-  [2] integral identity resolution UNCROSSES the MILP's arbitrary labels (the gpu0/gpu1 case)
-  [3] a column's sends are each placed once (A -> B -> C: two sends, co-located forward); Q == 1
-  [4b] a transit cell lands where it can also forward
-  [4c] a switch copy is ONE fine send with two branches, one gateway, one uplink charge
-  [4f] landings spread over the GPUs the links allow, below every relay the placement can avoid
-  [4d] a child level's switch copy stays one transfer through rebase and the stitch
-  [4e] with switch copy, a cell's NVSwitch fan-out is one multicast transfer
+  [2] a child level's switch copy stays one transfer through rebase and the stitch
+  [3] with switch copy, a cell's NVSwitch fan-out is one multicast transfer
   [4] occupancy pacing, and the rate check counting a multi-epoch send in every epoch it covers
   [5] a hierarchical level defaults to LP; per-level formulation / chunking lists resolve by depth
   [5b] a single-switch level keeps its closed form unless it is a MILP level whose chunks go to
       several cells (hierarchy.solve._closed_form_level)
+(Lowering a MILP level's columns onto chunks and GPUs: teccl.hierarchy.lowering_test.)
 
 Gurobi (size-limited license is enough; SKIPPED if the model does not fit):
   [6] end to end on the bridged-islands pair, co-located and RELAYED transit, through ncclize's
@@ -30,12 +26,9 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from teccl.hierarchy.abstract import abstract, coarsify_demand
-from teccl.hierarchy.milp_routing import (MilpGroup, PreservingDemand, _place_column,
-                                          _solve_cell_placement, _transits,
-                                          coarsify_demand_preserving, lower_integral)
-from teccl.hierarchy.reconstruct import (IdentityResolution, _assert_rate_within_capacity,
-                                         snap_tolerance)
+from teccl.hierarchy.abstract import abstract
+from teccl.hierarchy.milp_routing import coarsify_demand_preserving
+from teccl.hierarchy.reconstruct import IdentityResolution, _assert_rate_within_capacity
 from teccl.hierarchy.scale import ChunkScale
 from teccl.sends import Branch, Send, rate
 from teccl.input_data import (Collective, EpochType, Formulation, InstanceParams, ObjectiveType,
@@ -107,207 +100,6 @@ def test_count_demand():
     print("  [1] count demand: fine/holder/cell/int bundle sizes, column counts and anchor OK")
 
 
-def _send(column, src, epoch, *branches):
-    """A coarse send from cell `src` in `epoch`; each branch is (dest cell, coarse switch path),
-    landing the epoch after (ready = epoch + 1)."""
-    return Send(identity=column, sender=src, epoch=epoch,
-                fanout=tuple(Branch(dst, via, epoch + 1) for dst, via in branches))
-
-
-def _crossed_fixture():
-    """Host A of HeteroTaperedCluster: g0 owns the uplink to T0, g1 the one to T1, g2/g3 own none.
-
-    Four MILP columns, all of A's allgather data, each one send that a switch copies to B and C. The
-    MILP's labels make column i carry identity (i, 0) -- and they are CROSSED: column 0 leaves on T1
-    (g1's uplink) while identity (0, 0) lives on g0, and column 1 leaves on T0 (g0's) while (1, 0)
-    lives on g1. Read off the labels, that is two egress relays the coarse level cannot see.
-    Columns 2 and 3 do the same one epoch later.
-    """
-    topo, _coarse, mapping = _hetero()
-    A, B, C, T0, T1 = 0, 1, 2, 3, 4
-    columns = {}
-    for col, (nb, epoch) in enumerate([(T1, 0), (T0, 0), (T1, 1), (T0, 1)]):
-        if nb == T1:
-            columns[(A, col)] = [_send((A, col), A, epoch, (B, (T1, T0)), (C, (T1,)))]
-        else:
-            columns[(A, col)] = [_send((A, col), A, epoch, (B, (T0,)), (C, (T0,)))]
-    ids = [(g, 0) for g in range(4)]
-    demand = PreservingDemand(
-        tensor=[], b=1, policy="fine",
-        groups=[MilpGroup(cell=A, dest_cells=(B, C), identities=ids,
-                          holders={d: d[0] for d in ids}, columns=[0, 1, 2, 3])])
-    return topo, mapping, columns, demand
-
-
-def test_uncrossed():
-    topo, mapping, columns, demand = _crossed_fixture()
-    fine = build_demand(Collective.ALLGATHER, topo, 1)
-    res = lower_integral(columns, demand, mapping, fine, topo, epoch_duration=0.04)
-    egress = {}
-    for p in res.pieces:
-        if p.sender in range(4):                  # host A's sends
-            egress.setdefault(p.identity, set()).add((p.sender, p.epoch))
-    assert egress[(0, 0)] == {(0, 0)}, f"g0's data must leave on g0's own uplink: {egress}"
-    assert egress[(1, 0)] == {(1, 0)}, f"g1's data must leave on g1's own uplink: {egress}"
-    # g2/g3 own no uplink, so they relay whatever they ride -- and the epoch tier puts the relayed
-    # identities on the LATER columns, leaving epoch 0 to the natively-held data.
-    assert all(e == 1 for d in ((2, 0), (3, 0)) for (_g, e) in egress[d]), egress
-    relays = sum(1 for d, s in egress.items() for g, _e in s if g != d[0])
-    assert relays == 2, (relays, egress)
-    print(f"  [2] crossed MILP labels uncrossed: g0 -> T0, g1 -> T1 natively, only the 2 "
-          f"uplink-less GPUs relay, and they take epoch 1")
-
-
-def test_shared_leg_once():
-    # One column, A -> B then B -> C (B wants AND forwards), through the bridged co-located host.
-    topo = BridgedIslandsCluster(TopologyParams(name="BridgedIslandsCluster", chunk_size=1))
-    _coarse, mapping = abstract(topo)
-    A, B, C, T0, T1 = 0, 1, 2, 3, 4
-    columns = {(A, 0): [_send((A, 0), A, 0, (B, (T0,))), _send((A, 0), B, 1, (C, (T1,)))]}
-    ids = [(0, 0)]
-    demand = PreservingDemand(tensor=[], b=1, policy="fine", groups=[
-        MilpGroup(cell=A, dest_cells=(B, C), identities=ids, holders={(0, 0): 0}, columns=[0])])
-    fine = build_demand(Collective.ALLGATHER, topo, 1)
-    # Restrict the fine demand to identity (0, 0) so step B's self-distribution is about it alone.
-    for s in range(len(fine)):
-        if s != 0:
-            fine[s] = fine[s] * 0
-    res = lower_integral(columns, demand, mapping, fine, topo, epoch_duration=0.02)
-    assert len(res.pieces) == 2 and res.subdivision == 1, (res.pieces, res.subdivision)
-    first, second = sorted(res.pieces, key=lambda p: p.epoch)
-    # the same GPU of B lands A's data and forwards it (co-located), so B needs no relay
-    assert first.fanout[0].receiver == second.sender, (first, second)
-    assert not [d for d in res.intra_demands if d.kind == "egress_stage" and d.cell == B]
-    print("  [3] a column's sends are placed once each (2 sends, not 3), Q=1, co-located forward")
-
-
-def test_transit_lands_where_it_can_forward():
-    """Regression for the mini_2gpu_2nic remote failure (2026-10-12).
-
-    Both GPUs of a mini_2gpu_2nic host hang off the SAME leaf, so either can land a chunk from
-    the leaf and re-send it to the leaf -- co-location is possible on both. The landing used to be
-    chosen on ingress room alone: it picked gpu 6 although gpu 6's uplink was already full in the
-    forwarding epoch, then found it could not forward and gpu 7 (which had room) would need a relay
-    the one-epoch dwell does not allow. The landing must be chosen JOINTLY with the outgoing room,
-    exactly as the LP's _place_downstream_legs does with `room_limit`.
-    """
-    from teccl.topologies.dsl_topology import DslTopology
-
-    topo = DslTopology(TopologyParams(
-        name="Mini2GPU2NIC", chunk_size=1,
-        topo_file="teccl/topologies/topology-dsl-frontend/examples/mini_2gpu_2nic.topo"))
-    _coarse, mapping = abstract(topo)
-    leaf0, leaf1, sp0 = 4, 5, 6
-    assert mapping.boundary_gpu[(3, leaf1)] == [6, 7], mapping.boundary_gpu
-    # identity (0, 0): cell 0 -> leaf0 -> spine -> leaf1 -> cell 3, then cell 3 -> leaf1 -> cell 2
-    into3 = _send((0, 0), 0, 0, (3, (leaf0, sp0, leaf1)))
-    out3 = _send((0, 0), 3, 1, (2, (leaf1,)))
-    epoch = 0.16                                   # 12.5 GB/s fine uplink -> 2 chunks / epoch
-    egress_ledger = {(6, leaf1, 1): 2.0}           # gpu 6's uplink is full in the forward epoch
-    res = IdentityResolution()
-    _place_column((0, 0), 0, [into3, out3], {into3: 0}, {((0, 0), 2): (4, 5)}, mapping, topo,
-                  epoch, {}, egress_ledger, snap_tolerance(), res)
-    landed = res.pieces[0].fanout[0].receiver
-    assert landed == 7 and res.pieces[1].sender == 7, (
-        f"must land on gpu 7, the bridging GPU with room to forward, and forward from it: "
-        f"{res.pieces}")
-    assert egress_ledger[(7, leaf1, 1)] == 1.0, egress_ledger
-    print("  [4b] transit landing chosen jointly with the forward's uplink room (gpu 7, not 6)")
-
-
-def test_switch_copy_send_charged_once():
-    """Under switch copy one send reaches several cells: host B, whose single uplink g4 -> T0
-    carries ONE chunk per epoch, sends each identity once and T0 copies it to A and to C. Charged
-    per branch, every epoch would need two chunks on g4 -- infeasible. As one send it fits
-    exactly: one gateway, one ledger entry, and one fine send with two branches.
-    """
-    topo, _coarse, mapping = _hetero()
-    A, B, C, T0 = 0, 1, 2, 3
-    columns = {(B, col): [_send((B, col), B, col, (A, (T0,)), (C, (T0,)))] for col in range(4)}
-    ids = [(g, 0) for g in range(4, 8)]
-    demand = PreservingDemand(tensor=[], b=1, policy="fine", groups=[
-        MilpGroup(cell=B, dest_cells=(A, C), identities=ids, holders={d: d[0] for d in ids},
-                  columns=[0, 1, 2, 3])])
-    fine = build_demand(Collective.ALLGATHER, topo, 1)
-    epoch = 0.02                                   # g4's 50 GB/s uplink -> 1 chunk per epoch
-    res = lower_integral(columns, demand, mapping, fine, topo, epoch_duration=epoch)
-    assert res.subdivision == 1
-    for k in range(4):
-        [send] = [p for p in res.pieces if p.sender == 4 and p.epoch == k]
-        assert len(send.fanout) == 2, f"epoch {k}: one send from g4, branches to A and C: {send}"
-    print("  [4c] switch copy: one fine send, two branches -- one gateway, charged once (g4 at 100%)")
-
-
-def _landed(topo, mapping, cell, columns, fill, epoch, groups=()):
-    """GPU -> {epoch held from: identities landed}, over every column arriving at `cell`."""
-    transits = _transits(columns, mapping)[cell]
-    placed = _solve_cell_placement(cell, groups, transits, columns, fill, {}, mapping, topo, epoch)
-    out = {}
-    for t in transits:
-        for gpu, k in placed.landings[t.key].items():
-            at = out.setdefault(gpu, {})
-            at[t.ready] = at.get(t.ready, 0) + k
-    return out, placed
-
-
-def test_landings_spread():
-    """Six bundles of 4 on an 8-GPU host. Nothing used to choose between splits that fit: on
-    pod256, where any GPU can land any bundle, they took six GPUs, 4 each, and the fan-out after
-    the last epoch lasted 28 rounds where 3 on each GPU takes 21."""
-    from teccl.hierarchy.crossbar_solve import rounds_in, schedule_cell
-    from teccl.hierarchy.reconstruct import IntraCellDemand
-    from teccl.topologies.dsl_topology import DslTopology
-
-    def topology(path):
-        topo = DslTopology(TopologyParams(name="T", chunk_size=1, topo_file=path))
-        return topo, abstract(topo)[1]
-
-    # One switch over all 8 GPUs, 4 chunks per downlink and epoch. Two epochs, 6 and 7 bundles.
-    pod, mapping = topology("teccl/topologies/pod_tapered_256gpu.topo")
-    [rack] = [nb for (cell, nb) in mapping.boundary_gpu if cell == 0]
-    columns = {(src, e): [_send((src, e), src, e, (0, (rack,)))]
-               for e, n in ((0, 7), (1, 6)) for src in range(1, n + 1)}
-    out, _ = _landed(pod, mapping, 0, columns, dict.fromkeys(columns, 4), 0.08)
-    first, last = (sorted(out.get(g, {}).get(e, 0) for g in range(8)) for e in (1, 2))
-    assert last == [3] * 8, f"24 identities on 8 GPUs: {last}"
-    assert first == [3] * 4 + [4] * 4, f"28 identities on 8 GPUs: {first}"
-    cell = mapping.coarse_cells[0]
-    ids = iter(range(24))
-    fan = [IntraCellDemand(cell=0, kind="ingress_distribution", identity=(100, next(ids)),
-                           src_gpu=g, dst_gpus=tuple(cell.gpus), volume=1.0, deadline_epoch=1)
-           for g in cell.gpus for _ in range(out[g][2])]
-    rounds = rounds_in(schedule_cell(0, cell, fan))
-    assert rounds == 21, rounds
-
-    # Rail: a leaf reaches 2 of the GPUs, 2 chunks each, so a bundle fills its port and the split
-    # is forced. Asking for spread must not make it infeasible or move it.
-    rail, mapping = topology("teccl/topologies/topology-dsl-frontend/examples/"
-                             "rail_optimized_256gpu_dual_plane.topo")
-    leaves = sorted(nb for (cell, nb) in mapping.boundary_gpu if cell == 0)
-    columns = {(i + 1, 0): [_send((i + 1, 0), i + 1, 0, (0, (leaf,)))]
-               for i, leaf in enumerate(leaves[:6])}
-    out, _ = _landed(rail, mapping, 0, columns, dict.fromkeys(columns, 4), 0.04)
-    want = {g: sum(2 for leaf in leaves[:6] if g in mapping.boundary_gpu[(0, leaf)])
-            for g in range(8)}
-    assert {g: at[1] for g, at in out.items()} == {g: k for g, k in want.items() if k}, (out, want)
-
-    # A relay saved outranks the spread: host 3 (gpus 6, 7) lands two chunks and forwards both an
-    # epoch later, when its own two sends fill gpu 6's uplink. 1 + 1 would relay one of them.
-    mini, mapping = topology("teccl/topologies/topology-dsl-frontend/examples/mini_2gpu_2nic.topo")
-    leaf0, leaf1, sp0 = 4, 5, 6
-    columns = {(0, c): [_send((0, c), 0, 0, (3, (leaf0, sp0, leaf1))),
-                        _send((0, c), 3, 2, (2, (leaf1,)))] for c in range(2)}
-    columns |= {(3, c): [_send((3, c), 3, 2, (2, (leaf1,)))] for c in range(2)}
-    own = [(6, 0), (6, 1)]
-    group = MilpGroup(cell=3, dest_cells=(2,), identities=own, holders=dict.fromkeys(own, 6),
-                      columns=[0, 1])
-    out, placed = _landed(mini, mapping, 3, columns, dict.fromkeys(columns, 1), 0.16, [group])
-    assert out == {7: {1: 2}}, f"both must land on gpu 7, which can forward them: {out}"
-    assert all(gw == 6 for _c, gws in placed.picks.values() for gw in gws.values()), placed.picks
-    print("  [4f] landings spread: 24 on 8 GPUs is 3 each (21 rounds, not 28); a forced split and "
-          "a saved relay both stand")
-
-
 def test_multicast_survives_the_fold():
     """A child level's switch copy is one transfer with several receivers ALL the way up: through
     pieces_as_flows (one IntraFlow, whole fan-out), re-indexing into the parent's ids, rebase, and
@@ -342,7 +134,7 @@ def test_multicast_survives_the_fold():
     demand[10][12][0] = demand[10][13][0] = 1
     paths = back_trace(records, demand, 1)
     assert {t for (t, _i) in paths} == {12, 13} and all(len(c) == 1 for c in paths.values())
-    print("  [4d] a child's switch copy stays ONE transfer through rebase and the stitch, and "
+    print("  [2] a child's switch copy stays ONE transfer through rebase and the stitch, and "
           "back_trace delivers both receivers off it")
 
 
@@ -361,7 +153,7 @@ def test_crossbar_multicast():
     assert flow.sender == 8 and sorted(b.receiver for b in flow.fanout) == [9, 10, 11, 12, 13]
     unicast = schedule_cell(C, cell, [fan], switch_copy=False)
     assert len(unicast) == 5 and all(len(f.fanout) == 1 for f in unicast), unicast
-    print("  [4e] NVSwitch copy: a 5-way fan-out is ONE transfer with five branches (5 without)")
+    print("  [3] NVSwitch copy: a 5-way fan-out is ONE transfer with five branches (5 without)")
 
 
 def test_occupancy_pacing():
@@ -553,11 +345,6 @@ def test_relays_everywhere():
 if __name__ == "__main__":
     print("hierarchical MILP tests")
     test_count_demand()
-    test_uncrossed()
-    test_shared_leg_once()
-    test_transit_lands_where_it_can_forward()
-    test_switch_copy_send_charged_once()
-    test_landings_spread()
     test_multicast_survives_the_fold()
     test_crossbar_multicast()
     test_occupancy_pacing()

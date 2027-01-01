@@ -30,7 +30,6 @@
         "objective_type": 6,
         "solution_method": 1,
         "hierarchical": true,
-        "intra_algo": "ring",
         "hierarchy_prefix": "rail_dp_allgather_epochs",
         "hierarchy_side_outputs": true,
         "schedule_output_file": "Schedules/rail_optimized_256gpu_dual_plane_allgather_flat.json"

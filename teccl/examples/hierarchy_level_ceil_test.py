@@ -6,15 +6,12 @@ volumes, so the exact gcd unit is 1 identity -- and at that unit the hierarchy c
 all: the intra-cell work of the first band overruns its coarse epoch. A unit of 4 or 8 identities,
 rounded up, schedules it within a few percent of the cut bound.
 
-Gurobi-free:
-  [1] column_fills: a group's remainder goes to the column whose deliveries finish last, every
-      other column holds b; a hand-built group (no fills) is full
-Gurobi (seconds to a minute each):
-  [2] T9: an LP level with {"gcd_multiple": 4} / ceil: step A places every identity (the padding
-      stays unused room in its slots), the stitch's back_trace and link-capacity checks pass, and
-      the schedule reports the level's unit and padding
-  [3] T10: the same through a MILP level with {"gcd_multiple": 8} / ceil: the placement MIP sizes
-      each column by its fill (the labelling checks every column's slots against its members)
+Gurobi (seconds to a minute each); which volume the padding comes out of is
+teccl.hierarchy.lowering_test [12]:
+  [1] T9: an LP level with {"gcd_multiple": 4} / ceil: the lowering places every identity, the
+      stitch's back_trace and link-capacity checks pass, and the schedule reports the level's unit
+      and padding
+  [2] T10: the same through a MILP level with {"gcd_multiple": 8} / ceil
 
 Run from the repo root:
     PYTHONPATH=. conda run -n teccl python -m teccl.examples.hierarchy_level_ceil_test
@@ -27,32 +24,11 @@ import tempfile
 import numpy as np
 
 from teccl.demand_gen.basic import from_matrix
-from teccl.hierarchy.milp_routing import MilpGroup, PreservingDemand, column_fills
 from teccl.input_data import Collective, Formulation, ObjectiveType, UserInputParams
-from teccl.sends import Branch, Send
 from teccl.solvers.demand import participants, write_demand
 from teccl.topologies.hetero_tapered_cluster import HeteroTaperedCluster
 
 logging.disable(logging.WARNING)
-
-
-def _send(column, sender, epoch, ready):
-    return Send(identity=column, sender=sender, epoch=epoch, span=1,
-                fanout=(Branch(receiver=sender + 1, via=(9,), ready=ready),))
-
-
-def test_column_fills():
-    g = MilpGroup(cell=0, dest_cells=(1,), identities=list(range(7)), holders={},
-                  columns=[0, 1, 2], fills=[3, 3, 1])
-    columns = {(0, 0): [_send((0, 0), 0, 4, 6)], (0, 1): [_send((0, 1), 0, 0, 9)],
-               (0, 2): [_send((0, 2), 0, 1, 2)]}
-    fill = column_fills(PreservingDemand(tensor=[], groups=[g], b=3, policy={"gcd_multiple": 3},
-                                         rounding="ceil"), columns)
-    assert fill == {(0, 1): 1, (0, 0): 3, (0, 2): 3}, fill        # column 1 lands last, at 9
-    hand = MilpGroup(cell=0, dest_cells=(1,), identities=[0, 1], holders={}, columns=[0, 1])
-    assert column_fills(PreservingDemand(tensor=[], groups=[hand], b=1, policy="fine"),
-                        columns) == {(0, 0): 1, (0, 1): 1}
-    print("  [1] column_fills: the remainder rides the column that finishes last; others hold b")
 
 
 def _skewed_matrix():
@@ -127,7 +103,6 @@ def _solve(formulation, policy, tag):
 
 if __name__ == "__main__":
     print("hierarchy levels with partly full chunks (level_chunking, rounding ceil)")
-    test_column_fills()
-    _solve(Formulation.LP, {"gcd_multiple": 4}, "2")
-    _solve(Formulation.MILP, {"gcd_multiple": 8}, "3")
+    _solve(Formulation.LP, {"gcd_multiple": 4}, "1")
+    _solve(Formulation.MILP, {"gcd_multiple": 8}, "2")
     print("level ceil tests OK")

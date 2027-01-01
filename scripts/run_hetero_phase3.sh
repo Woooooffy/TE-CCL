@@ -34,7 +34,6 @@
 # Usage (from repo root):
 #   sbatch scripts/run_hetero_phase3.sh                      # allgather (default)
 #   sbatch scripts/run_hetero_phase3.sh alltoall             # alltoall
-#   sbatch scripts/run_hetero_phase3.sh allgather nocoarsen  # A/B: pre-coarsening behaviour (g=1)
 #
 # NOTE: the coarse level is now solved in its OWN chunk unit (abstract.set_level_chunk, the GCD of
 # the coarse demand volumes). For these 4/4/6 cells that is g=2, so the coarse epoch is 0.04s, not
@@ -70,7 +69,7 @@ fi
 # Collective: first positional arg, default allgather. The coarse solve uses the LP arm (the MILP
 # is intractable / gives no allgather makespan benefit -- see the design notes).
 COLL="${1:-allgather}"
-# Any extra args (e.g. `nocoarsen`) pass straight through to the driver.
+# Any extra args pass straight through to the driver.
 shift || true
 EXTRA=("$@")
 

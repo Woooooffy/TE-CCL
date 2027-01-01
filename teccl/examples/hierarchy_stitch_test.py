@@ -40,7 +40,8 @@ import numpy as np
 from teccl.hierarchy.abstract import abstract
 from teccl.hierarchy.crossbar_solve import (PROLOGUE_BAND, IntraFlow, _assign_bands, _Job, unicast,
                                          schedule_cell)
-from teccl.hierarchy.reconstruct import IdentityResolution, IntraCellDemand, resolve_identities
+from teccl.hierarchy.lowering import lower_level
+from teccl.hierarchy.reconstruct import IdentityResolution
 from teccl.hierarchy.scale import ChunkScale
 from teccl.solvers.demand_layout import ALLGATHER, ALLTOALL, DemandLayout
 from teccl.hierarchy.flat_schedule import (NETWORK, PROLOGUE, _segment,
@@ -235,8 +236,8 @@ def _replay_pipeline(tag, collective):
     solver = _fake_solver(_replay_per_chunk_flow_paths(schedule_json),
                           switch_indices=list(coarse.switch_indices),
                           epoch_duration=coarse_epoch)
-    res = resolve_identities(solver, mapping, fine_demand, topo,
-                             level_chunk=_level_chunk(schedule_json, topo))
+    res = lower_level(solver, mapping, fine_demand, topo,
+                             unit=_level_chunk(schedule_json, topo))
 
     by_cell = collections.defaultdict(list)
     for d in res.intra_demands:

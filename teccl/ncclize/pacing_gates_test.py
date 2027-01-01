@@ -39,7 +39,6 @@ def check(name, paced, expect):
 
 def main():
     print("send-pacing gate derivation tests")
-    teccl_ncclize.PACING_PREFER_RECV = False   # the cases below assume the default tie-break
 
     # key = (step, src, dst, path_key) -> (start_fine, finish_fine)
 
@@ -126,24 +125,6 @@ def main():
            (2, 9, 0, None): (2, 3),     # delivery into gpu0, also lands at 3
            (3, 0, 1, None): (3, 4)},
           [((3, 0, 1, None), (0, 0, 1, None), 'send')])
-
-    # TECCL_PACING_PREFER_RECV reverses only that tie: the recv landing at 3 wins, so the gate
-    # opens when data lands rather than when the send's ACK returns. A strictly later send
-    # still beats an earlier recv (only the latest-landing producer pins).
-    teccl_ncclize.PACING_PREFER_RECV = True
-    try:
-        check("p3: PACING_PREFER_RECV turns the tie to the recv pool",
-              {(0, 0, 1, None): (0, 3),
-               (2, 9, 0, None): (2, 3),
-               (3, 0, 1, None): (3, 4)},
-              [((3, 0, 1, None), (2, 0, 9, None), 'recv')])
-        check("p3: PACING_PREFER_RECV keeps a send that lands later than every recv",
-              {(0, 0, 1, None): (0, 3),     # send, lands at 3
-               (1, 9, 0, None): (1, 2),     # delivery into gpu0, lands at 2
-               (3, 0, 1, None): (3, 4)},
-              [((3, 0, 1, None), (0, 0, 1, None), 'send')])
-    finally:
-        teccl_ncclize.PACING_PREFER_RECV = False
 
     # An arrival at a DIFFERENT gpu is not a clock for this send: the recv pool is indexed by
     # the sending gpu, so gpu5's delivery cannot pin gpu0.

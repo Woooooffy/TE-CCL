@@ -95,7 +95,7 @@ def assert_native_ownership(res: IdentityResolution) -> None:
     """Every staged identity must be staged BY ITS OWN SOURCE -- unless it is a modelled transit.
 
     This is the host-transit guard. A staging relay from a GPU other than the identity's source is
-    legitimate in exactly one case: a cell FORWARDING an identity it received, which _emit_refined
+    legitimate in exactly one case: a cell FORWARDING an identity it received, which the lowering
     emits as an egress_stage from the landing GPU WITH an explicit `release_band` (the epoch after
     the inbound leg lands). That is reachable only when the coarse solve budgeted the relay's
     epoch (the MILP's forward-dwell constraint), and back_trace below independently checks its
@@ -258,7 +258,7 @@ def serialize(records: Sequence[Send],
     schedule.
 
     `layout` is the FINE demand's (teccl/solvers/demand_layout.py). Sub-chunk refinement names the
-    j-th piece of chunk c `c * Q + j` (reconstruct._emit_refined), which is only a label of the
+    j-th piece of chunk c `c * Q + j` (lowering._emit), which is only a label of the
     refined layout for the vector kinds; AllToAll's labels interleave destinations, so the piece is
     re-expressed through the layout: `layout.refine_label(s, c, j, Q)`. The written schedule is then
     a plain `layout.refined(Q)` schedule, which ncclize lowers without knowing Q.

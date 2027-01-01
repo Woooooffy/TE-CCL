@@ -53,7 +53,7 @@ from teccl.examples.hierarchy_identity_resolution_test import (
 )
 from teccl.hierarchy.abstract import abstract
 from teccl.hierarchy.crossbar_solve import band_rounds, schedule_cell
-from teccl.hierarchy.reconstruct import resolve_identities
+from teccl.hierarchy.lowering import lower_level
 from teccl.hierarchy.flatten import aligned_band, derive_grid
 from teccl.input_data import Collective, TopologyParams
 from teccl.solvers.demand import build_demand
@@ -183,8 +183,8 @@ def replay(tag: str, collective: Collective) -> bool:
     solver = _fake_solver(_replay_per_chunk_flow_paths(schedule_json),
                           switch_indices=list(coarse.switch_indices),
                           epoch_duration=coarse_epoch)
-    res = resolve_identities(solver, mapping, fine_demand, topo,
-                             level_chunk=_level_chunk(schedule_json, topo))
+    res = lower_level(solver, mapping, fine_demand, topo,
+                             unit=_level_chunk(schedule_json, topo))
 
     _check_refinement(res, topo, fine_chunks)
     worst_e, worst_i = _check_link_capacity(res, topo, coarse_epoch)
@@ -257,7 +257,7 @@ def replay_transit() -> bool:
     fine_demand = build_demand(Collective.ALLGATHER, topo, 1)
     solver = _fake_solver(_bridged_paths(), switch_indices=list(coarse.switch_indices),
                           epoch_duration=coarse_epoch)
-    res = resolve_identities(solver, mapping, fine_demand, topo)
+    res = lower_level(solver, mapping, fine_demand, topo)
 
     flows, worst_e, worst_i, n_required, peak, m, hot = _run_stages(
         topo, mapping, res, coarse_epoch, fine_chunks=1)
