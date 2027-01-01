@@ -13,10 +13,9 @@ it correct for two cases a plain sort gets wrong:
 There are two clocks. P2 is another paced SEND FROM THE SAME GPU completing; P3 is a
 paced RECV ARRIVING at the sending GPU, which pins a send whose GPU sent nothing in
 time. Both pools are per source GPU -- a clock only has to be a rate-paced event that
-GPU's proxy observes, not one that frees the particular link the send needs. They
-ride different runtime carriers -- netdepid/netdeps for P2 (the proxy withholds the
-isend against the NIC) and depid/deps for P3 (the kernel already waits on the proxy
-marking a recv slot filled) -- so the manifest tags each edge with its kind.
+GPU's proxy observes, not one that frees the particular link the send needs. Both
+ride netdepid/netdeps, never depid/deps, which are data dependencies only; the manifest
+tags each edge with its kind because a send and a recv can share a key.
 
 Run from the repo root (in an env with the ncclize deps, or none -- this file imports
 only teccl_ncclize, which needs lxml/z3 for the rest of the module):
@@ -120,8 +119,7 @@ def main():
            (3, 0, 1, None): (3, 4)},    # the send to pin
           [((3, 0, 1, None), (2, 0, 9, None), 'recv')])
 
-    # Tie at the same epoch prefers the SEND pool: a netdep costs no XML step, a depid/deps
-    # edge may cost an expansion nop. Here the multi-epoch send finishes at 3 and the recv
+    # Tie at the same epoch prefers the SEND pool. Here the multi-epoch send finishes at 3 and the recv
     # also arrives at 3.
     check("p3: tie at k prefers the send pool",
           {(0, 0, 1, None): (0, 3),     # multi-epoch send, frees the uplink at 3
@@ -518,8 +516,8 @@ def _load_taccl_ncclize():
 
 
 def realization_tests():
-    """_realize_pacing_gates routes each edge to the carrier its kind names -- net_dep for a
-    send-sourced gate, depends for a recv-sourced one -- and _assert_gates_acyclic catches the
+    """_realize_pacing_gates puts every local gate on net_dep, send- and recv-sourced alike, and
+    none on depends, which holds data dependencies only; _assert_gates_acyclic catches the
     deadlock the runtime would otherwise hang on."""
     T = _load_taccl_ncclize()
 
@@ -553,23 +551,22 @@ def realization_tests():
     assert not a.has_dependence, "gate producer must not need a kernel dep flag"
     print("  [OK] realization: cross-tb send gate lands on net_dep, not depends")
 
-    # A RECV-sourced gate is the mirror case: it waits on a reception, the exact event the
-    # proxy already signals to the kernel, so it rides depends/depid/deps and leaves net_dep
-    # alone. The producing recv then picks up hasdep from ncclize's ordinary marking pass.
+    # A RECV-sourced gate takes the same carrier: it paces, it does not protect data, so a run
+    # that skips pacing must be able to skip it.
     r, c = recv(0, 9, 0), send(0, 2, 1)
     gpus = build([(0, [r]), (1, [c])])
     T._realize_pacing_gates(gpus, [((1, 0, 2, None), (0, 0, 9, None), 'recv')])
-    assert c.net_dep is None, "recv gate must not take the netdep carrier"
-    assert c.depends == [r], f"recv gate not realized onto depends: {c.depends}"
-    print("  [OK] realization: cross-tb recv gate lands on depends, not net_dep")
+    assert c.net_dep is r, "recv gate not realized onto net_dep"
+    assert c.depends == [], f"recv gate leaked into the data dependencies: {c.depends}"
+    print("  [OK] realization: cross-tb recv gate lands on net_dep, not depends")
 
-    # A recv that is ALREADY a data dependency of the gated send needs no second edge: the
-    # wait exists, and a duplicate would only buy an expansion nop.
+    # A recv that is ALREADY a data dependency of the gated send needs no gate: the wait
+    # exists.
     r, c = recv(0, 9, 0), send(0, 2, 1)
     c.depends = [r]
     gpus = build([(0, [r]), (1, [c])])
     T._realize_pacing_gates(gpus, [((1, 0, 2, None), (0, 0, 9, None), 'recv')])
-    assert c.depends == [r], f"recv gate duplicated an existing dependency: {c.depends}"
+    assert c.depends == [r] and c.net_dep is None, "recv gate duplicated an existing dependency"
     print("  [OK] realization: recv gate not duplicated onto an existing dependency")
 
     # The producer key is looked up in the pool its kind names. A send and a recv can share a
@@ -579,7 +576,7 @@ def realization_tests():
     sr, rr, c = send(0, 9, 0), recv(0, 9, 0), send(0, 2, 1)
     gpus = build([(0, [sr]), (1, [rr]), (2, [c])])
     T._realize_pacing_gates(gpus, [((1, 0, 2, None), (0, 0, 9, None), 'recv')])
-    assert c.depends == [rr] and c.net_dep is None, "kind did not disambiguate the shared key"
+    assert c.net_dep is rr and c.depends == [], "kind did not disambiguate the shared key"
     c2 = send(0, 3, 1)
     gpus = build([(0, [sr]), (1, [rr]), (2, [c2])])
     T._realize_pacing_gates(gpus, [((1, 0, 3, None), (0, 0, 9, None), 'send')])

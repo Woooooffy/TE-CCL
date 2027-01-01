@@ -81,8 +81,9 @@ class _Op:
     # in sequence, so the concurrency piece_rate assumes does not exist there and the
     # rate is widened to the group's total. None means "emit cnt * piece_rate".
     emit_rate: float = None
-    # Send-pacing gate: the send op that must FINISH ON THE WIRE before this send may
-    # be posted. Emitted as netdepid/netdeps, a separate axis from depends/depid/deps
+    # Pacing gate: the op of this GPU that must be over before this send may be posted -- a
+    # send finished on the wire, or a recv whose bytes have landed. Emitted as
+    # netdepid/netdeps, so that depends/depid/deps are data dependencies and nothing else
     # -- see _realize_pacing_gates. None means this send is ungated.
     net_dep: object = None
     # NVLink ordering gate: the send op, on this GPU, that must be done before this NVLink send
@@ -643,8 +644,7 @@ def _widen_rates_for_tb_serialization(gpus):
 
 
 def _realize_pacing_gates(gpus, pacing_gates):
-    """Attach the caller's pacing gate manifest to each gated send, on the carrier the
-    edge's kind names.
+    """Attach the caller's pacing gate manifest to each gated send.
 
     ``pacing_gates`` is a list of ``(consumer_key, producer_key, kind)`` edges. Each key is
     an op identity ``(step, gpu, peer, path_key)`` -- for a send that reads (step, src, dst,
@@ -655,10 +655,12 @@ def _realize_pacing_gates(gpus, pacing_gates):
     REALIZES it, because only here do ops have the threadblock ids and post-nop-expansion step
     indices an XML edge needs. Consumers are always sends; producers are sends or recvs.
 
-    The two kinds ride different runtime carriers because they are discharged by different
-    agents, and picking the wrong one buys the wrong guarantee:
+    Every local gate is carried by ``net_dep`` (emitted as ``netdepid``/``netdeps``), whatever
+    produces it, and never by ``depends``: ``depid``/``deps`` are exactly the data dependencies,
+    so a runtime may skip every ``netdepid`` and still deliver the right bytes, and a run
+    without pacing is really without it. What the named step is says when the gate opens:
 
-    ``kind='send'`` -> ``net_dep`` (emitted as ``netdepid``/``netdeps``). "This send must not
+    ``kind='send'``: the producer is a send. "This send must not
     go out on the wire until that one has landed." Only the proxy thread can honour it, by
     withholding the ``isend`` until the NIC reports the producer's bytes away; the GPU kernel
     has no network-side information to decide it. Encoding it as a ``depends`` entry would
@@ -684,22 +686,19 @@ def _realize_pacing_gates(gpus, pacing_gates):
     survives to be warned about is a genuine oddity: two deliveries into the notifier that begin
     in the same step but, having different durations, land at different times.
 
-    ``kind='recv'`` -> ``depends`` (emitted as ``depid``/``deps``). "This send must not start
-    until those bytes have arrived." That event is precisely the one the proxy already signals
-    to the kernel when it marks a recv slot filled, and ``depid``/``deps`` is precisely the
-    kernel's existing wait on it. So a recv-sourced gate needs no new runtime construct and is
-    strictly more accurate on this path than a netdep would be: netdeps are enforced against a
-    transmission count, which says nothing about a *reception*. It rides ``depends`` even
-    though its PURPOSE is pacing rather than data readiness -- the runtime edge is identical,
-    and the producing recv gets its ``hasdep`` flag from the ordinary marking pass below.
+    ``kind='recv'``: the producer is a recv. "This send must not start until those bytes have
+    arrived." The gate opens when that step completes, not on a transmission count: a runtime
+    must look at the named step's type. A recv that is already a data dependency of the send
+    gets no gate, since the wait is there. The producing recv carries no ``hasdep`` on the
+    gate's account, so a runtime that publishes the progress of marked steps only must also
+    publish the steps named by a ``netdepid`` (as for ``nvdepid``).
 
     A key can map to several ops when ``make_intervals`` splits one epoch's transfer into
     non-contiguous offset runs; those share a threadblock and run in step order, so gating on
     the producer key's LAST op (all its bytes done) suffices, and every consumer op of the key
     inherits the gate. Gates whose endpoints land in the same threadblock are dropped: one
     threadblock is one connection, whose FIFO already orders its own ops, so the edge is
-    redundant. (For ``depends`` that drop is also done downstream by nop expansion; doing it
-    here keeps both kinds symmetric and keeps a redundant edge from reaching the cycle check.)
+    redundant.
 
     ``_finish_before_start_gates`` emits at most one LOCAL edge ('send' or 'recv') and at most
     one 'remote' edge per consumer key, so a send carries at most one gate per carrier -- which
@@ -708,9 +707,7 @@ def _realize_pacing_gates(gpus, pacing_gates):
     edge is a best-effort fallback for a runtime that ignores the remote one.
     Several sends in ONE threadblock may each carry their own gate; that is an ordinary
     schedule and is not reduced here. Requires ``op.block_rbid`` to be assigned already;
-    ``op.idx`` is read later, at XML emission. A ``send`` edge must therefore run before nop
-    expansion assigns ``idx``, and a ``recv`` edge must run before it too, so that its extra
-    ``depends`` entry is expanded like any other.
+    ``op.idx`` is read later, at XML emission.
     """
     send_ops = defaultdict(list)
     recv_ops = defaultdict(list)
@@ -748,15 +745,12 @@ def _realize_pacing_gates(gpus, pacing_gates):
         for op in consumers:
             if op.block_rbid == producer.block_rbid:
                 continue  # same connection: the FIFO already orders these
-            if kind == 'send':
-                assert op.net_dep is None or op.net_dep is producer, (
-                    f'send {consumer_key} was given two different pacing gates; the XML carries '
-                    f'one netdepid/netdeps per step')
-                op.net_dep = producer
-            elif producer not in op.depends:
-                # Already a data dependency? Then the wait exists and the gate is satisfied
-                # by it; adding a duplicate would only cost an expansion nop.
-                op.depends.append(producer)
+            if kind == 'recv' and producer in op.depends:
+                continue  # already a data dependency: the wait exists
+            assert op.net_dep is None or op.net_dep is producer, (
+                f'send {consumer_key} was given two different pacing gates; the XML carries '
+                f'one netdepid/netdeps per step')
+            op.net_dep = producer
     _number_remote_notifications(remote_pairs)
 
 
@@ -1177,11 +1171,8 @@ def _assert_gates_acyclic(gpus):
     quantifiers over step ranges are needed: the classic failure is a gate A.1 -> B.0 crossed with
     a data dependency B.1 -> A.0, which closes through the two threadblocks' program order.
 
-    All the gate carriers are covered: a send-sourced gate is read off ``net_dep``, an NVLink
-    ordering gate off ``nv_dep``, a
-    recv-sourced one is already indistinguishable from a data dependency here because it IS one
-    on the wire (see _realize_pacing_gates) and arrives through ``depends``, and a remote one is
-    followed through ``remote_dep``. The remote gate is the only edge here that crosses GPUs on
+    All the gate carriers are covered: a local pacing gate is read off ``net_dep``, an NVLink
+    ordering gate off ``nv_dep``, and a remote one is followed through ``remote_dep``. The remote gate is the only edge here that crosses GPUs on
     its own (the others do so only through the send/recv pairing implied by the schedule), which
     is exactly why it is the one that most needs this check.
 
@@ -2042,7 +2033,8 @@ def ncclize(algorithm, remap_scratch = None, channel_policy=ChannelPolicy.MatchT
 
     _widen_rates_for_tb_serialization(gpus)
 
-    # Before the pacing gates: it rewrites the data dependencies, and they add to them.
+    # Before the pacing gates: it rewrites the data dependencies, which decide whether a recv
+    # gate is needed at all.
     reordered = bool(reductions) and (fanin_all_scratch or landings is not None)
     if reordered and fanin_all_scratch:
         if instances > 1:
@@ -2052,14 +2044,9 @@ def ncclize(algorithm, remap_scratch = None, channel_policy=ChannelPolicy.MatchT
     elif reordered:
         _order_reductions_by_landing(gpus, reductions, history, empty_cells, algorithm.step_starts)
 
-    # Realize the caller's pacing gates (finish/arrival-before-start edges): a send-sourced gate
-    # onto op.net_dep (emitted as netdepid/netdeps, enforced by the proxy against the NIC), a
-    # recv-sourced one onto op.depends (emitted as depid/deps, discharged by the kernel when the
-    # proxy marks the recv slot filled). Must run HERE, between rbid assignment and the loop
-    # below: it needs block_rbid, which is assigned above; a net_dep must skip nop expansion
-    # (it is not a data dependency and costs no XML step); and a recv gate's extra depends entry
-    # must go THROUGH that expansion, and through the has_dependence marking after it, exactly
-    # like any other data dependency.
+    # Realize the caller's pacing gates (finish/arrival-before-start edges) onto op.net_dep,
+    # emitted as netdepid/netdeps. They are not data dependencies: they stay out of op.depends,
+    # skip the nop expansion below and cost no XML step. Must run after rbid assignment.
     if pacing_gates:
         _realize_pacing_gates(gpus, pacing_gates)
 
@@ -2235,26 +2222,21 @@ def ncclize(algorithm, remap_scratch = None, channel_policy=ChannelPolicy.MatchT
                 elif old_format:
                     op_elem.set('depid', '-1')
                     op_elem.set('deps', '-1')
-                # Send-sourced pacing gate: this send is withheld until op.net_dep has landed
-                # on the wire. Deliberately NOT depid/deps -- a data dependency is discharged in
-                # the kernel the moment the producer's FIFO tail bumps, which is the wrong
-                # guarantee for "that send is off the NIC". Omitted entirely when ungated, which
-                # is the runtime's default, so an unpaced schedule's XML is unchanged. The
-                # producer needs no `hasdep`: the gate is enforced against its transmission
-                # count, never against a kernel flag. A RECV-sourced pacing gate is the opposite
-                # case and is not emitted here at all -- it waits on a reception, which the
-                # kernel already observes, so _realize_pacing_gates put it on op.depends and it
-                # left through depid/deps above.
+                # Pacing gate: this send is withheld until op.net_dep is over -- off the NIC if
+                # it is a send, landed if it is a recv (see _realize_pacing_gates). Deliberately
+                # NOT depid/deps: those are the data dependencies, and for a send they open the
+                # moment the producer's FIFO tail bumps, not when its bytes are gone. Omitted
+                # entirely when ungated, which is the runtime's default, so an unpaced
+                # schedule's XML is unchanged. The producer gets no `hasdep` for it.
                 if op.net_dep is not None:
                     nd = op.net_dep
                     assert nd.block_rbid is not None and nd.idx is not None, (
-                        f'pacing gate of {op.op_type} on gpu {op.gpu} names a send that was '
+                        f'pacing gate of {op.op_type} on gpu {op.gpu} names a step that was '
                         f'never assigned a threadblock/index: rbid={nd.block_rbid} '
                         f'idx={nd.idx}')
-                    assert op.is_send and nd.is_send, (
-                        'netdepid/netdeps may only order one send against another (a recv-sourced '
-                        f'gate belongs on depid/deps); got {op.op_type} <- {nd.op_type} on gpu '
-                        f'{op.gpu}')
+                    assert op.is_send and nd.op_type not in ('nop', 're') and nd.gpu == op.gpu, (
+                        'netdepid/netdeps hold a send back behind a send or a recv of its GPU; got '
+                        f'{op.op_type} on gpu {op.gpu} <- {nd.op_type} on gpu {nd.gpu}')
                     op_elem.set('netdepid', str(nd.block_rbid))
                     op_elem.set('netdeps', str(nd.idx))
                 # NVLink ordering gate (_order_unpaced_sends): this send waits until step nvdeps of
@@ -2284,10 +2266,7 @@ def ncclize(algorithm, remap_scratch = None, channel_policy=ChannelPolicy.MatchT
                 # _finish_before_start_gates). A reader should honor just ONE of the two: a
                 # P4-aware runtime takes remotedep and may skip netdepid on that send -- when
                 # both are present, netdepid is always the fallback, and it lands earlier, so it
-                # adds nothing. A stock runtime reads netdepid and ignores remotedep. A 'recv'
-                # fallback rides depid instead, alongside real data dependencies, so depid must
-                # always be honored; it too lands no later than remotedep, so waiting on it is
-                # harmless.
+                # adds nothing. A stock runtime reads netdepid and ignores remotedep.
                 if op.remote_dep is not None:
                     producer, ordinal = op.remote_dep
                     assert op.is_send and not producer.is_send, (

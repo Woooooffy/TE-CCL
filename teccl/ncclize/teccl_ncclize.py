@@ -52,11 +52,11 @@ REMOTE_PACING_GATES = os.environ.get('TECCL_REMOTE_PACING_GATES', '1').lower() n
     '0', '', 'false', 'no', 'off')
 
 # Which local pool wins a tie between producers that land at the same instant (EXPERIMENTAL).
-# Default: the SEND pool, since a netdep costs no XML step. A send-sourced gate is discharged only
+# Default: the SEND pool. A send-sourced gate is discharged only
 # when its message completes, i.e. when the ACK of its last byte is back, so a GPU whose sends
 # chain one behind the other waits out an ack per link and keeps one message in flight.
 # TECCL_PACING_PREFER_RECV=1 prefers a recv landing at the same instant: it is discharged when its
-# data lands, with no ack to wait for, at the price of a depid that may cost an expansion nop.
+# data lands, with no ack to wait for.
 # Only ties change: the latest-landing producer still wins, since only that one pins the send.
 PACING_PREFER_RECV = os.environ.get('TECCL_PACING_PREFER_RECV', '0').lower() not in (
     '0', '', 'false', 'no', 'off')
@@ -585,9 +585,8 @@ def _finish_before_start_gates(paced_sends, remote_gates=False):
     tail on freed capacity (that P is excluded; the send that truly frees the link is
     picked).
 
-    Ties prefer the SEND pool. A send-sourced gate is free -- it rides netdepid/netdeps
-    and costs no XML step -- while a recv-sourced one is a depid/deps edge that may cost
-    an expansion nop, so the recv pool is only reached for a send the uplink cannot pin.
+    Ties prefer the SEND pool, so the recv pool is only reached for a send the uplink cannot
+    pin. Either way the edge rides netdepid/netdeps and costs no XML step.
     TECCL_PACING_PREFER_RECV=1 (PACING_PREFER_RECV) reverses the tie: a recv landing at the
     same instant wins, so the gate opens when data lands rather than when an ACK returns.
 
@@ -614,9 +613,7 @@ def _finish_before_start_gates(paced_sends, remote_gates=False):
         remote edge is the later of the two and decides. So S may carry two edges: at most
         one local ('send' or 'recv') and at most one 'remote'. Downstream readers should
         honor just ONE of them: a P4-aware runtime takes remotedep and may skip the
-        netdepid fallback, and a stock runtime takes netdepid and ignores remotedep. A
-        'recv' fallback rides depid alongside real data dependencies, so it is always
-        honored; it lands no later than the remote gate, so that costs nothing.
+        netdepid fallback, and a stock runtime takes netdepid and ignores remotedep.
 
         When nothing lands at S's destination at cstart, an arrival landing exactly at
         cstart on ANY other GPU (S's own excepted -- that is P3's pool) is used instead:
@@ -638,15 +635,14 @@ def _finish_before_start_gates(paced_sends, remote_gates=False):
         means the numbering downstream never has to break such a tie.
 
     Returns a list of (consumer_key, producer_key, kind) edges, kind being 'send',
-    'recv' or 'remote'. The kind picks the RUNTIME CARRIER and cannot be inferred from
+    'recv' or 'remote'. The kind says what the producer is and cannot be inferred from
     the keys:
     a recv key (step, dst, src, path_key) is indistinguishable from the key of a real
     send on the reverse edge at the same step, which bidirectional traffic produces.
     A 'send' edge orders one send behind another ON THE WIRE and is carried by
-    netdepid/netdeps, which the proxy thread enforces against the NIC. A 'recv' edge
-    is discharged the moment the proxy marks the recv slot filled -- exactly the event
-    depid/deps already encodes and the GPU kernel already waits on -- so it rides that
-    path instead. A 'remote' edge names a recv on ANOTHER GPU and rides
+    netdepid/netdeps, which the proxy thread enforces against the NIC. A 'recv' edge rides
+    the same pair, naming a recv step, and opens when that step's bytes have landed; it is
+    never written as depid/deps, which are data dependencies only. A 'remote' edge names a recv on ANOTHER GPU and rides
     remotedep/remotedeps + remotenotify. See taccl_ncclize._realize_pacing_gates.
     """
     from collections import defaultdict as _dd
@@ -665,8 +661,7 @@ def _finish_before_start_gates(paced_sends, remote_gates=False):
         csrc = key[1]
         cuplink = _send_uplink(key)
         # (time, kind_rank, uplink_rank, key), maximised: the latest-landing eligible
-        # producer. kind_rank breaks a tie at equal time toward the SEND pool (a netdep
-        # costs no XML step); uplink_rank then breaks a tie among sends toward S's own
+        # producer. kind_rank breaks a tie at equal time toward the SEND pool; uplink_rank then breaks a tie among sends toward S's own
         # uplink, whose producer frees the very link S needs.
         best = None
         for pfin, puplink, pkey in by_src.get(csrc, ()):
