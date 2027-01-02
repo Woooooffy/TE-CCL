@@ -12,7 +12,7 @@ to end, and a switch replicates a stream at the rate it receives it, so the slow
 paces all of it. Rates are not stored -- `volume * bytes_per_chunk / (span * epoch_duration)` is the
 rate in whichever units the holder works in.
 
-See teccl/hierarchy/switch_copy_design.md.
+See teccl/hierarchy/docs/switch_copy_design.md.
 """
 import json
 from collections import defaultdict

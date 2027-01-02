@@ -1224,7 +1224,7 @@ def parse_reduces(schedule, collective_name, port_qualify=None, gpu_ranks=None, 
     one chunk at it, and check_implements' union proves every contribution reaches its owner).
 
     A record with several legs is an IN-SWITCH reduction: the legs meet at reducing switches,
-    which sum them, and the receiver takes ONE merged stream (teccl/reduction_design.md 8.3).
+    which sum them, and the receiver takes ONE merged stream (teccl/docs/reduction_design.md 8.3).
     Every leg of it gets the record's `routes.ReduceTree` as its path key, which ncclize turns
     into one send per contributor and ONE receive at the receiver whose peer is the contributor
     tuple (`recv="c1,c2"` in the XML). `merge=False` gives each leg its own unicast key instead:
@@ -1458,7 +1458,7 @@ def build_switch_routes(flow_manifest, switch_rank_map, programmable_switches=No
     where each copy goes, in the dense numbering used elsewhere ({'type': 'gpu'|'switch', 'id'});
     it is debug, a reader can check any port against it.
 
-    An IN-SWITCH REDUCTION (a routes.ReduceTree, teccl/reduction_design.md 8.3) is a flow too:
+    An IN-SWITCH REDUCTION (a routes.ReduceTree, teccl/docs/reduction_design.md 8.3) is a flow too:
     its `flows` entry is {'dst_gpu', 'legs': [{'src_gpu', 'switches'}]}, the switch path from every
     contributor, and every switch on it forwards the (merged) stream to its one next hop. A switch
     where two or more of the tree's streams meet also carries
@@ -2169,7 +2169,7 @@ def write_layout_sidecar(xml_path, schedule, algo):
 
 
 # A same-step fan-in partial at least this large (bytes) is reduced by a chained rrc instead of
-# scratch + `re` (taccl_ncclize.ncclize, teccl/reduction_design.md section 8.2.2). Measured on
+# scratch + `re` (taccl_ncclize.ncclize, teccl/docs/reduction_design.md section 8.2.2). Measured on
 # the 3-node V100 testbed, 2026-11-28: the chain wins from 256 KB up and loses ~4 us at 16 KB;
 # 64 KB was not measured, so the crossover is somewhere in (16 KB, 256 KB].
 FANIN_CHAIN_MIN_BYTES = 256 * 1024

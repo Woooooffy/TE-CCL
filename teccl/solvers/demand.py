@@ -160,7 +160,7 @@ def write_demand(path: str, request: DemandRequest, generated_by: str = "") -> N
 
 @dataclass(frozen=True, eq=False)
 class Demand:
-    """What a solve must satisfy, with what its entries MEAN (teccl/reduction_design.md, 3.1).
+    """What a solve must satisfy, with what its entries MEAN (teccl/docs/reduction_design.md, 3.1).
 
     `tensor[s][t][c] > 0` relates GPU t to the identity (s, c). Without `combining`, t WANTS a copy
     of (s, c) from s (fan-out: AllGather, Broadcast, AllToAll, Gather). With `combining`, t

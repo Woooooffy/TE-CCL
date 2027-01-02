@@ -18,7 +18,7 @@ resulting flows can be read off by eye.
 All links are zero-alpha and, except where a test explicitly slows one down, carry exactly one
 chunk per epoch, so latency alone cannot separate the alternatives.
 
-See teccl/examples/objective_lexicographic_test.py for what each is expected to show.
+See teccl/examples/tests/objective_lexicographic_test.py for what each is expected to show.
 """
 from teccl.input_data import TopologyParams
 from teccl.topologies.topology import Topology

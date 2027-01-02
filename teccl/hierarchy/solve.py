@@ -392,7 +392,7 @@ def cell_switch_copy(ctx: LevelContext, problem: "Subproblem") -> bool:
     instance = getattr(getattr(ctx, "user_input", None), "instance", None)
     if getattr(instance, "reduction_dual", False):
         # The dual of a reduction: a cell switch's copy is, mirrored, an in-switch merge (NVLS
-        # reduce), so it may copy only if it can reduce (teccl/reduction_design.md, 5.1).
+        # reduce), so it may copy only if it can reduce (teccl/docs/reduction_design.md, 5.1).
         # Otherwise partials go unicast to a GPU and merge there.
         return bool(getattr(topo, "reducing_switch_indices", ()))
     if set(getattr(topo, "programmable_switch_indices", topo.switch_indices)):

@@ -3,7 +3,7 @@ explain and rebuild the hetero Case 1 W3 files before that date (`..._w3_*_z12_s
 
 It writes the EXPECTED traffic instead of a sampled batch, and places the hot experts by a fixed rule:
 `spread` deals them out in GPU order, so the hottest 8 share a host of 8 GPUs, and `packed` puts the
-hottest together, which about 1 random placement in 50,000 does. See teccl/moe_workloads.md.
+hottest together, which about 1 random placement in 50,000 does. See teccl/docs/moe_workloads.md.
 """
 from typing import Optional, Sequence, Union
 

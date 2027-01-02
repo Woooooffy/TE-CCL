@@ -37,7 +37,7 @@ for -- in place of the one-delivery rule above. The order, the ledger and the st
 and so is the theorem: a joined record still starts after each of its predecessors lands, so it is
 still placed after them.
 
-WHY THIS IS SAFE (Theorem 3 of teccl/reduction_design.md, section 6.2). The ledger only ever holds
+WHY THIS IS SAFE (Theorem 3 of teccl/docs/reduction_design.md, section 6.2). The ledger only ever holds
 placed records and satisfies every row, so capacity holds for any order. If every link window of every
 record starts at the record's own start, then in this order a record's original start always still
 fits at its turn: everything placed before it started no later than it did and only moved earlier,

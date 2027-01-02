@@ -1,4 +1,4 @@
-"""Write the AllToAllV / AllGatherV test-case suite (teccl/demand_input_design.md §11) as solver
+"""Write the AllToAllV / AllGatherV test-case suite (teccl/docs/demand_input_design.md §11) as solver
 input JSONs and the demand files they read.
 
     PYTHONPATH=. python -m teccl.examples.a2av_suite.gen_inputs [outdir]

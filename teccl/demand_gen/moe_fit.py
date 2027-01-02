@@ -4,7 +4,7 @@
 
 A trace says which experts each token picked. It has no GPUs: `fit` puts its requests on GPUs, and
 counts how often the tokens of each GPU picked each expert. The preference file holds those counts, so
-a demand file can be regenerated without the trace. teccl/moe_workloads.md, section 2.1.
+a demand file can be regenerated without the trace. teccl/docs/moe_workloads.md, section 2.1.
 """
 import json
 import os

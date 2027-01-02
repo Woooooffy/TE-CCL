@@ -59,7 +59,7 @@ class MILPFormulation(BaseFormulation):
             if self.switch_copy else ())
         if user_input.instance.reduction_dual:
             # The dual of a reduction: a copy here is a merge there, so a switch may copy only if
-            # it can reduce (teccl/reduction_design.md, 5.1). Every copy decision reads
+            # it can reduce (teccl/docs/reduction_design.md, 5.1). Every copy decision reads
             # copies_at(), so this one line keeps the switch rule, class_copies, the acyclicity
             # rows and the forest extraction consistent.
             self.copy_switches &= frozenset(getattr(topology, "reducing_switch_indices", ()) or ())
@@ -1042,7 +1042,7 @@ class MILPFormulation(BaseFormulation):
             f'Finished adding switch acyclicity constraints in {time.time() - start}')
 
     def switch_reduction_constraints(self) -> None:
-        """In-switch reduction resources, for the dual of a reduction (teccl/reduction_design.md,
+        """In-switch reduction resources, for the dual of a reduction (teccl/docs/reduction_design.md,
         5.2, 5.4). A copy of (s, c) in class b at switch i in epoch k is, mirrored, a merge of that
         many streams, so with out_b = the class-b copies leaving i:
 

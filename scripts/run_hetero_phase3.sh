@@ -78,11 +78,11 @@ EXTRA=("$@")
 # and the phase-4 stitch (epoch layout, precedence levels, chunk-label addressing). Failing here
 # means not burning solver time on a broken lower half.
 echo "=== [1/5] Gurobi-free structural tests ==="
-srun python -m teccl.examples.hierarchy_level_chunk_test
-srun python -m teccl.examples.hierarchy_volume_snap_test
-srun python -m teccl.examples.hierarchy_identity_resolution_test
+srun python -m teccl.examples.tests.hierarchy_level_chunk_test
+srun python -m teccl.examples.tests.hierarchy_volume_snap_test
+srun python -m teccl.examples.tests.hierarchy_identity_resolution_test
 srun python -m teccl.examples.hierarchy_intra_solve_test
-srun python teccl/ncclize/pacing_gates_test.py
+srun python teccl/ncclize/tests/pacing_gates_test.py
 
 echo "=== [2/5] hetero coarse solve -> identity resolution -> phase-3 -> phase-4 stitch: collective=${COLL}, LP arm ==="
 srun python -m teccl.examples.hierarchy_coarse_solve_hetero "${COLL}" lp "${EXTRA[@]}"
@@ -91,12 +91,12 @@ srun python -m teccl.examples.hierarchy_coarse_solve_hetero "${COLL}" lp "${EXTR
 # cross-stage invariants: whole sub-chunk volumes, delivery coverage for every (identity, gpu),
 # fine-link capacity on BOTH ends per coarse epoch, and peak intra rounds within one coarse epoch.
 echo "=== [3/5] pipeline replay invariants (resolution + phase-3) ==="
-srun python -m teccl.examples.hierarchy_pipeline_replay_test
+srun python -m teccl.examples.tests.hierarchy_pipeline_replay_test
 
 # Same replay carried one stage further, through the stitch, plus the unit oracles for the epoch
 # layout. Re-runs against the schedule the coarse solve just wrote.
 echo "=== [4/5] stitch replay + epoch-layout oracles ==="
-srun python -m teccl.examples.hierarchy_stitch_test
+srun python -m teccl.examples.tests.hierarchy_stitch_test
 
 # The flat schedule is an ordinary fine-topology schedule, so ncclize consumes it with no hierarchy
 # awareness. Algorithm.make_implementation runs check_implements(), which independently validates

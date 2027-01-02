@@ -1,6 +1,6 @@
 """Replay every hetero W1 schedule (teccl/examples/hetero_case1_w1_gen.py, hetero_case2_w1_gen.py) and
 check it, from the JSON alone: no teccl import, link rates typed in from section 2 of
-teccl/hetero_case1_design.md and teccl/hetero_case2_design.md.
+teccl/docs/hetero_case1_design.md and teccl/docs/hetero_case2_design.md.
 
     python teccl/examples/hetero_case1_w1_check.py [1a 1b 1c 2a]   (repo root; default Case 1; exit 1
                                                                     on any problem)

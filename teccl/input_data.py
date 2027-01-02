@@ -32,7 +32,7 @@ class TopologyParams:
     # Switches that can REDUCE in the network (SHARP, NVLS, a Tofino aggregator): a subset of the
     # programmable switches. None => none, so a reducing collective reduces at GPUs only. Read
     # only by a reducing collective, whose dual solve may copy exactly at these switches
-    # (teccl/reduction_design.md, section 5).
+    # (teccl/docs/reduction_design.md, section 5).
     reducing_switch_indices: tuple = None
     # Per reducing switch, the resources an in-switch reduction uses (section 5.2-5.4). None =>
     # unbounded. reduce_state_gb: memory for partial sums, in GB. reduce_max_fanin: streams one
@@ -114,7 +114,7 @@ class Collective(Enum):
     GATHER = 3    # every (non-root) GPU sends its distinct data to a single root GPU
     BROADCAST = 4 # a single root GPU sends its data to every other GPU
     # Reducing collectives, solved as their multicast dual on the transposed topology and mirrored
-    # in time (teccl/reduction.py, teccl/reduction_design.md).
+    # in time (teccl/reduction.py, teccl/docs/reduction_design.md).
     REDUCE_SCATTER = 5  # GPU s ends with the reduction of every GPU's shard s
     REDUCE = 6          # the root ends with the reduction of every GPU's data
 
@@ -456,7 +456,7 @@ class InstanceParams:
     #   int       b identities of one holder GPU; must divide every holder's class size. A b past
     #             the holder class (between "holder" and "cell") must divide every cell's class
     #             instead, and its bundles span the cell's holders as under "cell".
-    # See teccl/hierarchy/milp_design.md §2.1 and hierarchy.milp_routing.
+    # See teccl/hierarchy/docs/milp_design.md §2.1 and hierarchy.milp_routing.
     milp_chunking: Union[str, int, List] = "holder"
     # How every hierarchy level picks its chunk unit, as a ChunkPolicy (teccl/solvers/quantize.py):
     # {"unit": U, "rounding": "exact" | "ceil"} or a bare unit U, scalar or a per-level list. U is

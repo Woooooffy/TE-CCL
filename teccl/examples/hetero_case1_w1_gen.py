@@ -1,4 +1,4 @@
-"""Write the hetero Case 1 W1 inputs (FSDP AllGatherV / ReduceScatterV; teccl/hetero_case1_design.md
+"""Write the hetero Case 1 W1 inputs (FSDP AllGatherV / ReduceScatterV; teccl/docs/hetero_case1_design.md
 section 4): 1a / 1b / 1c x N1 / N2 / N2t x hierarchical / flat x with / without in-network support.
 
     PYTHONPATH=. python -m teccl.examples.hetero_case1_w1_gen [outdir]

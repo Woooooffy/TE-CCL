@@ -1,6 +1,6 @@
 """
 The forcing fixture for CELL RELAY -- a coarse path that store-and-forwards through an
-intermediate CELL. See teccl/hierarchy/cell_relay_design.md.
+intermediate CELL. See teccl/hierarchy/docs/cell_relay_design.md.
 
 No other topology in this repo forces transit. Rail-optimized, hetero and the two-pod variants all
 reach every peer through switches, so every coarse path is `U -> switch(es) -> V` and the whole

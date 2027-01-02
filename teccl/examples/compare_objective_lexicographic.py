@@ -1,5 +1,5 @@
 """
-Run all the objective probes (teccl.examples.objective_lexicographic_test) under the NEW
+Run all the objective probes (teccl.examples.tests.objective_lexicographic_test) under the NEW
 hierarchical objective (ObjectiveType.LEXICOGRAPHIC, 6) and the paper's objective
 (ObjectiveType.PAPER, 3), on BOTH the MILP and the LP formulation, and aggregate what each
 combination chose.
@@ -19,7 +19,7 @@ Needs Gurobi. Run from the repo root (in the teccl env):
     python -m teccl.examples.compare_objective_lexicographic
 """
 from teccl.input_data import Formulation, ObjectiveType
-from teccl.examples.objective_lexicographic_test import (
+from teccl.examples.tests.objective_lexicographic_test import (
     FORMULATIONS, TESTS, build_topology, metrics, solve)
 from teccl.topologies.objective_probes import (DirectVsSwitch, FastSwitchVsRelay,
                                                OneVsTwoSwitch, SlowSwitchVsRelay)

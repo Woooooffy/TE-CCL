@@ -1,4 +1,4 @@
-// Fixture: hosts with different interiors, for teccl/examples/hierarchy_mesh_solve_test.py.
+// Fixture: hosts with different interiors, for teccl/examples/tests/hierarchy_mesh_solve_test.py.
 //   srv0, srv1   H200 NVL server: 4 GPUs linked pairwise by a 4-way NVLink bridge (150 GB/s each way
 //                per pair), no switch. Two 400G NICs, each shared by two GPUs over PCIe Gen5 x16.
 //   srv2         DGX H100: 8 GPUs on an NVSwitch, one 400G NIC each.

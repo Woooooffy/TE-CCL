@@ -1,5 +1,5 @@
 """
-Reducing collectives (ReduceScatter, Reduce) by time reversal. See teccl/reduction_design.md.
+Reducing collectives (ReduceScatter, Reduce) by time reversal. See teccl/docs/reduction_design.md.
 
 A reducing collective is solved as its multicast DUAL -- ReduceScatter as AllGather, Reduce(r) as
 Broadcast(r) -- on the TRANSPOSED topology, and the dual's schedule is mirrored in time. The mirror

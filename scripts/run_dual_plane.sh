@@ -85,8 +85,8 @@ collect_gurobi_logs() {
 
 # Structural checks first: seconds, no Gurobi. Failing here means not burning solver time.
 echo "=== [1/4] Gurobi-free structural checks ==="
-srun python -m teccl.examples.hierarchy_identity_resolution_test
-srun python -m teccl.examples.hierarchy_crossbar_solve_test
+srun python -m teccl.examples.tests.hierarchy_identity_resolution_test
+srun python -m teccl.examples.tests.hierarchy_crossbar_solve_test
 srun python - <<'PY'
 from teccl.input_data import TopologyParams
 from teccl.hierarchy.abstract import abstract

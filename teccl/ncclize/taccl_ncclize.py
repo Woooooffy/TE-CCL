@@ -873,7 +873,7 @@ def _order_reductions_by_landing(gpus, reductions, history, empty_cells, starts)
     them in: a slow network partial that starts first and lands last would come first, and every
     NVLink partial of the slot that landed long before would wait for it -- holding its connection
     slot and its whole threadblock, and with them the partials of other shards queued behind
-    (teccl/reduction_design.md, section 8.2.3). In landing order a reduction only ever waits for
+    (teccl/docs/reduction_design.md, section 8.2.3). In landing order a reduction only ever waits for
     one that was due earlier.
 
     `reductions` maps each op that writes an accumulator (`r`, `rrc`, or the `re` of a scratch
@@ -1494,7 +1494,7 @@ def ncclize(algorithm, remap_scratch = None, channel_policy=ChannelPolicy.MatchT
     # race on a read-modify-write, and ordering the rrc ops themselves would hold the second
     # SENDER until the first reduction finished, once its connection FIFO fills. So only the
     # first partial of a step is received with rrc, and every further one is lowered one of two
-    # ways (teccl/reduction_design.md, section 8.2.2):
+    # ways (teccl/docs/reduction_design.md, section 8.2.2):
     #   scratch  a plain recv into a fresh scratch slot, followed (in the same threadblock) by a
     #            local `re` that adds the slot into the accumulator. The receives all run
     #            concurrently; only the local reductions are ordered, each `re` after the
@@ -1824,7 +1824,7 @@ def ncclize(algorithm, remap_scratch = None, channel_policy=ChannelPolicy.MatchT
             # route's traffic and leave the switch with packets it has an entry
             # for but cannot match. Nothing structurally forbids it, so assert it.
             # An in-switch reduction's route is (receiver, ReduceTree), its legs' sends and the
-            # merged recv all carry its one id (teccl/reduction_design.md 8.3).
+            # merged recv all carry its one id (teccl/docs/reduction_design.md 8.3).
             if isinstance(path_key, ReduceTree):
                 route = (dst, path_key)
             else:
@@ -2165,7 +2165,7 @@ def ncclize(algorithm, remap_scratch = None, channel_policy=ChannelPolicy.MatchT
                         else str(tb.send))
             # The mirror for an in-switch reduction: a merged recv threadblock takes ONE stream
             # that the switches summed from every listed contributor, so `recv` is their sorted
-            # rank list (teccl/reduction_design.md 8.3); a stock runtime cannot parse it, by design.
+            # rank list (teccl/docs/reduction_design.md 8.3); a stock runtime cannot parse it, by design.
             tb_elem.set('recv', ','.join(map(str, tb.recv)) if isinstance(tb.recv, tuple)
                         else str(tb.recv))
             tb_elem.set('chan', str(tb.channel))

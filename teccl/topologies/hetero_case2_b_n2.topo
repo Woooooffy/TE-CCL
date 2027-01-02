@@ -1,6 +1,6 @@
 // Heterogeneous Case 2b: 1 x DGX B200 + 2 x DGX H100 + 2 x RTX PRO 6000 server + 2 x H200 NVL server,
 // 48 GPUs, network N2.
-// Design: teccl/hetero_case2_design.md (section 3).
+// Design: teccl/docs/hetero_case2_design.md (section 3).
 //
 // HOSTS. Every rate is PER DIRECTION (each link carries that much each way).
 //   DGX B200        8 GPUs, NVSwitch 900 GB/s per GPU, one 400G NIC per GPU: 400 GB/s per host

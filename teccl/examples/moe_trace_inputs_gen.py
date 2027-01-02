@@ -1,4 +1,4 @@
-"""Write the solver inputs of the MoE demands taken from real routing traces (teccl/moe_workloads.md
+"""Write the solver inputs of the MoE demands taken from real routing traces (teccl/docs/moe_workloads.md
 section 2.1): one 64-GPU group on the 256-GPU clusters, the other 192 GPUs idle.
 
     PYTHONPATH=. python -m teccl.examples.moe_trace_inputs_gen [outdir]

@@ -95,12 +95,12 @@ EXTRA=("$@")
 # regression gate on shared machinery, not a rail-specific check. Failing here means not burning
 # solver time on a broken lower half.
 echo "=== [1/5] Gurobi-free structural tests (shared machinery, hetero fixtures) ==="
-srun python -m teccl.examples.hierarchy_level_chunk_test
-srun python -m teccl.examples.hierarchy_volume_snap_test
-srun python -m teccl.examples.hierarchy_identity_resolution_test
-srun python -m teccl.examples.hierarchy_crossbar_solve_test
-srun python -m teccl.examples.hierarchy_ring_solve_test
-srun python teccl/ncclize/pacing_gates_test.py
+srun python -m teccl.examples.tests.hierarchy_level_chunk_test
+srun python -m teccl.examples.tests.hierarchy_volume_snap_test
+srun python -m teccl.examples.tests.hierarchy_identity_resolution_test
+srun python -m teccl.examples.tests.hierarchy_crossbar_solve_test
+srun python -m teccl.examples.tests.hierarchy_ring_solve_test
+srun python teccl/ncclize/tests/pacing_gates_test.py
 
 echo "=== [2/5] rail coarse solve -> identity resolution -> phase-3 -> phase-4 stitch: collective=${COLL}, LP arm ==="
 srun python -m teccl.examples.hierarchy_coarse_solve_rail "${COLL}" lp "${EXTRA[@]}"
@@ -111,10 +111,10 @@ srun python -m teccl.examples.hierarchy_coarse_solve_rail "${COLL}" lp "${EXTRA[
 # inline by step [2/5] itself (whole sub-chunk volumes, fine-link capacity per coarse epoch, the
 # phase-3 rounds-fit-epoch certificate, and the stitch's causality + coverage back-trace).
 echo "=== [3/5] pipeline replay invariants (resolution + phase-3, hetero fixture) ==="
-srun python -m teccl.examples.hierarchy_pipeline_replay_test
+srun python -m teccl.examples.tests.hierarchy_pipeline_replay_test
 
 echo "=== [4/5] stitch replay + epoch-layout oracles (hetero fixture) ==="
-srun python -m teccl.examples.hierarchy_stitch_test
+srun python -m teccl.examples.tests.hierarchy_stitch_test
 
 # The flat schedule is an ordinary fine-topology schedule, so ncclize consumes it with no hierarchy
 # awareness. Algorithm.make_implementation runs check_implements(), which independently validates

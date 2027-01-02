@@ -24,7 +24,7 @@ teccl/hierarchy/lowering.py. What differs, and lives here:
     column is decided by the lowering, whole chunks to whole columns: this level never refines
     (Q == 1) and never snaps.
 
-See teccl/hierarchy/milp_design.md.
+See teccl/hierarchy/docs/milp_design.md.
 """
 import logging
 from collections import defaultdict

@@ -16,7 +16,7 @@ hop, as port_split gave each LINK of the tree one -- so branches sharing a link 
 Flow ids (`mscclflowid`) are a bijection with routes, and channels are partitioned by route, so
 both the switch table and the channel allocator key on the same object. The helpers below are the
 only place that tells the kinds apart. See multicast_output_design.md and
-teccl/reduction_design.md section 8.3.
+teccl/docs/reduction_design.md section 8.3.
 """
 from dataclasses import dataclass
 from itertools import repeat

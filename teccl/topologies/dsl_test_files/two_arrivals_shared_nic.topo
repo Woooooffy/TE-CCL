@@ -1,4 +1,4 @@
-// Fixture for teccl/solvers/milp_trace_test.py: two copies of a chunk on one link out of a copying
+// Fixture for teccl/solvers/tests/milp_trace_test.py: two copies of a chunk on one link out of a copying
 // switch. gpu0 reaches `sw` through two NICs. gpu1 and gpu2 share one NIC, which cannot copy (pcie), so
 // a chunk both want from the network crosses sw -> nic2 twice. `sw` may do that only if the chunk
 // reached it twice, once through each of gpu0's NICs.

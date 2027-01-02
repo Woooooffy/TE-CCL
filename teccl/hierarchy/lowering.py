@@ -481,7 +481,7 @@ class _HostModel:
                 f"host {self.host}: its volumes have no placement on its GPUs in whole chunks ({why}). A "
                 f"coarse link is the sum of its GPUs' own links; what fits the sum does not fit the "
                 f"parts here. If one GPU's link carries less than a chunk per epoch, pin a longer "
-                f"epoch_duration for this level (teccl/solvers/milp_nonuniform_links.md, I4).")
+                f"epoch_duration for this level (teccl/solvers/docs/milp_nonuniform_links.md, I4).")
         self.values = np.rint(np.where(integer > 0, x, 0.0)).astype(int)
 
     def __getitem__(self, columns: np.ndarray) -> np.ndarray:

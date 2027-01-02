@@ -1,5 +1,5 @@
 """Write the hetero Case 1 W3 inputs (MoE dispatch / combine between an attention pool and an expert
-pool; teccl/hetero_case1_design.md section 4): 1a / 1b / 1c x N1 / N2 / N2t x
+pool; teccl/docs/hetero_case1_design.md section 4): 1a / 1b / 1c x N1 / N2 / N2t x
 dispatch / combine x three expert loads.
 
     PYTHONPATH=. python -m teccl.examples.hetero_case1_w3_gen [outdir]
@@ -9,7 +9,7 @@ Per setup, in `outdir` (default teccl/examples/sample_inputs), six hierarchical 
 
     even        every expert equally popular
     pop04       popularity 0.4: the skew of a typical layer in real routing
-    pop08       popularity 0.8: that of the most skewed layers (teccl/moe_workloads.md)
+    pop08       popularity 0.8: that of the most skewed layers (teccl/docs/moe_workloads.md)
 
 One seed for all, so the three loads put their experts on the same GPUs and a combine is the exact
 transpose of its dispatch.
@@ -20,7 +20,7 @@ teccl.demand_gen moe-sample`, whose command each file records). It depends on ne
 network, so all the setups share the six files.
 
 No flat inputs: on the loads used before 2026-12-27 hierarchical was within 3.4 % of the fluid optimum
-(teccl/hetero_test_plan.md, G6), as good as flat, whose skewed schedules mostly do not lower to XML.
+(teccl/docs/hetero_test_plan.md, G6), as good as flat, whose skewed schedules mostly do not lower to XML.
 
 The root is an LP under skew, because sending each chunk straight from its GPU is far from the epoch
 bound there and is refused (hierarchy.solve._closed_form_level). In a combine the hot expert GPU can

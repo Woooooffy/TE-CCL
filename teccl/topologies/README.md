@@ -38,7 +38,7 @@ Per-node attributes are read where TE-CCL has a use for them: `radix=8` bounds a
 count (an over-subscribed fabric then fails at construction rather than emitting ports no switch
 has), and `passive=1` marks a GPU that forwards but bears no demand.
 
-Requires `lark`. Run the tests with `conda run -n teccl python teccl/topologies/dsl_topology_test.py`.
+Requires `lark`. Run the tests with `conda run -n teccl python teccl/topologies/tests/dsl_topology_test.py`.
 
 ## Link rates are per direction (decided 2026-12-25)
 
@@ -50,7 +50,7 @@ rates are 300, 450 and 900. NIC figures (400G = 50 GB/s) are already per directi
 **Decision.** `rail_optimized_256gpu.topo`, `rail_optimized_256gpu_dual_plane.topo` and
 `pod_tapered_256gpu.topo` move from 1800 to 900 GB/s per GPU on the NVSwitch. Before this change
 they used the two-way 1800, so the model gave each GPU twice its real NVLink. Every rail256 and
-pod256 result is regenerated. This reverses the 2026-12-24 note in `teccl/hetero_case1_design.md`
+pod256 result is regenerated. This reverses the 2026-12-24 note in `teccl/docs/hetero_case1_design.md`
 that kept them at 1800 for comparability. The A100 files (`syccl_a100_*`, `forestcoll_a100_16gpu`)
 and the hetero case-1 files were already per direction.
 

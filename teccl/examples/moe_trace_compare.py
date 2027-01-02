@@ -1,4 +1,4 @@
-"""Real MoE routing against teccl.demand_gen moe-sample: the figures of teccl/moe_workloads.md, section 4.
+"""Real MoE routing against teccl.demand_gen moe-sample: the figures of teccl/docs/moe_workloads.md, section 4.
 
     PYTHONPATH=. python -m teccl.examples.moe_trace_compare <dir>/qwen3moe_v1.npz [--gpus 16]
 

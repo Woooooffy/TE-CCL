@@ -1,5 +1,5 @@
 // Heterogeneous Case 2a: 2 x DGX H100 + 2 x GB200 4-GPU VM, 24 GPUs, network N1.
-// Design: teccl/hetero_case2_design.md (section 2).
+// Design: teccl/docs/hetero_case2_design.md (section 2).
 //
 // HOSTS. Each host is one NVSwitch node with one link per GPU (a cell, so the hierarchical
 // solve folds it), and every GPU has its own NIC link to the network, as in Case 1.
